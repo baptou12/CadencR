@@ -1,9 +1,9 @@
 use tracing::{error, info};
 
 use crate::domain::agents::adapter::{BackgroundAgentSignal, RuntimeError, RuntimeEvent};
-use crate::domain::restart_continuations::forget_user_stop;
+use crate::domain::restart_continuations::{mark_running_after_stop, TurnHandoff};
 use crate::domain::ws_session::persistence::WsSessionPersistence;
-use crate::domain::ws_session::runtime::helpers::report_if_unsaved;
+use crate::domain::ws_session::runtime::helpers::{report_if_unsaved, AGENT_STOP_ESCALATED};
 
 use super::super::QueryState;
 use super::stream_reader_background_agents::track_background_agents;
@@ -22,7 +22,10 @@ impl StreamReaderTask {
         } else if self.end_turn_cut_off_by_shutdown(state).await {
             // The next start resumes it; departing clients need no error.
         } else if self.stream_close_was_unexpected(state).await {
-            self.handle_unexpected_stop(state).await;
+            let ended = "the agent process exited before finishing its turn";
+            if !self.end_turn_for_live_resume(state, ended).await {
+                self.handle_unexpected_stop(state).await;
+            }
         } else {
             self.send_stream_closed(state).await;
         }
@@ -46,7 +49,7 @@ impl StreamReaderTask {
             if error.is_stop_escalation() {
                 // The stop happened, but by killing the runtime: whatever it
                 // held (processes, MCP servers, unsaved state) is gone.
-                self.persist_and_emit_error("AGENT_STOP_ESCALATED", error.to_string(), None)
+                self.persist_and_emit_error(AGENT_STOP_ESCALATED, error.to_string(), None)
                     .await;
             }
         } else if self.end_turn_cut_off_by_shutdown(state).await {
@@ -57,6 +60,13 @@ impl StreamReaderTask {
             // No turn ran: the shutdown (or the terminal's Ctrl-C reaching the
             // whole process group) ended an idle runtime, which needs no error.
             info!(self.db_session_id, error = %error, "idle runtime ended while the service shut down");
+        } else if error.is_process_end()
+            && self.stream_close_was_unexpected(state).await
+            && self
+                .end_turn_for_live_resume(state, &error.to_string())
+                .await
+        {
+            // Resumed once the reader ends (`live_resume`), without an error.
         } else {
             self.handle_stream_error(state, error).await;
         }
@@ -92,12 +102,14 @@ impl StreamReaderTask {
             self.db_session_id,
             "agent turn ended by service shutdown; the next start resumes it"
         );
-        crate::domain::restart_continuations::capture_cut_off_turn(
+        let captured = crate::domain::restart_continuations::capture_cut_off_turn(
             &self.write_pool,
             self.db_session_id,
         )
         .await;
-        self.fail_receipts_and_pause("at shutdown").await;
+        if captured {
+            self.fail_receipts_and_pause("at shutdown").await;
+        }
         true
     }
 
@@ -138,13 +150,32 @@ impl StreamReaderTask {
     }
 
     pub(in crate::domain::ws_session) async fn record_running(&self) {
-        // A turn the runtime started: the user's last Stop is over, and
-        // forgotten before `running` is written (see `forget_user_stop`).
-        let unstopped = forget_user_stop(&self.write_pool, self.db_session_id).await;
         let written =
             WsSessionPersistence::mark_running_static(&self.write_pool, self.db_session_id).await;
-        self.check_write(written.and(unstopped), "that the agent is working")
-            .await;
+        self.finish_record_running(written).await;
+    }
+
+    /// A `Result` ended the turn while background work keeps the session
+    /// visibly working: persist the boundary so a quit does not mistake the
+    /// background work for a turn in progress.
+    pub(super) async fn record_turn_ended_with_background_work(&self) {
+        let written = WsSessionPersistence::mark_turn_ended_running_static(
+            &self.write_pool,
+            self.db_session_id,
+        )
+        .await;
+        self.finish_record_running(written).await;
+    }
+
+    pub(super) async fn record_running_after_result(&self) {
+        let written =
+            mark_running_after_stop(&self.write_pool, self.db_session_id, TurnHandoff::Provider)
+                .await;
+        self.finish_record_running(written).await;
+    }
+
+    async fn finish_record_running(&self, written: Result<(), sqlx::Error>) {
+        self.check_write(written, "that the agent is working").await;
         self.app_state
             .active_turns
             .resume_turn(self.db_session_id)
@@ -212,15 +243,19 @@ impl StreamReaderTask {
         true
     }
 
-    async fn runtime_is_current(&self) -> bool {
+    pub(super) async fn runtime_is_current(&self) -> bool {
+        if self.runtime_session_handle.is_none() {
+            return true;
+        }
+        let sessions = self.sdk_sessions.lock().await;
+        self.owns_runtime(sessions.get(&self.db_session_id))
+    }
+
+    pub(super) fn owns_runtime(&self, handle: Option<&super::super::SdkHandle>) -> bool {
         let Some(runtime) = self.runtime_session_handle.as_ref() else {
             return true;
         };
-        let sessions = self.sdk_sessions.lock().await;
-        let Some(handle) = sessions.get(&self.db_session_id) else {
-            return false;
-        };
-        let QueryState::Active { query, .. } = &handle.state else {
+        let Some(QueryState::Active { query, .. }) = handle.map(|handle| &handle.state) else {
             return false;
         };
         std::sync::Weak::ptr_eq(&std::sync::Arc::downgrade(query), runtime)

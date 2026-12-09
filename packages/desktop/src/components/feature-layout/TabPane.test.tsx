@@ -1,20 +1,27 @@
 import type { ReactNode } from "react";
 import { DndContext } from "@dnd-kit/core";
 import {
-  BotIcon,
   CodeIcon,
   GitCompareArrowsIcon,
   FileTextIcon,
   GlobeIcon,
   TerminalIcon,
 } from "lucide-react";
+import { AgentIcon } from "@/components/AgentIcon";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 
 import { noteUserLayoutChange } from "@/lib/auto-layout/auto-layout-controller";
-import { BUILTIN_TAB_KINDS, ROOT_LEAF_ID, type LayoutLeaf } from "@/stores/feature-layout-schema";
+import {
+  BUILTIN_TAB_KINDS,
+  ROOT_LEAF_ID,
+  flatLayoutState,
+  type LayoutLeaf,
+  type TabKind,
+} from "@/stores/feature-layout-schema";
 import {
   findLeafById,
+  getFocusedTab,
   useFeatureLayoutStore,
   useFocusedPaneId,
 } from "@/stores/feature-layout-store";
@@ -40,7 +47,7 @@ const leaf: LayoutLeaf = {
 };
 
 const tabs: FeatureTabs = {
-  agent: { label: "Agent", Icon: BotIcon, content: null },
+  agent: { label: "Agent", Icon: AgentIcon, content: null },
   terminal: { label: "Terminal", Icon: TerminalIcon, content: null },
   git: { label: "Git", Icon: GitCompareArrowsIcon, content: null },
   editor: { label: "Editor", Icon: CodeIcon, content: null },
@@ -69,6 +76,71 @@ describe("TabPane", () => {
     view.unmount();
 
     expect(useTabHostRegistry.getState().hosts[ROOT_HOST_KEY]).toBeUndefined();
+  });
+
+  it("puts the root pane's tabs in the phone tab bar, driving the same pane state", () => {
+    const onTerminalActivate = vi.fn();
+    const { container } = render(
+      <DndContext>
+        <TabPane
+          featureId={FEATURE_ID}
+          leaf={leaf}
+          tabs={tabs}
+          splitsEnabled={false}
+          tabPlacement="bottom"
+          onTerminalActivate={onTerminalActivate}
+        />
+      </DndContext>,
+    );
+
+    expect(container.querySelector("[data-pane-tab-strip]")).toBeNull();
+    expect(container.querySelector("[data-phone-tab-bar-host]")).not.toBeNull();
+    const bar = screen.getByRole("tablist", { name: "Conversation tabs" });
+    expect(bar.closest("[data-pane-id]")?.lastElementChild).toBe(bar);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+    expect(onTerminalActivate).toHaveBeenCalledOnce();
+    const stored = useFeatureLayoutStore.getState().features[FEATURE_ID];
+    expect(stored && findLeafById(stored.splitRoot, ROOT_LEAF_ID)?.activeTabId).toBe("terminal");
+  });
+
+  // The phone renders a flat view of the stored layout, which may still hold
+  // the desktop's panes (a preloaded conversation hydrates its saved layout).
+  // Tapping Terminal used to target the stored root pane, which does not hold
+  // it: nothing happened, and any tap in the pane refocused that root.
+  it("phone bar opens a tab that the stored layout keeps in another pane", () => {
+    const store = useFeatureLayoutStore.getState();
+    store.ensureInitialized(FEATURE_ID);
+    store.splitTabAt(FEATURE_ID, "terminal", ROOT_LEAF_ID, "right");
+    store.setFocusedPane(FEATURE_ID, ROOT_LEAF_ID);
+    const onTerminalActivate = vi.fn();
+    const { container } = render(
+      <DndContext>
+        <TabPane
+          featureId={FEATURE_ID}
+          leaf={leaf}
+          tabs={tabs}
+          splitsEnabled={false}
+          tabPlacement="bottom"
+          onTerminalActivate={onTerminalActivate}
+        />
+      </DndContext>,
+    );
+    const focusedTab = (): TabKind | null =>
+      getFocusedTab(useFeatureLayoutStore.getState().features[FEATURE_ID] ?? flatLayoutState());
+
+    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+    expect(focusedTab()).toBe("terminal");
+    expect(onTerminalActivate).toHaveBeenCalledOnce();
+
+    const pane = container.querySelector<HTMLElement>("[data-pane-id]");
+    if (!pane) throw new Error("pane not rendered");
+    // Stored focus now sits on the terminal's pane; the one pane on screen
+    // still reads as focused.
+    expect(pane.getAttribute("data-pane-focused")).toBe("true");
+    fireEvent.pointerDown(pane);
+    fireEvent.focus(pane);
+    expect(focusedTab()).toBe("terminal");
   });
 
   it("calls activation handlers when terminal or editor tabs become active", () => {
@@ -158,6 +230,40 @@ describe("TabPane", () => {
     const terminalTab = screen.getByText("Terminal").closest("button");
     if (!(terminalTab instanceof HTMLElement)) throw new Error("Terminal tab was not rendered");
     expect(terminalTab).toHaveClass("data-[state=active]:after:bg-transparent");
+  });
+
+  it("lets the focused pane's tab strip hold season-mode snow", () => {
+    const view = render(
+      <DndContext>
+        <TabPane featureId={FEATURE_ID} leaf={leaf} tabs={tabs} />
+      </DndContext>,
+    );
+
+    const strip = view.container.querySelector("[data-slot='tabs-list']");
+    expect(strip).toHaveAttribute("data-season-surface", `pane-tabs-${ROOT_LEAF_ID}`);
+    expect(strip).not.toHaveAttribute("data-season-inert");
+  });
+
+  it("keeps an unfocused pane's tab strip bare for season-mode snow", () => {
+    useFeatureLayoutStore.getState().setState(FEATURE_ID, {
+      version: 1,
+      splitRoot: {
+        type: "split",
+        orientation: "horizontal",
+        children: [leaf, { type: "leaf", id: "other", tabIds: ["git"], activeTabId: "git" }],
+      },
+      focusedPaneId: "other",
+      appliedLayoutId: null,
+    });
+    const view = render(
+      <DndContext>
+        <TabPane featureId={FEATURE_ID} leaf={leaf} tabs={tabs} />
+      </DndContext>,
+    );
+
+    expect(view.container.querySelector("[data-slot='tabs-list']")).toHaveAttribute(
+      "data-season-inert",
+    );
   });
 
   it("only counts switching to another tab as a manual layout change", () => {

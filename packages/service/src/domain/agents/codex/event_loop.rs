@@ -16,8 +16,9 @@ use super::events::{notification_events, rerouted_model};
 use super::permissions::PendingCodexRequest;
 use super::prompt_receipts::PendingPromptReceipts;
 use crate::domain::agents::adapter::{KnownSubagent, RuntimeError, RuntimeEvent};
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 
+mod background_terminals;
 mod server_requests;
 
 #[bon::builder]
@@ -34,7 +35,8 @@ pub(super) fn spawn_event_loop(
     compaction: Arc<super::session::compaction::CompactionState>,
     /// Sub-agents earlier runtimes spawned: a rehydrated child keeps its carrier.
     known_subagents: Vec<KnownSubagent>,
-    browser_trust: CadencrBrowserTrust,
+    automatic_mcp: Arc<Mutex<super::trusted_mcp::McpApprovalTurn>>,
+    mcp_trust: CadencrMcpTrust,
 ) {
     let event_loop = EventLoop {
         client,
@@ -46,7 +48,8 @@ pub(super) fn spawn_event_loop(
         model,
         closing,
         compaction,
-        browser_trust,
+        mcp_trust,
+        automatic_mcp,
     };
     tokio::spawn(async move { event_loop.run(source_rx, known_subagents).await });
 }
@@ -61,12 +64,14 @@ struct EventLoop {
     model: Arc<RwLock<Option<String>>>,
     closing: Arc<AtomicBool>,
     compaction: Arc<super::session::compaction::CompactionState>,
-    browser_trust: CadencrBrowserTrust,
+    automatic_mcp: Arc<Mutex<super::trusted_mcp::McpApprovalTurn>>,
+    mcp_trust: CadencrMcpTrust,
 }
 
 struct NotificationState {
     index_state: IndexState,
     lifecycle: SessionLifecycle,
+    terminals: background_terminals::BackgroundTerminals,
 }
 
 impl EventLoop {
@@ -76,9 +81,23 @@ impl EventLoop {
         let mut state = NotificationState {
             index_state,
             lifecycle: SessionLifecycle::default(),
+            terminals: Default::default(),
         };
         loop {
-            match source.recv().await {
+            let refresh = state.terminals.next_refresh();
+            let received = tokio::select! {
+                received = source.recv() => received,
+                () = tokio::time::sleep_until(refresh.unwrap_or_else(tokio::time::Instant::now)),
+                    if refresh.is_some() =>
+                {
+                    let events = self.refresh_background_terminals(&mut state).await;
+                    if !self.send_all(events).await {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            match received {
                 Some(AppServerEvent::Notification { method, params }) => {
                     if !self.notification(method, params, &mut state).await {
                         return;
@@ -109,7 +128,7 @@ impl EventLoop {
                     }
                     tracing::warn!(?status, ?signal, "Codex app-server exited");
                     self.tx
-                        .send(Err(RuntimeError::new("Codex app-server exited")))
+                        .send(Err(super::runtime_error::app_server_exited(status, signal)))
                         .await
                         .ignore_closed();
                     return;
@@ -137,6 +156,16 @@ impl EventLoop {
     ) -> bool {
         if super::event_turn_state::belongs_to_root_thread(&params, &self.turns.root_thread_id) {
             self.compaction.observe(&method, &params);
+        }
+        if params["threadId"] == self.turns.root_thread_id.as_str() {
+            let turn = params
+                .pointer("/turn/id")
+                .and_then(serde_json::Value::as_str);
+            match (method.as_str(), turn) {
+                ("turn/started", Some(id)) => self.automatic_mcp.lock().await.started(id),
+                ("turn/completed", id) => self.automatic_mcp.lock().await.completed(id),
+                _ => {}
+            }
         }
         // Codex multiplexes every thread (root + each sub-agent) onto one
         // stream; item caches are kept per thread so a root turn/started
@@ -207,6 +236,10 @@ impl EventLoop {
             &mut state.lifecycle,
         );
         let mut events = recovery.await;
+        state.terminals.observe(&method, &params);
+        let completed_turn_thread = (method == "turn/completed")
+            .then(|| params["threadId"].as_str().map(ToOwned::to_owned))
+            .flatten();
         events.extend(notification_events(
             &method,
             params,
@@ -227,12 +260,34 @@ impl EventLoop {
                 .await
                 .clone_from(&state.lifecycle.children);
         }
+        // Before the turn's `Result`: the reader may retire an unviewed
+        // runtime as soon as it sees it, before any listing is answered.
+        if let Some(thread) = completed_turn_thread.as_deref() {
+            let hold = state
+                .terminals
+                .hold_provisionally(thread, tokio::time::Instant::now());
+            if !self.send_all(hold).await {
+                return false;
+            }
+        }
         for event in events {
             if async_question_id(&event).is_some()
                 && !self.async_questions.lock().await.enqueue(&event)
             {
                 continue;
             }
+            if self.tx.send(Ok(event)).await.is_err() {
+                return false;
+            }
+        }
+        let terminals = self
+            .observe_background_terminals(completed_turn_thread.as_deref(), state)
+            .await;
+        self.send_all(terminals).await
+    }
+
+    async fn send_all(&self, events: impl IntoIterator<Item = RuntimeEvent>) -> bool {
+        for event in events {
             if self.tx.send(Ok(event)).await.is_err() {
                 return false;
             }

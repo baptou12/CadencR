@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { createPermissionActions } from "./ws-session-permission-actions";
 import { create, type StateCreator, type StoreApi } from "zustand";
 import {
@@ -9,7 +10,11 @@ import {
 import * as branch from "./ws-session-branch";
 import type { BranchDeps } from "./ws-session-branch";
 import type { StoreAccessors } from "./ws-envelope-handler";
-import { buildQueuedInitEnvelopes, buildQueuedPromptPatch } from "./ws-session-store-helpers";
+import {
+  alwaysTracksReceipt,
+  buildQueuedInitEnvelopes,
+  buildQueuedPromptPatch,
+} from "./ws-session-store-helpers";
 import {
   type SessionEntry,
   type WsSessionStore,
@@ -46,10 +51,10 @@ export {
   applyMutations,
 } from "./ws-message-processing";
 
-function shouldTrackPromptReceipt(session: SessionEntry): boolean {
-  return (
-    session.supportsPromptReceipts && !!session.serverSessionId && isTurnActive(session.lifecycle)
-  );
+/** Whether the prompt waits for the agent's receipt: a follow-up sent mid-turn, or a widget's answer. */
+function shouldTrackPromptReceipt(session: SessionEntry, options: PromptDispatchOptions): boolean {
+  if (!session.supportsPromptReceipts || !session.serverSessionId) return false;
+  return alwaysTracksReceipt(options.source) || isTurnActive(session.lifecycle);
 }
 
 type WsStoreSet = StoreApi<WsSessionStore>["setState"];
@@ -78,6 +83,7 @@ function forceReconnectSession(ctx: StoreAccessors, sessionId: string): void {
       updateSession(get(), sessionId, {
         isConnected: false,
         isConnecting: false,
+        runtimeConfigReady: false,
         initRequestId: initRequestIdAfterDrop(session, resources.outboundQueue),
       }),
     );
@@ -190,7 +196,7 @@ function dispatchPrompt(
     const envelope = createPromptSend(session.serverSessionId, text, {
       ...options,
       messageUuid,
-      trackPromptReceipt: shouldTrackPromptReceipt(session),
+      trackPromptReceipt: shouldTrackPromptReceipt(session, options),
     });
     return sendRawEnvelope(ctx, sessionId, envelope) ? null : envelope.id;
   }
@@ -213,7 +219,11 @@ function createPromptActions(
     deliverPrompt(sessionId, text, options: PromptDispatchOptions = {}) {
       // Queueing onto a missing entry is a no-op, so nothing would settle it.
       if (!get().sessions[sessionId]) {
-        return Promise.reject(new Error("The session is not connected."));
+        return Promise.reject(
+          new Error(
+            translateUi("conversation.connection.disconnected", "The session is not connected."),
+          ),
+        );
       }
       const pendingKey = dispatchPrompt(ctx, presentation, sessionId, text, options);
       return pendingKey

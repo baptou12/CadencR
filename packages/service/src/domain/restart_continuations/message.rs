@@ -10,7 +10,10 @@ use crate::domain::feature_events::FeatureEventAction;
 use crate::domain::sessions::user_messages::{
     persist_user_message, update_delivery_state, NewUserMessage, PersistedUserMessage,
 };
-use crate::domain::ws_session::runtime::application::dispatch_control_prompt_with_message_uuid;
+use crate::domain::ws_session::runtime::application::{
+    dispatch_control_prompt_with_message_uuid, dispatch_live_resume_prompt,
+};
+use crate::domain::ws_session::runtime::prompt::resume_admission::ResumeAdmission;
 use crate::error::AppError;
 
 use super::store::PendingContinuation;
@@ -67,10 +70,48 @@ pub(super) async fn deliver(
     state: &AppState,
     continuation: &PendingContinuation,
 ) -> Result<(), AppError> {
-    let (feature_id, session_id) = (continuation.feature_id, continuation.session_id);
-    let prompt = prompt_for(continuation);
-    let message_uuid = message_uuid(continuation.id);
-    let message = persist(state, session_id, message_uuid, prompt).await?;
+    deliver_prompt(
+        state,
+        Continuation {
+            feature_id: continuation.feature_id,
+            session_id: continuation.session_id,
+            prompt: prompt_for(continuation),
+            message_uuid: message_uuid(continuation.id),
+            origin_note: ORIGIN_NOTE,
+            admission: None,
+        },
+    )
+    .await
+}
+
+/// One system-generated prompt that resumes a conversation.
+pub(super) struct Continuation {
+    pub feature_id: i64,
+    pub session_id: i64,
+    pub prompt: &'static str,
+    pub message_uuid: Uuid,
+    /// `agent_message_origins.note`: how the frontend words the resume.
+    pub origin_note: &'static str,
+    /// For a resume decided while the service kept running: the conversation
+    /// it expects, re-checked where prompts are admitted.
+    pub admission: Option<ResumeAdmission>,
+}
+
+/// Persist `continuation`'s prompt, show it to connected clients, then start
+/// the turn that resumes the provider session.
+pub(super) async fn deliver_prompt(
+    state: &AppState,
+    continuation: Continuation,
+) -> Result<(), AppError> {
+    let Continuation {
+        feature_id,
+        session_id,
+        prompt,
+        message_uuid,
+        origin_note,
+        admission,
+    } = continuation;
+    let message = persist(state, session_id, message_uuid, prompt, origin_note).await?;
     let origin =
         crate::domain::sessions::repository::get_message_origin(&state.write_pool, message.id)
             .await?;
@@ -89,14 +130,32 @@ pub(super) async fn deliver(
             .feature_events_tx
             .emit(feature_id, None, FeatureEventAction::Reordered);
     }
-    let dispatch = dispatch_control_prompt_with_message_uuid(
-        state,
-        feature_id,
-        session_id,
-        prompt,
-        true,
-        Some(message_uuid),
-    );
+    let dispatch = async {
+        match admission {
+            Some(admission) => {
+                dispatch_live_resume_prompt(
+                    state,
+                    feature_id,
+                    session_id,
+                    prompt,
+                    message_uuid,
+                    admission,
+                )
+                .await
+            }
+            None => {
+                dispatch_control_prompt_with_message_uuid(
+                    state,
+                    feature_id,
+                    session_id,
+                    prompt,
+                    true,
+                    Some(message_uuid),
+                )
+                .await
+            }
+        }
+    };
     let result = match tokio::time::timeout(DISPATCH_TIMEOUT, dispatch).await {
         Ok(result) => result.map(|outcome| outcome.delivery_confirmed()),
         Err(_) => Err(AppError::internal(format!(
@@ -126,6 +185,7 @@ async fn persist(
     session_id: i64,
     message_uuid: Uuid,
     content: &str,
+    origin_note: &str,
 ) -> Result<PersistedUserMessage, AppError> {
     let mut tx = state.write_pool.begin().await?;
     let message = persist_user_message(
@@ -144,7 +204,7 @@ async fn persist(
              VALUES (?, 'system_generated', ?)",
         )
         .bind(message.id)
-        .bind(ORIGIN_NOTE)
+        .bind(origin_note)
         .execute(&mut *tx)
         .await?;
     }
@@ -169,12 +229,24 @@ mod tests {
         let session_id = super::super::store::tests::session(&pool, feature_id, "paused").await;
         let state = AppState::with_pool(pool.clone());
 
-        let first = persist(&state, session_id, message_uuid(1), CONTINUE_PROMPT)
-            .await
-            .unwrap();
-        let second = persist(&state, session_id, message_uuid(1), CONTINUE_PROMPT)
-            .await
-            .unwrap();
+        let first = persist(
+            &state,
+            session_id,
+            message_uuid(1),
+            CONTINUE_PROMPT,
+            ORIGIN_NOTE,
+        )
+        .await
+        .unwrap();
+        let second = persist(
+            &state,
+            session_id,
+            message_uuid(1),
+            CONTINUE_PROMPT,
+            ORIGIN_NOTE,
+        )
+        .await
+        .unwrap();
 
         assert!(first.inserted);
         assert!(!second.inserted);

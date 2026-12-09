@@ -4,6 +4,7 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 use sqlx::{FromRow, QueryBuilder, Sqlite};
 
+use crate::domain::agents::orchestration_skills::UI_CATALOG;
 use crate::domain::mcp::context::McpContext;
 use crate::domain::mcp::control_grant::McpControlServer;
 use crate::domain::mcp::read_audit::{audited, is_read_tool};
@@ -57,6 +58,10 @@ pub async fn run_project_tool(
     args: serde_json::Value,
     ctx: Arc<McpContext>,
 ) -> CallToolResult {
+    // Plain markdown, not JSON: returned as is rather than as a quoted string.
+    if name == "project_get_ui_catalog" {
+        return text_result(UI_CATALOG);
+    }
     let started_at = std::time::Instant::now();
     let result = match name {
         "project_list_sessions" => project_list::list_sessions(&ctx, &args).await,
@@ -67,7 +72,7 @@ pub async fn run_project_tool(
         "project_link_sessions" => project_control::link_sessions(&args, &ctx).await,
         "project_get_worktree_status" => project_worktree::get_worktree_status(&ctx, &args).await,
         "project_compare_sessions" => project_compare::compare_sessions(&ctx, &args).await,
-        "project_list_agent_providers" => project_control::list_agent_providers(&ctx).await,
+        "project_list_agent_providers" => project_control::list_agent_providers(&args, &ctx).await,
         "project_send_session_message" => project_control::send_session_message(&args, &ctx).await,
         "project_spawn_session" => project_control::spawn_session(&args, &ctx).await,
         "project_create_schedule" => project_control::create_schedule(&args, &ctx).await,
@@ -75,8 +80,10 @@ pub async fn run_project_tool(
         "project_update_schedule" => project_control::update_schedule(&args, &ctx).await,
         "project_delete_schedule" => project_control::delete_schedule(&args, &ctx).await,
         "project_archive_session" => project_control::archive_session(&args, &ctx).await,
+        "project_merge_session" => project_control::merge_session(&args, &ctx).await,
         "project_list_pending_gates" => project_control::list_pending_gates(&args, &ctx).await,
         "project_respond_gate" => project_control::respond_gate(&args, &ctx).await,
+        "project_ask_ui" => project_control::ask_ui(&args, &ctx).await,
         "project_get_settings" => {
             project_control::get_settings(&args, &ctx, SettingsTool::Project).await
         }

@@ -12,15 +12,21 @@ pub enum SdkError {
     #[error("claude CLI not found; searched {} location(s)", searched.len())]
     CliNotFound { searched: Vec<PathBuf> },
 
+    /// The search for the `claude` binary could not finish (a discovery step
+    /// panicked); unlike `CliNotFound`, the CLI may well be installed.
+    #[error(transparent)]
+    Discovery(#[from] cli_discovery::DiscoveryError),
+
     /// Failed to spawn the child process.
     #[error("failed to spawn child process: {0}")]
     SpawnFailed(std::io::Error),
 
-    /// Received a malformed JSON line from the CLI's stdout.
-    /// The raw line is included for debugging.
-    #[error("protocol error: malformed JSON line `{line}`: {source}")]
+    /// Received a malformed JSON line from the CLI's stdout. The text is
+    /// logged and shown, so it names the line's size, never its content
+    /// (the transport logs the line itself at debug).
+    #[error("protocol error: malformed JSON line from the CLI ({bytes} bytes): {source}")]
     ProtocolError {
-        line: String,
+        bytes: usize,
         source: serde_json::Error,
     },
 

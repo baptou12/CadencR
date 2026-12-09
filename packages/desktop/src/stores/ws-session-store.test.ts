@@ -447,6 +447,53 @@ describe("ws-session-store", () => {
     expect(session.rootBlocks.at(-1)?.id).toBe(pending?.id);
   });
 
+  it("waits for the agent's receipt of a widget's answer even between turns", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "opencode", supports_prompt_receipts: true },
+    });
+
+    store.sendPrompt("s1", "typed while idle");
+    store.sendPrompt("s1", '<cadencr-ui-submit widget="w">{}</cadencr-ui-submit>', {
+      source: "ui_submission",
+    });
+
+    const [typed, answer] = ws.sent.slice(-2).map((raw) => JSON.parse(raw));
+    expect(typed.payload.track_prompt_receipt).toBeUndefined();
+    expect(answer.payload).toMatchObject({ source: "ui_submission", track_prompt_receipt: true });
+  });
+
+  it("waits for the receipt of a widget's answer queued before the session initialized", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.sendPrompt("s1", "typed before init");
+    store.sendPrompt("s1", '<cadencr-ui-submit widget="w">{}</cadencr-ui-submit>', {
+      source: "ui_submission",
+    });
+    expect(ws.sent).toHaveLength(0);
+
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "opencode", supports_prompt_receipts: true },
+    });
+
+    const prompts = ws.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((envelope) => envelope.action === "prompt.send");
+    expect(prompts.map((envelope) => envelope.payload.track_prompt_receipt)).toEqual([
+      undefined,
+      true,
+    ]);
+  });
+
   it("prompt_received clears the pending receipt indicator", async () => {
     const store = useWsSessionStore.getState();
     store.connect("s1");
@@ -1097,6 +1144,127 @@ describe("ws-session-store", () => {
     expect(session.persistedLoaded).toBe(true);
   });
 
+  // Found in review: the history snapshot is read before the socket joins the
+  // stream, and the backend writes text deltas up to one flush window after
+  // forwarding them. The next delta then extended the snapshot's shorter copy
+  // and the text in between never showed. The reader's catch-up restates the
+  // whole block first.
+  it("a mid-stream catch-up restores text the history snapshot was missing", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setPersistedState("s1", {
+      blocks: [{ id: "msg-5", type: "text" as const, content: "Hel" }],
+      lifecycle: { phase: "active" },
+    });
+    const stream = (seq: number, event: Record<string, unknown>): void =>
+      ws.simulateMessage({
+        domain: "session",
+        action: "message",
+        payload: {
+          seq,
+          blocks: [{ type: "stream_event", session_id: "rt", agent_message_id: 5, event }],
+        },
+      });
+    stream(1, {
+      type: "content_block_snapshot",
+      index: 0,
+      streaming: true,
+      content_block: { type: "text", text: "Hello" },
+    });
+    stream(2, {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text: " world" },
+    });
+
+    const blocks = useWsSessionStore.getState().sessions.s1.blocks;
+    expect(blocks.filter((block) => block.id === "msg-5")).toEqual([
+      expect.objectContaining({ type: "text", content: "Hello world" }),
+    ]);
+  });
+
+  it("a catch-up keeps the block's model and time, and claims only a free open index", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setPersistedState("s1", {
+      blocks: [
+        {
+          id: "msg-5",
+          type: "text" as const,
+          content: "Hel",
+          model: "model-a",
+          createdAt: "2026-11-23 10:00:00",
+        },
+      ],
+      lifecycle: { phase: "active" },
+    });
+    const send = (seq: number, id: number, event: Record<string, unknown>): void =>
+      ws.simulateMessage({
+        domain: "session",
+        action: "message",
+        payload: {
+          seq,
+          blocks: [{ type: "stream_event", session_id: "rt", agent_message_id: id, event }],
+        },
+      });
+    send(1, 5, {
+      type: "content_block_snapshot",
+      index: 0,
+      streaming: true,
+      content_block: { type: "text", text: "Hello" },
+    });
+    // An ended block of another scope at index 0 must not take the index.
+    send(2, 4, {
+      type: "content_block_snapshot",
+      index: 0,
+      streaming: false,
+      content_block: { type: "text", text: "earlier", created_at: "2026-11-23 09:59:00" },
+    });
+    send(3, 5, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "!" } });
+
+    const blocks = useWsSessionStore.getState().sessions.s1.blocks;
+    expect(blocks.find((block) => block.id === "msg-5")).toMatchObject({
+      content: "Hello!",
+      model: "model-a",
+      createdAt: "2026-11-23 10:00:00",
+    });
+    expect(blocks.find((block) => block.id === "msg-4")?.content).toBe("earlier");
+  });
+
+  it("a catch-up for a block the snapshot lacks appends it once", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setPersistedState("s1", { blocks: [], lifecycle: { phase: "active" } });
+    ws.simulateMessage({
+      domain: "session",
+      action: "message",
+      payload: {
+        seq: 1,
+        blocks: [
+          {
+            type: "stream_event",
+            session_id: "rt",
+            agent_message_id: 9,
+            event: {
+              type: "content_block_snapshot",
+              index: 1,
+              content_block: { type: "thinking", thinking: "weighing" },
+            },
+          },
+        ],
+      },
+    });
+    expect(useWsSessionStore.getState().sessions.s1.blocks).toEqual([
+      expect.objectContaining({ id: "msg-9", type: "thinking", content: "weighing" }),
+    ]);
+  });
+
   it("setPersistedState restores provider, model, and runtime session metadata", () => {
     useWsSessionStore.getState().connect("s1");
     useWsSessionStore.getState().setPersistedState("s1", {
@@ -1192,6 +1360,115 @@ describe("ws-session-store", () => {
     expect(sessionsAfterSecond).toBe(sessionsAfterFirst);
     expect(sessionsAfterSecond["s1"].runtimeSessionId).toBe("uuid-abc-123");
   });
+
+  it("applies mirrored runtime readiness only to its current canonical session binding", async () => {
+    const { ws: viewerA } = await connectInitializedSession("s1");
+    const { ws: viewerB } = await connectInitializedSession("s2");
+    useWsSessionStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        s1: { ...state.sessions.s1, featureId: 7 },
+        s2: { ...state.sessions.s2, featureId: 7 },
+      },
+    }));
+    viewerB.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-2" },
+    });
+    const event = {
+      domain: "session",
+      action: "runtime_session_id",
+      payload: { session_id: "srv-1", runtime_session_id: "runtime-A", config_ready: true },
+    };
+    viewerA.simulateMessage(event);
+    const beforeB = useWsSessionStore.getState().sessions.s2;
+    viewerB.simulateMessage(event);
+    expect(useWsSessionStore.getState().sessions.s1.runtimeSessionId).toBe("runtime-A");
+    expect(useWsSessionStore.getState().sessions.s1.runtimeConfigReady).toBe(true);
+    expect(useWsSessionStore.getState().sessions.s2).toBe(beforeB);
+
+    viewerA.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-2" },
+    });
+    const rebound = useWsSessionStore.getState().sessions.s1;
+    viewerA.simulateMessage(event);
+    expect(useWsSessionStore.getState().sessions.s1).toBe(rebound);
+    expect(rebound.runtimeConfigReady).toBe(false);
+  });
+
+  it("distinguishes a saved runtime id from the same runtime becoming ready", async () => {
+    const { ws } = await connectInitializedSession();
+    ws.simulateMessage({
+      domain: "session",
+      action: "runtime_session_id",
+      payload: { runtime_session_id: "saved-id", config_ready: false },
+    });
+    expect(useWsSessionStore.getState().sessions.s1.runtimeConfigReady).toBe(false);
+
+    useWsSessionStore.setState((state) =>
+      updateSession(state, "s1", {
+        sessionConfigSupported: false,
+        sessionConfigError: { kind: "provider", message: "old runtime" },
+      }),
+    );
+
+    ws.simulateMessage({
+      domain: "session",
+      action: "runtime_session_id",
+      payload: { runtime_session_id: "saved-id", config_ready: true },
+    });
+    const ready = useWsSessionStore.getState().sessions.s1;
+    expect(ready.runtimeSessionId).toBe("saved-id");
+    expect(ready.runtimeConfigReady).toBe(true);
+    expect(ready.sessionConfigSupported).toBeNull();
+    expect(ready.sessionConfigError).toBeNull();
+
+    ws.fireEvent("close");
+    expect(useWsSessionStore.getState().sessions.s1.runtimeConfigReady).toBe(false);
+  });
+
+  it.each(["", "older-runtime"])(
+    "keeps one configuration read when rebinding from %j",
+    async (oldId) => {
+      const { store, ws } = await connectInitializedSession();
+      if (oldId) {
+        ws.simulateMessage({
+          domain: "session",
+          action: "runtime_session_id",
+          payload: { runtime_session_id: oldId, config_ready: false },
+        });
+      }
+      ws.simulateMessage({
+        domain: "session",
+        action: "initialized",
+        payload: { session_id: "srv-1", runtime_session_id: "live-id", config_ready: true },
+      });
+      const session = useWsSessionStore.getState().sessions.s1;
+      expect(session.runtimeSessionId).toBe("live-id");
+      expect(session.runtimeConfigReady).toBe(true);
+      const load = store.requestSessionConfig("s1");
+      const request = lastSentEnvelope(ws, "config.get");
+      ws.simulateMessage({
+        domain: "session",
+        action: "runtime_session_id",
+        payload: { runtime_session_id: "live-id", config_ready: true },
+      });
+      await store.requestSessionConfig("s1");
+      expect(ws.sent.filter((raw) => JSON.parse(raw).action === "config.get")).toHaveLength(1);
+      expect(useWsSessionStore.getState().sessions.s1.sessionConfigLoading).toBe(true);
+      ws.simulateMessage({
+        domain: "session",
+        action: "config.snapshot",
+        ref: request.id as string,
+        payload: { session_id: "srv-1", config: { options: [] } },
+      });
+      await load;
+      expect(useWsSessionStore.getState().sessions.s1.sessionConfigSupported).toBe(true);
+    },
+  );
 
   it("preserves serverSessionId and runtimeSessionId across transient transport drops", async () => {
     const store = useWsSessionStore.getState();
@@ -4104,6 +4381,37 @@ describe("ws-session-store", () => {
       const errorBlock = session.blocks.find((b) => b.type === "error");
       expect(errorBlock?.content).toBe("compact failed");
       expect(errorBlock?.errorCode).toBe("SDK_ERROR");
+    });
+
+    it("clears pendingManualCompact when the turn ends without a compact_boundary", async () => {
+      for (const reason of ["turn_interrupted", "turn_complete", "stream_closed"] as const) {
+        const sessionId = `s1-${reason}`;
+        const store = useWsSessionStore.getState();
+        store.connect(sessionId);
+        await tick();
+        const ws = getWs();
+        ws.simulateMessage({
+          domain: "session",
+          action: "initialized",
+          payload: { session_id: `srv-${reason}` },
+        });
+
+        store.compactSession(sessionId);
+        ws.simulateMessage({
+          domain: "session",
+          action: "compact.started",
+          payload: null,
+        });
+        expect(useWsSessionStore.getState().sessions[sessionId].pendingManualCompact).toBe(true);
+
+        ws.simulateMessage({
+          domain: "session",
+          action: "ended",
+          payload: { reason },
+        });
+
+        expect(useWsSessionStore.getState().sessions[sessionId].pendingManualCompact).toBe(false);
+      }
     });
 
     it("sets contextUsage.wasCompacted when compact_boundary arrives", async () => {

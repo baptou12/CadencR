@@ -14,6 +14,15 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod owned_session;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use owned_session::{owned_process_is_live, stop_pinned_session};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use owned_session::{
+    pinned_session_has_work, stop_verified_tree, BootIdentity, SessionAnchor,
+};
+
 /// Where a process sits in the process tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessLinks {
@@ -40,9 +49,10 @@ pub async fn parents() -> io::Result<HashMap<i32, i32>> {
 
 /// Current working directory of each requested pid, read directly from the
 /// kernel (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS, `/proc/<pid>/cwd`
-/// on Linux). Duplicate pids are probed once; exited or inaccessible processes
-/// are omitted. Returns `ErrorKind::Unsupported` on platforms without a kernel
-/// cwd reader.
+/// on Linux). Duplicate pids are probed once. A process that exited, or one
+/// this user may not inspect, is omitted; any other failure is an error.
+/// A directory deleted under a process keeps its last path on both
+/// platforms. Returns `ErrorKind::Unsupported` elsewhere.
 pub async fn cwds(pids: &[i32]) -> io::Result<HashMap<i32, PathBuf>> {
     let owned: Vec<i32> = pids.to_vec();
     tokio::task::spawn_blocking(move || platform::cwds(&owned))
@@ -63,15 +73,23 @@ pub async fn start_time(pid: u32) -> Option<String> {
     }
 }
 
-/// Whether a process that has not exited is still in the group `pgid`
-/// (macOS). `proc_listpgrppids` still lists a member that exited and awaits
-/// reaping, which `proc_pidinfo` then reports as gone: such a member is
-/// dead, as is one a reused pid moved out of the group since the listing.
-/// A process that joins the group (`setpgid`) after the listing is missed;
-/// Cadencr never moves a process into an existing group.
+/// Whether macOS can still see a member of `pgid` when sending signals.
 #[cfg(target_os = "macos")]
 pub(crate) fn group_has_live_member(pgid: i32) -> io::Result<bool> {
-    platform::group_has_live_member(pgid)
+    platform::group_has_live_member(pgid, false)
+}
+
+/// Whether a member of `pgid` still needs to finish exiting.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn group_has_unfinished_member(pgid: i32) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::group_has_live_member(pgid, true)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::group_has_live_member(pgid)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -91,15 +109,23 @@ mod platform {
             if pid <= 0 || out.contains_key(&pid) {
                 continue;
             }
-            if let Some(path) = pid_cwd(pid) {
+            if let Some(path) = pid_cwd(pid)? {
                 out.insert(pid, path);
             }
         }
         Ok(out)
     }
 
-    fn pid_cwd(pid: i32) -> Option<PathBuf> {
-        let info: libc::proc_vnodepathinfo = pid_info(pid, libc::PROC_PIDVNODEPATHINFO)?;
+    /// `None` when the process is gone or belongs to another user (EPERM).
+    fn pid_cwd(pid: i32) -> io::Result<Option<PathBuf>> {
+        let info: libc::proc_vnodepathinfo = match read_pid_info(pid, libc::PROC_PIDVNODEPATHINFO) {
+            Ok(Some(info)) => info,
+            Ok(None) => return Ok(None),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
         let raw_len = size_of_val(&info.pvi_cdir.vip_path);
         // SAFETY: `vip_path` is a contiguous `[[c_char; 32]; 32]` (MAXPATHLEN = 1024)
         // populated as a NUL-terminated path by `proc_pidinfo`.
@@ -108,9 +134,9 @@ mod platform {
         };
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         if end == 0 {
-            return None;
+            return Ok(None);
         }
-        Some(PathBuf::from(OsStr::from_bytes(&bytes[..end])))
+        Ok(Some(PathBuf::from(OsStr::from_bytes(&bytes[..end]))))
     }
 
     pub(super) fn links() -> io::Result<HashMap<i32, ProcessLinks>> {
@@ -128,6 +154,18 @@ mod platform {
             .collect())
     }
 
+    pub(super) fn links_of(pid: i32) -> io::Result<Option<ProcessLinks>> {
+        let Some(info) =
+            read_pid_info::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ProcessLinks {
+            ppid: i32::try_from(info.pbsi_ppid).map_err(io::Error::other)?,
+            pgid: i32::try_from(info.pbsi_pgid).map_err(io::Error::other)?,
+        }))
+    }
+
     /// The kernel's own start time, the one `ps -o lstart` prints.
     pub(super) fn start_time(pid: u32) -> Option<String> {
         let info: libc::proc_bsdinfo =
@@ -138,10 +176,13 @@ mod platform {
         ))
     }
 
-    pub(super) fn group_has_live_member(pgid: i32) -> io::Result<bool> {
+    pub(super) fn group_has_live_member(pgid: i32, include_exiting: bool) -> io::Result<bool> {
+        // XNU hides exiting processes from regular PID lookups before it closes
+        // their files. A nonzero argument lets us check whether they reached SZOMB.
+        let arg = u64::from(include_exiting);
         for pid in group_pids(pgid)? {
             let info: Option<libc::proc_bsdshortinfo> =
-                read_pid_info(pid, libc::PROC_PIDT_SHORTBSDINFO)?;
+                read_pid_info_with_arg(pid, libc::PROC_PIDT_SHORTBSDINFO, arg)?;
             let live_member = info.is_some_and(|info| {
                 i32::try_from(info.pbsi_pgid) == Ok(pgid) && info.pbsi_status != libc::SZOMB
             });
@@ -184,24 +225,37 @@ mod platform {
         }
     }
 
-    fn all_pids() -> io::Result<Vec<i32>> {
+    pub(super) fn all_pids() -> io::Result<Vec<i32>> {
         loop {
+            // SAFETY: errno is this thread's own.
+            unsafe { *libc::__error() = 0 };
             // SAFETY: a null buffer only asks for the table's size.
             let estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-            let estimate = usize::try_from(estimate).map_err(|_| io::Error::last_os_error())?;
+            let estimate = all_pid_count(estimate)?;
             // Room for processes started meanwhile; a full buffer may have
             // missed some, so read again.
             let capacity = estimate + 64;
             let mut pids = vec![0 as libc::pid_t; capacity];
             let bytes = libc::c_int::try_from(capacity * size_of::<libc::pid_t>())
                 .map_err(io::Error::other)?;
+            // SAFETY: errno is this thread's own.
+            unsafe { *libc::__error() = 0 };
             // SAFETY: the buffer holds `bytes` bytes of pids.
             let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-            let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
+            let count = all_pid_count(count)?;
             if count < capacity {
                 pids.truncate(count);
                 return Ok(pids);
             }
+        }
+    }
+
+    fn all_pid_count(count: libc::c_int) -> io::Result<usize> {
+        match listed_count(count, io::Error::last_os_error())? {
+            0 => Err(io::Error::other(
+                "the kernel returned an empty process table",
+            )),
+            count => Ok(count),
         }
     }
 
@@ -213,13 +267,25 @@ mod platform {
 
     /// One `proc_pidinfo` flavor, `None` only when the process is gone
     /// (ESRCH, which an exited, unreaped process answers too).
-    fn read_pid_info<T: Copy>(pid: libc::c_int, flavor: libc::c_int) -> io::Result<Option<T>> {
+    pub(super) fn read_pid_info<T: Copy>(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+    ) -> io::Result<Option<T>> {
+        read_pid_info_with_arg(pid, flavor, 0)
+    }
+
+    /// One `proc_pidinfo` flavor with an explicit `arg`, `None` when the kernel returns ESRCH.
+    pub(super) fn read_pid_info_with_arg<T: Copy>(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+    ) -> io::Result<Option<T>> {
         let size = libc::c_int::try_from(size_of::<T>()).map_err(io::Error::other)?;
         // SAFETY: the proc_* info structs are plain integers, valid zeroed.
         let mut info: T = unsafe { std::mem::zeroed() };
         // SAFETY: `info` is `size` writable bytes.
         let written = unsafe {
-            libc::proc_pidinfo(pid, flavor, 0, std::ptr::from_mut(&mut info).cast(), size)
+            libc::proc_pidinfo(pid, flavor, arg, std::ptr::from_mut(&mut info).cast(), size)
         };
         if written == size {
             return Ok(Some(info));
@@ -236,55 +302,8 @@ mod platform {
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
-    use std::collections::HashMap;
-    use std::io;
-    use std::path::PathBuf;
-
-    use super::{stat_fields, ProcessLinks};
-
-    pub(super) fn cwds(pids: &[i32]) -> io::Result<HashMap<i32, PathBuf>> {
-        let mut out = HashMap::new();
-        for &pid in pids {
-            if pid <= 0 || out.contains_key(&pid) {
-                continue;
-            }
-            if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
-                out.insert(pid, path);
-            }
-        }
-        Ok(out)
-    }
-
-    pub(super) fn links() -> io::Result<HashMap<i32, ProcessLinks>> {
-        let mut links = HashMap::new();
-        for entry in std::fs::read_dir("/proc")? {
-            let entry = entry?;
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse().ok())
-            else {
-                continue;
-            };
-            // Unreadable once the process has exited: not in the table.
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            if let Some(found) = super::stat_links(&stat) {
-                links.insert(pid, found);
-            }
-        }
-        Ok(links)
-    }
-
-    /// The kernel's tick count, which `ps -o lstart` would round through the
-    /// wall clock (and can shift by a second between calls).
-    pub(super) fn start_time(pid: u32) -> Option<String> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        stat_fields(&stat)?.nth(22 - 3).map(str::to_string)
-    }
-}
+#[path = "process_table/linux.rs"]
+mod platform;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
@@ -313,23 +332,19 @@ mod platform {
     }
 }
 
-/// Fields 3 onward of `/proc/<pid>/stat`. The command name (field 2) is in
-/// parentheses and may itself contain spaces and parentheses, so fields are
-/// counted from the last `)`.
+/// Linux appends ` (deleted)` to the link of a directory removed under a
+/// process; macOS keeps reporting its last path. Strip the marker so both
+/// platforms attribute such a process to where it was started — unless a
+/// directory by that literal name exists.
 #[cfg(any(target_os = "linux", test))]
-fn stat_fields(stat: &str) -> Option<std::str::SplitWhitespace<'_>> {
-    stat.rsplit_once(')')
-        .map(|(_, fields)| fields.split_whitespace())
-}
-
-/// Fields 4 (parent) and 5 (process group).
-#[cfg(any(target_os = "linux", test))]
-fn stat_links(stat: &str) -> Option<ProcessLinks> {
-    let mut fields = stat_fields(stat)?.skip(1);
-    Some(ProcessLinks {
-        ppid: fields.next()?.parse().ok()?,
-        pgid: fields.next()?.parse().ok()?,
-    })
+fn without_deleted_marker(path: PathBuf, exists: impl Fn(&std::path::Path) -> bool) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    const MARKER: &[u8] = b" (deleted)";
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.strip_suffix(MARKER) {
+        Some(original) if !exists(&path) => PathBuf::from(std::ffi::OsStr::from_bytes(original)),
+        _ => path,
+    }
 }
 
 #[cfg(test)]
@@ -337,18 +352,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stat_fields_are_read_past_a_command_name_with_spaces() {
-        let stat = "4242 (my (odd) cmd) S 1 4242 4242 0 -1 4194560 120 0 0 0 1 2 0 0 \
-                    20 0 1 0 987654 1000 10";
+    fn the_deleted_marker_is_stripped_unless_the_literal_directory_exists() {
+        let deleted = PathBuf::from("/w/feature-a/src (deleted)");
         assert_eq!(
-            stat_links(stat),
-            Some(ProcessLinks {
-                ppid: 1,
-                pgid: 4242
-            })
+            without_deleted_marker(deleted.clone(), |_| false),
+            PathBuf::from("/w/feature-a/src")
         );
-        assert_eq!(stat_fields(stat).unwrap().nth(22 - 3), Some("987654"));
-        assert_eq!(stat_links("garbage"), None);
+        assert_eq!(without_deleted_marker(deleted.clone(), |_| true), deleted);
+        let plain = PathBuf::from("/w/feature-a");
+        assert_eq!(without_deleted_marker(plain.clone(), |_| false), plain);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn processes_that_exit_before_the_cwd_read_are_omitted_not_errors() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = i32::try_from(child.id()).unwrap();
+        child.wait().unwrap();
+        let this = i32::try_from(std::process::id()).unwrap();
+
+        let found = cwds(&[gone, this, this]).await.unwrap();
+
+        assert!(!found.contains_key(&gone));
+        assert_eq!(
+            std::fs::canonicalize(&found[&this]).unwrap(),
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+        );
     }
 
     /// A failed listing used to read as an empty group, so a group that

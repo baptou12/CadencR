@@ -1,14 +1,14 @@
-use super::super::send_runtime_session_id;
+use super::super::helpers::runtime_session_id_message;
 use super::mcp_servers::mcp_servers_message_if_init;
-use super::stream_reader_background_agents::track_background_agents;
-use super::stream_reader_forward::{forward_immediate_event, ForwardOutcome};
 use super::stream_reader_resume::runtime_allows_resume_persistence;
 use super::stream_reader_task::{StreamReaderState, StreamReaderTask};
+use super::stream_reader_task_event_phases::EventObservation;
 use crate::domain::agents::adapter::{AgentRuntimeAdapter, RuntimeEvent};
 use crate::domain::runtime_stream::{capture_runtime_session_id, persist_usage};
 use crate::domain::ws_session::persistence::{TranscriptPersistenceError, WsSessionPersistence};
 use axum::extract::ws::Message;
 use tracing::{error, info};
+
 impl StreamReaderTask {
     /// Process one runtime event. A closed owner socket is no longer fatal:
     /// every send becomes best-effort because the agent must keep running on
@@ -23,14 +23,7 @@ impl StreamReaderTask {
         runtime_event: RuntimeEvent,
     ) {
         if runtime_event.mcp_servers_changed() {
-            if let Some(message) = super::mcp_servers::current_mcp_servers_message(
-                &self.sdk_sessions,
-                self.db_session_id,
-            )
-            .await
-            {
-                self.publish(message).await;
-            }
+            self.publish_current_mcp_servers().await;
             return;
         }
         state.last_runtime_activity = tokio::time::Instant::now();
@@ -45,118 +38,27 @@ impl StreamReaderTask {
         } else {
             None
         };
-        if runtime_event.is_result() {
-            let generation = self
-                .app_state
-                .active_turns
-                .current_generation(self.db_session_id)
-                .await;
-            if !state
-                .turn_state
-                .accepts_result_generation(runtime_event.is_detached_reply_end(), generation)
-            {
-                self.discard_stale_result(state, &runtime_event).await;
-                return;
-            }
-        }
-        // Provider-native token reports are recorded before any early return
-        // below. Context-window usage remains on the separate `usage_state`
-        // path and is never mistaken for consumption, except for a provider's
-        // explicit provider fallback.
-        self.capture_usage_attribution(state, &runtime_event).await;
-        self.capture_provider_usage_event_id(state, &runtime_event);
-        self.record_token_usage(state, &runtime_event).await;
-        if runtime_event.is_usage_accounting() {
+        if !self.accepts_result_event(state, &runtime_event).await {
             return;
         }
-        if runtime_event.is_result() {
-            state.usage_attribution = None;
-            state.usage_attribution_captured = false;
-            state.provider_usage_event_id = None;
-        }
-        let interrupted_generation = if runtime_event.is_result() {
-            self.take_interruption().await
-        } else {
-            None
+        let EventObservation::Continue {
+            interrupted_generation,
+        } = self.observe_runtime_event(state, &runtime_event).await
+        else {
+            return;
         };
-        self.reflect_reported_status(&runtime_event);
-        self.observe_reported_model(state, &runtime_event).await;
-        let had_background_agents = !state.live_background_agents.is_empty();
-        track_background_agents(&mut state.live_background_agents, &runtime_event);
-        if had_background_agents && state.live_background_agents.is_empty() {
-            self.end_background_only_stop(state).await;
-        }
-        self.track_subagents(state, &runtime_event, interrupted_generation.is_some())
-            .await;
-        if runtime_event.is_subagent_signal_only() {
-            return;
-        }
-        state
-            .runtime_hold
-            .observe(&runtime_event, !state.turn_state.is_between_turns());
-
-        match forward_immediate_event(self, state, &runtime_event).await {
-            // `prompt_received` / `commands.updated` / `stream_status` are
-            // transient UI acks that are never persisted. `SenderClosed` here
-            // means only the owner socket is gone — mirrored acks
-            // (`prompt_received`, `stream_status`) already reached other viewers
-            // before that send — so either outcome just continues the stream.
-            ForwardOutcome::Forwarded
-            | ForwardOutcome::SenderClosed
-            | ForwardOutcome::Suppressed => return,
-            ForwardOutcome::NotHandled => {}
-        }
-
         if self
-            .handle_permission_request(runtime_adapter, persistence, &runtime_event)
+            .handle_before_persistence(state, runtime_adapter, persistence, &runtime_event)
             .await
         {
             return;
         }
-
-        self.capture_runtime_session_id(state, runtime_adapter, &runtime_event)
-            .await;
-        // MCP-server snapshots only go to the owner socket; if it is gone, skip
-        // and keep streaming the rest of the turn.
-        self.send_mcp_servers_if_init(&runtime_event).await;
-
-        if runtime_event.provider_error().is_some()
-            || runtime_event.unknown_message().is_some()
-            || runtime_event.result_error().is_some()
+        if self
+            .surface_event_errors(state, persistence, &runtime_event, interrupted_generation)
+            .await
         {
-            self.flush_all_pending_deltas(persistence, false).await;
-        }
-
-        if self.handle_provider_error(&runtime_event).await {
-            state
-                .turn_state
-                .mark_error_surfaced(runtime_event.parent_tool_use_id());
             return;
         }
-
-        if self.handle_unknown_message(&runtime_event).await {
-            state
-                .turn_state
-                .mark_error_surfaced(runtime_event.parent_tool_use_id());
-            return;
-        }
-
-        // A turn-ending error result is surfaced but must NOT short-circuit —
-        // the result still has to flow through the turn-complete path below.
-        // Suppressed when an error already surfaced this turn (issue #78).
-        if interrupted_generation.is_none()
-            && self
-                .surface_result_error(
-                    state.turn_state.has_error_surfaced_this_turn(),
-                    &runtime_event,
-                )
-                .await
-        {
-            state
-                .turn_state
-                .mark_error_surfaced(runtime_event.parent_tool_use_id());
-        }
-
         if self.handle_non_result_signal(state, &runtime_event).await {
             return;
         }
@@ -177,7 +79,7 @@ impl StreamReaderTask {
         }
     }
 
-    async fn capture_runtime_session_id(
+    pub(super) async fn capture_runtime_session_id(
         &self,
         state: &mut StreamReaderState,
         adapter: Option<&dyn AgentRuntimeAdapter>,
@@ -198,7 +100,12 @@ impl StreamReaderTask {
         state.runtime_session_id = Some(runtime_sid.clone());
         state.usage_state.set_root_session_id(runtime_sid.as_str());
         let Some(persisted_sid) = durable else {
-            send_runtime_session_id(&self.sender, runtime_sid.as_str());
+            self.publish(runtime_session_id_message(
+                self.db_session_id,
+                runtime_sid.as_str(),
+                true,
+            ))
+            .await;
             return;
         };
         info!(self.db_session_id, runtime_session_id = %persisted_sid, "stream_reader: persisting runtime session_id to DB");
@@ -213,10 +120,15 @@ impl StreamReaderTask {
             "its resume point",
         )
         .await;
-        send_runtime_session_id(&self.sender, persisted_sid.as_str());
+        self.publish(runtime_session_id_message(
+            self.db_session_id,
+            persisted_sid.as_str(),
+            true,
+        ))
+        .await;
     }
 
-    async fn send_mcp_servers_if_init(&self, runtime_event: &RuntimeEvent) {
+    pub(super) async fn send_mcp_servers_if_init(&self, runtime_event: &RuntimeEvent) {
         let message =
             mcp_servers_message_if_init(&self.sdk_sessions, self.db_session_id, runtime_event)
                 .await;
@@ -233,7 +145,10 @@ impl StreamReaderTask {
         if runtime_event.is_result() {
             return false;
         }
-        if crate::domain::session_status::event_starts_fresh_turn(runtime_event) {
+        let fresh = runtime_event.parent_tool_use_id().is_none()
+            && crate::domain::session_status::event_starts_fresh_turn(runtime_event);
+        let after_result = fresh && state.turn_state.has_completed_turn();
+        if fresh {
             // New turn: clear any error surfaced in the previous turn so this
             // turn's terminal error-result (if any) can surface (issue #78).
             state.turn_state.mark_fresh_turn_started();
@@ -244,13 +159,16 @@ impl StreamReaderTask {
                 .await;
         }
         if !state.turn_state.is_between_turns() {
-            self.broadcast_runtime_signal(runtime_event).await;
+            self.broadcast_runtime_signal(runtime_event, after_result)
+                .await;
         }
         runtime_event.is_turn_started_signal()
     }
 
-    async fn broadcast_runtime_signal(&self, runtime_event: &RuntimeEvent) {
-        if runtime_event.is_turn_started_signal() {
+    async fn broadcast_runtime_signal(&self, runtime_event: &RuntimeEvent, after_result: bool) {
+        if after_result {
+            self.record_running_after_result().await;
+        } else if runtime_event.is_turn_started_signal() {
             self.record_running().await;
         }
         self.session_status_tx
@@ -343,16 +261,20 @@ impl StreamReaderTask {
             self.publish(Message::Text(String::from(envelope).into()))
                 .await;
         }
-        // Flush coalesced text/thinking deltas after forwarding the live WS
-        // frame so token delivery never blocks on periodic SQLite updates.
+        // Write the deltas whose flush window has passed only after this
+        // frame went out, so the frame itself never waits on SQLite. The write
+        // still runs on this task: the next event waits for it (at most one
+        // UPDATE per block per window), which keeps writes in stream order
+        // and their failures on this event's durability path.
         self.flush_due_deltas(persistence).await;
     }
 
     async fn continue_after_result(
         &self,
-        state: &StreamReaderState,
+        state: &mut StreamReaderState,
         interrupted_generation: Option<u64>,
     ) {
+        self.launch_live_resume(state);
         if let Some(generation) = interrupted_generation {
             self.after_stopped_turn(generation).await;
         } else if state.live_background_agents.is_empty() {
@@ -491,6 +413,7 @@ mod tests {
                 "Still preparing to send",
                 message_uuid,
                 Some("pending_agent"),
+                None,
             )
             .await
             .unwrap();
@@ -657,6 +580,8 @@ mod tests {
         task.runtime_provider = "pi".into();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         task.sender = sender.into();
+        let (viewer, mut viewer_receiver) = tokio::sync::mpsc::unbounded_channel();
+        task.feature_senders.register(task.feature_id, viewer).await;
         let mut state =
             StreamReaderState::new(crate::domain::runtime_stream::RuntimeUsageSnapshot {
                 input_tokens: 0,
@@ -695,6 +620,21 @@ mod tests {
             .to_text()
             .unwrap()
             .contains("owner-bound:native-session"));
+        let envelope: crate::domain::ws_session::protocol::WsEnvelope =
+            serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(envelope.payload["config_ready"], true);
+        assert_eq!(
+            envelope.payload["session_id"],
+            task.db_session_id.to_string()
+        );
+        let mirrored: crate::domain::ws_session::protocol::WsEnvelope =
+            serde_json::from_str(viewer_receiver.try_recv().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(mirrored.id, envelope.id);
+        assert_eq!(
+            mirrored.payload["session_id"],
+            task.db_session_id.to_string()
+        );
+        assert_eq!(mirrored.payload["config_ready"], true);
         assert_eq!(state.runtime_session_id.as_deref(), Some("native-session"));
     }
 }

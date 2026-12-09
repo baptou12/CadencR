@@ -28,6 +28,8 @@ import {
   handleCompactStopped,
 } from "./ws-envelope-compact-handlers";
 import { handleWorktreeEvent } from "./ws-worktree-handler";
+import { clearGitCheckoutQueries } from "./git-status-health";
+import { queryClient } from "@/lib/queryClient";
 import { useGitStatusStore } from "./useGitStatusStore";
 import { isRecord } from "./ws-message-processing";
 import { parseAccessMode } from "@/types/access-mode";
@@ -118,6 +120,10 @@ export function handleEnvelope(
           ? envelope.payload.feature_id
           : null;
       if (featureId != null) {
+        if (envelope.action === "worktree.created") {
+          clearGitCheckoutQueries(queryClient, featureId);
+          useGitStatusStore.getState().discardSnapshot(featureId);
+        }
         useGitStatusStore.getState().bumpWatcherEpoch(featureId);
       }
     }
@@ -293,6 +299,7 @@ function handleProviderSetOk(ctx: StoreAccessors, sessionId: string, payload: un
       fastMode: p.fast_mode ?? (providerChanged ? false : session.fastMode),
       mcpServers: null,
       mcpServersError: null,
+      ...(providerChanged ? { runtimeConfigReady: false } : {}),
       ...createSessionConfigState(),
       supportsPromptReceipts: p.supports_prompt_receipts ?? false,
       promptReceiptsAtSubmission: p.prompt_receipts_at_submission ?? false,

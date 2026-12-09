@@ -141,11 +141,14 @@ impl ForgeAuthStore {
 }
 
 pub fn host_configs() -> Result<BTreeMap<String, ForgeHostConfig>, AppError> {
-    let Some(value) = crate::domain::settings_store::global_get(FORGE_HOSTS_SETTING) else {
+    let Some(value) = crate::domain::settings_store::global_read(FORGE_HOSTS_SETTING)? else {
         return Ok(BTreeMap::new());
     };
-    serde_json::from_str(&value)
-        .map_err(|error| AppError::internal(format!("parse forge host settings: {error}")))
+    serde_json::from_str(&value).map_err(|_| {
+        crate::domain::settings_store::file::invalid_settings(
+            "Invalid forge host settings; fix forge_hosts via \"Edit JSON\"",
+        )
+    })
 }
 
 pub async fn save_host_config(hostname: &str, config: ForgeHostConfig) -> Result<(), AppError> {
@@ -209,6 +212,8 @@ pub fn forge_to_app_error(error: ForgeError) -> AppError {
         AppError::BadRequest(error.to_string())
     } else if matches!(error, ForgeError::Refused(_)) {
         AppError::Conflict(error.to_string())
+    } else if matches!(error, ForgeError::Timeout(_)) {
+        AppError::ServiceUnavailable(error.to_string())
     } else {
         AppError::internal(error.to_string())
     }
@@ -278,6 +283,15 @@ pub(super) fn normalized_optional(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cli_timeout_is_a_retryable_503_not_a_login_prompt() {
+        let error = forge_to_app_error(ForgeError::Timeout("gh did not answer".into()));
+        assert!(
+            matches!(&error, AppError::ServiceUnavailable(message) if message == "gh did not answer"),
+            "{error:?}"
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

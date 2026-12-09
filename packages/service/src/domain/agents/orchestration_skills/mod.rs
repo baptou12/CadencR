@@ -1,6 +1,6 @@
 //! Provider-neutral catalog of the `/cadencr:*` **virtual** skills: the
 //! orchestration workflows plus `visualize` (charts and HTML visuals the chat
-//! renders inline).
+//! renders inline) and `ui` (interactive widgets whose answer comes back).
 //!
 //! These are *not* installed into any provider (no files written into user
 //! repos): they only exist inside Cadencr. Cadencr advertises them in the
@@ -162,6 +162,22 @@ pub const ORCHESTRATION_SKILLS: &[OrchestrationSkill] = &[
         preamble: Preamble::FollowedWorkflow,
     },
     OrchestrationSkill {
+        name: "orchestrate",
+        description: "Build a task end to end with parallel workers, then merge and test it",
+        details: "Splits the task into work items and spawns one worker session per item, each \
+                  in its own new worktree, where it commits its work. As each worker finishes, \
+                  this conversation merges its branch into the base branch, resolving any \
+                  conflict, then runs the tests and writes what the task asks for. Nothing \
+                  waits for you. The configuration below applies to every worker.",
+        argument_hint: Some("The task to build, e.g. add rate limiting; fix the timezone bug"),
+        parameters: SkillParameters {
+            agent: true,
+            worktrees: &[SkillWorktree::New],
+        },
+        body: include_str!("prompts/orchestrate.md"),
+        preamble: Preamble::FollowedWorkflow,
+    },
+    OrchestrationSkill {
         name: "handoff",
         description: "Transfer this work to a successor session with a self-contained brief",
         details: "Writes a self-contained brief (goal, decisions, worktree state, next step) and \
@@ -183,7 +199,27 @@ pub const ORCHESTRATION_SKILLS: &[OrchestrationSkill] = &[
         body: include_str!("prompts/visualize.md"),
         preamble: Preamble::SelfContained,
     },
+    OrchestrationSkill {
+        name: "ui",
+        description: "Ask with an interactive form, decision picker or triage checklist",
+        details: "Builds a native interactive widget inline in this conversation (a form, a \
+                  decision between options, a triage checklist, a sortable table) and waits for \
+                  your answer, which comes back to the agent as your next message.",
+        argument_hint: Some("<what to ask the user>"),
+        parameters: SkillParameters::NONE,
+        body: concat!(
+            include_str!("prompts/ui.md"),
+            "\n",
+            include_str!("prompts/ui_catalog.md")
+        ),
+        preamble: Preamble::SelfContained,
+    },
 ];
+
+/// The `cadencr-ui` component catalog and format, generated from the
+/// desktop's catalog (`pnpm --filter @cadencr/desktop generate:ui-catalog`).
+/// Also served whole by the `project_get_ui_catalog` MCP tool.
+pub const UI_CATALOG: &str = include_str!("prompts/ui_catalog.md");
 
 /// Parameters of a skill that spawns one helper session next to this one.
 const SPAWN_PARAMETERS: SkillParameters = SkillParameters {
@@ -231,6 +267,7 @@ mod tests {
         for (name, arguments) in [
             ("review", "branch"),
             ("parallelize", "backend tests; frontend tests"),
+            ("orchestrate", "W1. Rate limiting\nW2. Timezone drift"),
             ("handoff", "continue with a different model"),
         ] {
             let invocation = format!("/cadencr:{name} {arguments}");
@@ -256,7 +293,7 @@ mod tests {
 
     #[test]
     fn followed_skills_get_the_shared_child_completion_boundary() {
-        for name in ["review", "rescue", "parallelize", "handoff"] {
+        for name in ["review", "rescue", "parallelize", "orchestrate", "handoff"] {
             let invocation = format!("/cadencr:{name}");
             let expanded = expand_prompt(&invocation);
             assert!(expanded.contains("## Child completion ownership"));
@@ -274,13 +311,58 @@ mod tests {
         assert!(review.contains("with the review"));
     }
 
+    /// The trigger line goes alone on the first line and the task follows it
+    /// verbatim, multi-line: the lead merges, tests and reports by itself.
+    #[test]
+    fn orchestrate_expands_the_task_after_a_lead_workflow_that_merges() {
+        let task = "You are working in the Ledger repository.\n\nW1. Rate limiting. Module: src/rate-limiter.ts\n- It is a token bucket per key.";
+        let invocation = format!("/cadencr:orchestrate\n{task}");
+        let expanded = expand_prompt(&invocation);
+        assert!(expanded.starts_with("## CadencR workflow boundary"));
+        assert!(
+            expanded.trim_end().ends_with(task),
+            "the task closes the prompt verbatim"
+        );
+        for step in [
+            "project_spawn_session",
+            "\"mode\": \"new_worktree\"",
+            "git add -A && git commit",
+            "project_merge_session",
+            "conflict_files",
+            "run the full test suite",
+        ] {
+            assert!(expanded.contains(step), "missing {step}");
+        }
+        assert!(!expanded.contains("ask what the user wants"));
+    }
+
     #[test]
     fn visualize_expands_to_self_contained_guidance() {
         let expanded = expand_prompt("/cadencr:visualize weekly build times");
         assert!(expanded.contains("weekly build times"));
         assert!(expanded.contains("```vega-lite"));
         assert!(expanded.contains("```cadencr-html"));
+        assert!(expanded.contains("```cadencr-ui"));
+        // An agent cannot run `/cadencr:ui`; the catalog tool is its way in.
+        assert!(expanded.contains("project_get_ui_catalog"));
+        assert!(expanded.contains("window.cadencr.openFile"));
+        assert!(!expanded.contains("window.cadencr.submit"));
+        // Points at the catalog instead of inlining it.
+        assert!(!expanded.contains("## Components"));
         // No orchestration preamble: drawing needs no MCP tool.
+        assert!(!expanded.contains("## CadencR workflow boundary"));
+        assert!(!expanded.contains("$ARGUMENTS"));
+    }
+
+    #[test]
+    fn ui_expands_to_self_contained_guidance_and_the_catalog() {
+        let expanded = expand_prompt("/cadencr:ui which storage engine to use");
+        assert!(expanded.starts_with("## CadencR interactive UI"));
+        assert!(expanded.contains("which storage engine to use"));
+        assert!(expanded.contains("```cadencr-ui"));
+        assert!(expanded.contains("stop and wait for the user's answer"));
+        assert!(expanded.contains("project_ask_ui"));
+        assert!(expanded.ends_with(super::UI_CATALOG));
         assert!(!expanded.contains("## CadencR workflow boundary"));
         assert!(!expanded.contains("$ARGUMENTS"));
     }
@@ -346,8 +428,10 @@ mod tests {
                 "rescue",
                 "status",
                 "parallelize",
+                "orchestrate",
                 "handoff",
-                "visualize"
+                "visualize",
+                "ui"
             ]
         );
         for skill in ORCHESTRATION_SKILLS {

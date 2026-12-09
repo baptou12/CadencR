@@ -1,4 +1,6 @@
+import { CLIENT_TRANSCRIPT_ERRORS } from "@/lib/client-transcript-errors";
 import type { SessionEntry } from "./ws-session-types";
+import type { PromptSource } from "@/api/generated";
 import type { PromptDispatchOptions, WsEnvelope } from "@/lib/ws-envelope";
 import { createAccessModeSet, createModeSet, createPromptSend } from "@/lib/ws-envelope";
 import type { QueuedPrompt } from "./ws-session-types";
@@ -42,6 +44,22 @@ export function appendErrorBlockPatch(
   return blocksPatchWithDerived(session.streamingState, [...session.blocks, errorBlock]);
 }
 
+export function appendClientTranscriptErrorPatch(
+  session: SessionEntry,
+  code: keyof typeof CLIENT_TRANSCRIPT_ERRORS,
+): Pick<SessionEntry, "blocks" | "rootBlocks" | "toolResultMap"> {
+  return appendErrorBlockPatch(session, CLIENT_TRANSCRIPT_ERRORS[code].message, { code });
+}
+
+/**
+ * A widget's answer waits for the agent's receipt whenever the provider
+ * gives one, between turns too: one that never reached the agent unlocks its
+ * widget instead of reading as sent.
+ */
+export function alwaysTracksReceipt(source: PromptSource | undefined): boolean {
+  return source === "ui_submission";
+}
+
 export function buildQueuedPromptPatch(
   session: SessionEntry,
   text: string,
@@ -55,6 +73,7 @@ export function buildQueuedPromptPatch(
     queuedPrompt.attachments = options.attachments;
   if (options.branchSetup) queuedPrompt.branchSetup = options.branchSetup;
   if (options.claudeProfile) queuedPrompt.claudeProfile = options.claudeProfile;
+  if (options.source) queuedPrompt.source = options.source;
   return {
     queuedPrompts: [...session.queuedPrompts, queuedPrompt],
   };
@@ -93,6 +112,8 @@ export function buildQueuedInitEnvelopes(session: SessionEntry): WsEnvelope[] {
         branchSetup: prompt.branchSetup,
         claudeProfile: prompt.claudeProfile,
         messageUuid: prompt.messageUuid,
+        source: prompt.source,
+        trackPromptReceipt: session.supportsPromptReceipts && alwaysTracksReceipt(prompt.source),
       }),
     );
   }

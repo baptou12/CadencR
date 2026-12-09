@@ -1,3 +1,4 @@
+import type { UiTranslator } from "@/lib/i18n/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compartment, type Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -16,6 +17,7 @@ import { registerSave, unregisterSave } from "./editorSaveRegistry";
 import { gitBlameExtension } from "./git-blame-extension";
 import { getLanguageExtension } from "./language-extensions";
 import { useEditorFormat } from "./useEditorFormat";
+import { useEditorTabPosition } from "./useEditorTabPosition";
 import { useEditorSave } from "./useEditorSave";
 import { useLargeFileMode } from "./useLargeFileMode";
 
@@ -36,6 +38,13 @@ export interface CodeMirrorEditorProps {
 }
 
 const AUTO_SAVE_DELAY_MS = 1500;
+
+function blameUnavailable(t: UiTranslator): string {
+  return t(
+    "workspace.editor.useCodeMirrorEditorController.blameUnavailable",
+    "Git blame unavailable",
+  );
+}
 
 function useEditorFileData(props: CodeMirrorEditorProps) {
   const language = useEditorLanguage(props.projectId, props.filePath);
@@ -95,11 +104,7 @@ function useEditorFileData(props: CodeMirrorEditorProps) {
       },
     },
   );
-  useQueryErrorToast(
-    blame,
-    "Git blame unavailable",
-    `git-blame:${props.featureId}:${props.filePath}`,
-  );
+  useQueryErrorToast(blame, blameUnavailable, `git-blame:${props.featureId}:${props.filePath}`);
   const gitGutter = useGitGutter({
     projectId: props.projectId,
     featureId: props.featureId,
@@ -158,6 +163,7 @@ interface BufferLifecycleInput {
   save: ReturnType<typeof useEditorSave>["save"];
   clearPendingGoToLine: ReturnType<typeof useEditorStore.getState>["clearPendingGoToLine"];
   pendingGoToLine: number | undefined;
+  pendingGoToColumn: number | undefined;
   setDirty: ReturnType<typeof useEditorStore.getState>["setDirty"];
 }
 
@@ -178,13 +184,14 @@ function useBufferLifecycle(input: BufferLifecycleInput) {
   }, [input.setDirty, props.featureId, props.filePath, props.paneId]);
   useEffect(() => {
     if (!input.editorView || !input.data.fileQuery.data || input.pendingGoToLine == null) return;
-    scrollToEditorLine(input.editorView, input.pendingGoToLine);
+    scrollToEditorLine(input.editorView, input.pendingGoToLine, input.pendingGoToColumn);
     input.clearPendingGoToLine(props.featureId, props.paneId, props.filePath);
   }, [
     input.clearPendingGoToLine,
     input.data.fileQuery.data,
     input.editorView,
     input.pendingGoToLine,
+    input.pendingGoToColumn,
     props.featureId,
     props.filePath,
     props.paneId,
@@ -202,18 +209,7 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
   const setDirty = useEditorStore((state) => state.setDirty);
   const setCursorPosition = useEditorStore((state) => state.setCursorPosition);
   const clearPendingGoToLine = useEditorStore((state) => state.clearPendingGoToLine);
-  const cursorPosition = useEditorStore(
-    (state) =>
-      state.features[props.featureId]?.panes[props.paneId]?.tabs.find(
-        (candidate) => candidate.filePath === props.filePath,
-      )?.cursorPosition,
-  );
-  const pendingGoToLine = useEditorStore(
-    (state) =>
-      state.features[props.featureId]?.panes[props.paneId]?.tabs.find(
-        (candidate) => candidate.filePath === props.filePath,
-      )?.pendingGoToLine,
-  );
+  const { cursorPosition, pendingGoToLine, pendingGoToColumn } = useEditorTabPosition(props);
   const { beforeWrite, isFormatting } = useEditorFormat({
     projectId: props.projectId,
     featureId: props.featureId,
@@ -270,6 +266,7 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
     save: saveState.saveForClose,
     clearPendingGoToLine,
     pendingGoToLine,
+    pendingGoToColumn,
     setDirty,
   });
   return {

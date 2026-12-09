@@ -112,8 +112,9 @@ pub(crate) async fn create_schedules_migration_prerequisites(pool: &SqlitePool) 
 /// `agent_sessions` and indexes `agent_messages` carriers by their tool
 /// columns and creation time, and the feature-activity index migration
 /// (20261122020000) indexes `features(project_id, status)` and
-/// `agent_messages(session_id, role, created_at)`, which late-baselined
-/// fixtures omit or declare without all baseline columns.
+/// `agent_messages(session_id, role, created_at)`, and the session feature
+/// index migration (20261123120000) indexes `agent_sessions(feature_id, id)`,
+/// which late-baselined fixtures omit or declare without all baseline columns.
 pub(crate) async fn ensure_subagent_runs_prerequisites(pool: &SqlitePool) {
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS features (id INTEGER PRIMARY KEY AUTOINCREMENT);
@@ -132,8 +133,17 @@ pub(crate) async fn ensure_subagent_runs_prerequisites(pool: &SqlitePool) {
     ] {
         ensure_column(pool, "features", column, ddl_type).await;
     }
+    ensure_feature_compaction_column(pool).await;
+    ensure_column(
+        pool,
+        "agent_sessions",
+        "feature_id",
+        "INTEGER NOT NULL DEFAULT 1",
+    )
+    .await;
     for (column, ddl_type) in [
         ("role", "TEXT NOT NULL DEFAULT 'assistant'"),
+        ("content", "TEXT NOT NULL DEFAULT ''"),
         ("message_type", "TEXT NOT NULL DEFAULT 'text'"),
         ("tool_name", "TEXT"),
         ("tool_use_id", "TEXT"),
@@ -141,6 +151,29 @@ pub(crate) async fn ensure_subagent_runs_prerequisites(pool: &SqlitePool) {
         ("created_at", "TEXT"),
     ] {
         ensure_column(pool, "agent_messages", column, ddl_type).await;
+    }
+    if migration_applied(pool, 20260712200000).await {
+        ensure_column(pool, "agent_messages", "message_uuid", "TEXT").await;
+    }
+    if migration_applied(pool, 20260618120000).await {
+        // The unified queue migration matches already-persisted agent receipts.
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS agent_message_origins (
+                message_id INTEGER PRIMARY KEY,
+                origin_kind TEXT NOT NULL
+            )",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        ensure_column(
+            pool,
+            "agent_message_origins",
+            "source_session_id",
+            "INTEGER",
+        )
+        .await;
+        ensure_column(pool, "agent_message_origins", "note", "TEXT").await;
     }
 }
 
@@ -452,5 +485,17 @@ pub(crate) async fn ensure_session_queue_prerequisites(pool: &SqlitePool, baseli
         .execute(pool)
         .await
         .unwrap();
+    }
+    // Every late-baselined fixture ends its setup here, so later prerequisites
+    // on tables it declares minimally hang off this call too.
+    ensure_feature_compaction_column(pool).await;
+}
+
+/// The content-compaction marker migration (20261206173000) copies
+/// `features.compacted_at`, which the archived_at migration (20260803120000)
+/// added; a fixture baselined before that migration gets the column from it.
+async fn ensure_feature_compaction_column(pool: &SqlitePool) {
+    if migration_applied(pool, 20260803120000).await {
+        ensure_column(pool, "features", "compacted_at", "TEXT").await;
     }
 }

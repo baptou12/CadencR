@@ -19,23 +19,29 @@ import type {
   BrowserShortcut,
   BrowserStateSnapshot,
   BrowserTabMetadata,
+  BrowserAgentAccessRequest,
   BrowserAgentActivity,
 } from "../main/browser-types";
 import type { ChangelogImageBytes } from "../../src/shared/changelog-image";
 import type { RendererErrorReportPayload } from "../../src/shared/renderer-error";
-import type { AppCloseChoice, AppCloseRequest } from "../../src/shared/app-close";
+import type { AppCloseAnswer, AppCloseRequest } from "../../src/shared/app-close";
 import type { ServiceStatus } from "../../src/shared/service-status";
 import { UPDATE_STATE_CHANNEL, type UpdateSnapshot } from "../../src/shared/update-state";
+import { FIRST_FRAME_CHANNEL } from "../../src/shared/first-frame";
+import {
+  WINDOW_STATE_NOTICE_CHANNEL,
+  WINDOW_STATE_NOTICES_CHANNEL,
+} from "../../src/shared/window-state-notice";
+import type { RuntimeConfig } from "../../src/lib/desktop-bridge-types";
+import { applyDocumentAppZoom, setAppZoom } from "./app-zoom";
 import { cliHostBridge } from "./cli-host-bridge";
 import { notchHostBridge } from "./notch-host-bridge";
 import { installPluginTabPortRelay, pluginTabsHostBridge } from "./plugin-tabs-host-bridge";
 
+applyDocumentAppZoom();
+
 type RouteType = "workflow" | "session";
 type DesktopTheme = "light" | "dark";
-
-interface RuntimeConfig {
-  baseUrl: string;
-}
 
 interface NotificationClickPayload {
   feature_id: number;
@@ -150,7 +156,18 @@ function onFileDrop(cb: (payload: FileDropPayload) => void): () => void {
 contextBridge.exposeInMainWorld("cadencr", {
   isElectron: true,
   usesCustomWindowControls: process.platform === "linux",
-  runtimeConfig: (): Promise<RuntimeConfig> => ipcRenderer.invoke("runtime-config"),
+  runtimeConfig: async (): Promise<RuntimeConfig> => {
+    const config: RuntimeConfig = await ipcRenderer.invoke("runtime-config");
+    // The window loads beside the service, before main has read the app zoom:
+    // it is known now, before the app renders anything.
+    applyDocumentAppZoom();
+    return config;
+  },
+  reportFirstFrame: (background: string | null): void => {
+    ipcRenderer.send(FIRST_FRAME_CHANNEL, background);
+  },
+  setInterfaceLanguage: (language: string): Promise<void> =>
+    ipcRenderer.invoke("app:set-interface-language", language),
   readFileBase64: (handle: string): Promise<string> =>
     ipcRenderer.invoke("fs:read-file-base64", handle),
   suppressNextNativeContextMenu: (): void => {
@@ -180,15 +197,18 @@ contextBridge.exposeInMainWorld("cadencr", {
     onIpc("notification-fallback", cb),
   onCloseRequested: (cb: (request: AppCloseRequest) => void): (() => void) =>
     onIpc("app:close-requested", cb),
-  confirmClose: (choice?: AppCloseChoice): Promise<void> =>
-    ipcRenderer.invoke("app:confirm-close", choice),
-  acknowledgeCloseRequest: (): Promise<void> => ipcRenderer.invoke("app:acknowledge-close"),
-  cancelClose: (): Promise<void> => ipcRenderer.invoke("app:cancel-close"),
+  confirmClose: (id: number, answer: AppCloseAnswer): Promise<void> =>
+    ipcRenderer.invoke("app:confirm-close", { id, resumeAgents: answer.resumeAgents }),
+  acknowledgeCloseRequest: (id: number): Promise<void> =>
+    ipcRenderer.invoke("app:acknowledge-close", id),
+  cancelClose: (id: number): Promise<void> => ipcRenderer.invoke("app:cancel-close", id),
   requestQuit: (): Promise<void> => ipcRenderer.invoke("app:request-quit"),
   serviceStatus: (): Promise<ServiceStatus> => ipcRenderer.invoke("service:status"),
   restartService: (): Promise<void> => ipcRenderer.invoke("service:restart"),
   onServiceStatus: (cb: (status: ServiceStatus) => void): (() => void) =>
     onIpc("service:status", cb),
+  windowStateNotices: (): Promise<unknown> => ipcRenderer.invoke(WINDOW_STATE_NOTICES_CHANNEL),
+  onWindowStateNotice: (cb: () => void): (() => void) => onIpc(WINDOW_STATE_NOTICE_CHANNEL, cb),
   windowMinimize: (): Promise<void> => ipcRenderer.invoke("app:window-minimize"),
   windowToggleMaximize: (): Promise<void> => ipcRenderer.invoke("app:window-toggle-maximize"),
   windowClose: (): Promise<void> => ipcRenderer.invoke("app:window-close"),
@@ -198,7 +218,7 @@ contextBridge.exposeInMainWorld("cadencr", {
     ipcRenderer.invoke("app:telemetry-relay-status"),
   reportRendererError: (payload: RendererErrorReportPayload): Promise<void> =>
     ipcRenderer.invoke("app:renderer-error", payload),
-  setZoom: (factor: number): Promise<void> => ipcRenderer.invoke("webview:set-zoom", factor),
+  setZoom: setAppZoom,
   setTrafficLightsCenter: (center: number | null): Promise<void> =>
     ipcRenderer.invoke("window:set-traffic-lights-center", center),
   currentTheme: (): Promise<DesktopTheme> => ipcRenderer.invoke("theme:current"),
@@ -293,6 +313,12 @@ contextBridge.exposeInMainWorld("cadencr", {
     ipcRenderer.invoke("browser:set-agent-sharing", tabId, origin, shared),
   resolveBrowserPermissionRequest: (requestId: string, allowed: boolean): Promise<void> =>
     ipcRenderer.invoke("browser:resolve-permission-request", requestId, allowed),
+  listBrowserAgentAccessRequests: (scopeId: number): Promise<BrowserAgentAccessRequest[]> =>
+    ipcRenderer.invoke("browser:list-agent-access-requests", scopeId),
+  resolveBrowserAgentAccessRequest: (requestId: string, allowed: boolean): Promise<void> =>
+    ipcRenderer.invoke("browser:resolve-agent-access-request", requestId, allowed),
+  clearBrowserError: (scopeId: number | null, tabId?: string | null): Promise<void> =>
+    ipcRenderer.invoke("browser:clear-error", scopeId, tabId),
   browserBack: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:back", tabId),
   browserForward: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:forward", tabId),
   browserReload: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:reload", tabId),
@@ -348,6 +374,11 @@ contextBridge.exposeInMainWorld("cadencr", {
     onIpc("browser:permission-request", cb),
   onBrowserPermissionRequestCancelled: (cb: (event: { requestId: string }) => void): (() => void) =>
     onIpc("browser:permission-request-cancelled", cb),
+  onBrowserAgentAccessRequest: (cb: (request: BrowserAgentAccessRequest) => void): (() => void) =>
+    onIpc("browser:agent-access-request", cb),
+  onBrowserAgentAccessRequestCancelled: (
+    cb: (event: { requestId: string }) => void,
+  ): (() => void) => onIpc("browser:agent-access-request-cancelled", cb),
   onBrowserPopupRequestsChanged: (cb: (event: { scopeId: number }) => void): (() => void) =>
     onIpc("browser:popup-requests-changed", cb),
   onBrowserDownloadsChanged: (cb: (snapshot: BrowserDownloadSnapshot) => void): (() => void) =>

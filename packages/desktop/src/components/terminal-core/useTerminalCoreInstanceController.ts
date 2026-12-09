@@ -14,6 +14,7 @@ import { useTerminalWebSocket } from "@/hooks/useTerminalWebSocket";
 import { useCelerittyTransport } from "./useCelerittyTransport";
 import { useCelerittyTerminal } from "./useCelerittyTerminal";
 import { toControlChar } from "@/lib/terminal-keys";
+import { translateUi } from "@/lib/i18n/ui";
 import {
   getFocusedLeaf,
   selectFeatureLayout,
@@ -22,7 +23,7 @@ import {
 import { useLinkRouting } from "@/components/links/LinkRoutingContext";
 import { attachTouchScroll } from "./terminal-touch-scroll";
 import { attachNavigationKeys } from "./terminal-navigation-keys";
-import { pasteTerminalText } from "./terminal-paste";
+import { pasteTerminalText, pressTerminalKey } from "./terminal-native-input";
 import type {
   TerminalCoreInstanceProps,
   TerminalCoreInstanceHandle,
@@ -120,7 +121,9 @@ function useShellSocket(props: TerminalCoreInstanceProps, refs: CoreRefs): Shell
     },
     onExit: (code) => {
       if (!refs.mountedRef.current) return;
-      bridge.deliverClose(`exited (${code})`);
+      bridge.deliverClose(
+        translateUi("workspace.tools.terminal.exited", "exited ({{code}})", { code }),
+      );
       const id = refs.ptyIdRef.current;
       if (id) props.onExit?.(id);
     },
@@ -269,8 +272,9 @@ function useInitialNoticeAndCommand(
  * The pending request is also dropped when the feature layout moves focus to
  * a different pane (e.g. the user clicks the editor while the terminal engine
  * is still initializing). `TabPane` updates `focusedPaneId` on pointer/focus
- * without calling this pane's `blur()`, so without this guard the flush
- * below would steal keyboard focus from the editor once the engine is ready.
+ * (splits on) or tab activation without calling this pane's `blur()`, so
+ * without this guard the flush below would steal keyboard focus from the
+ * editor once the engine is ready.
  * The same applies when a layout hydrates with a non-terminal pane focused
  * after an early focus request: the transition from no layout state has no
  * previous terminal leaf, so the cancel condition keys off the next focused
@@ -422,7 +426,7 @@ export function useTerminalCoreInstanceController(
           t?.blur();
         },
         markForKill: () => (refs.shouldKillRef.current = true),
-        write: (data: string) => t?.write(data),
+        pressKey: (key) => pressTerminalKey(hostRef.current, key),
         getSelection: () => t?.getSelection() ?? null,
         paste: (text: string) => pasteTerminalText(hostRef.current, text),
       };

@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useCallback, useMemo } from "react";
 import { useQueries, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -20,6 +21,7 @@ import {
 import {
   sidebarDisplayValues,
   sidebarPresetValues,
+  sidebarResetValues,
   type SidebarPresetId,
 } from "@/lib/sidebar-presets";
 
@@ -90,11 +92,11 @@ export function seedSettingsFromBatch(
 }
 
 interface SidebarConfigWrites {
-  /** Clears every display option, so the defaults (the Classic preset) apply. */
+  /** Clears every option, behaviour ones included, so the defaults apply; folded blocks stay. */
   reset: () => void;
-  /** Writes a preset's values and clears every option it doesn't set (L1). */
+  /** Writes a preset's values and clears the others it covers (L1); behaviour options stay. */
   applyPreset: (presetId: SidebarPresetId) => void;
-  /** Writes back every display option of a config, undoing a preset. */
+  /** Writes back the options presets cover, undoing a preset; behaviour options stay. */
   restore: (config: SidebarConfig) => void;
   /** A reset or preset write is in flight. */
   isApplying: boolean;
@@ -111,7 +113,18 @@ export function useSidebarConfigWrites(): SidebarConfigWrites {
     mutation: {
       onSuccess: (settings) => seedSettingsFromBatch(queryClient, SIDEBAR_SETTING_KEYS, settings),
       onError: (error) =>
-        toast.error(`Could not update the sidebar: ${apiErrorMessage(error, "Unknown error")}`),
+        toast.error(
+          translateUi(
+            "sidebar.useSidebarSettings.writeFailed",
+            "Could not update the sidebar: {{error}}",
+            {
+              error: apiErrorMessage(
+                error,
+                translateUi("sidebar.useSidebarSettings.unknownError", "Unknown error"),
+              ),
+            },
+          ),
+        ),
     },
   });
   const applyPreset = useCallback(
@@ -122,7 +135,7 @@ export function useSidebarConfigWrites(): SidebarConfigWrites {
     (config: SidebarConfig) => mutate({ data: { values: sidebarDisplayValues(config) } }),
     [mutate],
   );
-  const reset = useCallback(() => applyPreset("classic"), [applyPreset]);
+  const reset = useCallback(() => mutate({ data: { values: sidebarResetValues() } }), [mutate]);
   return useMemo(
     () => ({ reset, applyPreset, restore, isApplying: isPending }),
     [reset, applyPreset, restore, isPending],

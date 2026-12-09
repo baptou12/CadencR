@@ -1,7 +1,8 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { useEffect, useState, type ReactNode } from "react";
+import { apiErrorMessage, retryUnlessSearchRootUnreadable } from "@/lib/api-errors";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
-import { useSetting } from "@/hooks/useSetting";
 import {
   CommandDialog,
   CommandInput,
@@ -10,10 +11,10 @@ import {
   CommandEmpty,
 } from "@/components/ui/command";
 import { useFileSearch, type FileMatchResult } from "@/api/generated";
-import { useEditorState } from "@/hooks/useEditorState";
-import { useOpenFileInNeovim } from "./neovim/useOpenFileInNeovim";
+import { useOpenEditorFile } from "@/hooks/useOpenEditorFile";
 import { FileSymbolIcon } from "./file-icons";
 import { displayGitPath, displayGitTreePath } from "@/lib/git-display-path";
+import { FileSearchNotes } from "@/components/FileSearchNotes";
 
 interface FileSearchDialogProps {
   projectId: number;
@@ -23,6 +24,7 @@ interface FileSearchDialogProps {
 }
 
 const DEBOUNCE_MS = 150;
+const NO_FILES: readonly FileMatchResult[] = [];
 
 export default function FileSearchDialog({
   projectId,
@@ -30,20 +32,21 @@ export default function FileSearchDialog({
   open,
   onOpenChange,
 }: FileSearchDialogProps) {
-  const { activePaneId, openFile } = useEditorState(featureId);
-  // Defined only when the editor pane is actually showing Neovim, which owns
-  // its own buffers — opening a tab in the store would be invisible there.
-  // Mirrors the file tree, the other entry point into "open this file".
-  const openInNeovim = useOpenFileInNeovim(featureId);
-  const { value: maxTabsSetting } = useSetting("editor_max_tabs");
-  const maxTabs = parseInt(maxTabsSetting ?? "10", 10);
+  const { t } = useUiTranslation();
+  const openFile = useOpenEditorFile(featureId);
 
   const [searchQuery, setSearchQuery] = useState("");
   const debouncedQuery = useDebouncedValue(searchQuery, DEBOUNCE_MS);
 
-  const { data, isLoading } = useFileSearch(
+  const { data, error, isLoading } = useFileSearch(
     { project_id: projectId, feature_id: featureId, query: debouncedQuery || undefined },
-    { query: { enabled: open, placeholderData: keepPreviousData } },
+    {
+      query: {
+        enabled: open,
+        placeholderData: keepPreviousData,
+        retry: retryUnlessSearchRootUnreadable,
+      },
+    },
   );
 
   // Reset search when dialog opens
@@ -54,12 +57,13 @@ export default function FileSearchDialog({
   }, [open]);
 
   function handleSelect(filePath: string) {
-    if (openInNeovim) openInNeovim(filePath);
-    else openFile(activePaneId ?? "main", filePath, maxTabs);
+    openFile(filePath);
     onOpenChange(false);
   }
 
-  const files = data?.files ?? [];
+  // React Query keeps a query's last data when it fails: rows from before the
+  // failure would point into a folder the search can no longer read.
+  const files = error ? NO_FILES : (data?.files ?? NO_FILES);
   const firstPath = files[0]?.path ?? "";
   const [selectedValue, setSelectedValue] = useState("");
 
@@ -71,19 +75,30 @@ export default function FileSearchDialog({
   return (
     <CommandDialog
       open={open}
+      title={t("search.files.title", "Search files")}
       onOpenChange={onOpenChange}
       commandProps={{ shouldFilter: false, value: selectedValue, onValueChange: setSelectedValue }}
     >
       <CommandInput
-        placeholder="Search files..."
+        placeholder={t("search.files.placeholder", "Search files...")}
         value={searchQuery}
         onValueChange={setSearchQuery}
       />
       <CommandList>
+        {!error && <FileSearchNotes gaps={data} className="px-3 pt-2 pb-1" />}
         {isLoading && files.length === 0 && (
-          <div className="py-6 text-center text-sm text-muted-foreground">Loading…</div>
+          <div className="py-6 text-center text-sm text-muted-foreground">
+            {t("search.files.loading", "Loading…")}
+          </div>
         )}
-        {!isLoading && files.length === 0 && <CommandEmpty>No files found.</CommandEmpty>}
+        {error ? (
+          <div role="alert" className="py-6 text-center text-sm text-destructive">
+            {apiErrorMessage(error, t("palette.errors.files", "File search failed"))}
+          </div>
+        ) : null}
+        {!error && !isLoading && files.length === 0 && (
+          <CommandEmpty>{t("search.files.empty", "No files found.")}</CommandEmpty>
+        )}
         {files.map((file) => (
           <FileResultItem key={file.path} file={file} onSelect={handleSelect} />
         ))}

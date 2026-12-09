@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::{AssertSqlSafe, FromRow, SqlitePool};
+use sqlx::{AssertSqlSafe, FromRow, SqliteConnection, SqlitePool};
 
 use super::super::models::{AgentMessageOrigin, AgentMessageRow};
 use crate::error::AppError;
@@ -29,19 +29,7 @@ pub(super) async fn attach_message_origins(
     if message_ids.is_empty() {
         return Ok(());
     }
-    let origins = match fetch_origins(pool, &message_ids).await {
-        Ok(origins) => origins,
-        Err(sqlx::Error::Database(db_err))
-            if db_err
-                .message()
-                .contains("no such table: agent_message_origins") =>
-        {
-            // Minimal unit-test schemas omit `agent_message_origins`; avoid a
-            // hot-path `sqlite_master` probe on every hydrated session load.
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let origins = fetch_origins(pool, &message_ids).await?;
     if origins.is_empty() {
         return Ok(());
     }
@@ -56,7 +44,7 @@ pub(super) async fn attach_message_origins(
 pub(crate) async fn get_message_origin(
     pool: &SqlitePool,
     message_id: i64,
-) -> Result<Option<AgentMessageOrigin>, AppError> {
+) -> Result<Option<AgentMessageOrigin>, sqlx::Error> {
     let row = sqlx::query_as::<_, OriginRow>(
         "SELECT message_id, origin_kind, source_session_id, source_feature_id,
                 source_project_id, source_message_id, note, created_at
@@ -66,6 +54,31 @@ pub(crate) async fn get_message_origin(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(AgentMessageOrigin::from))
+}
+
+/// Record where a message came from, in the transaction that inserted it.
+/// `created_at` is the time of this write.
+pub(crate) async fn insert_message_origin(
+    connection: &mut SqliteConnection,
+    message_id: i64,
+    origin: &AgentMessageOrigin,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO agent_message_origins
+         (message_id, origin_kind, source_session_id, source_feature_id, source_project_id,
+          source_message_id, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(message_id)
+    .bind(&origin.origin_kind)
+    .bind(origin.source_session_id)
+    .bind(origin.source_feature_id)
+    .bind(origin.source_project_id)
+    .bind(origin.source_message_id)
+    .bind(&origin.note)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 pub(crate) fn origin_matches_session_generated(

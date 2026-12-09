@@ -8,6 +8,7 @@ import {
 import { collapseTurnsToSummary, isCountableTool } from "@/lib/agent-stream-summary";
 import {
   isRestartContinuationMessage,
+  isUiSubmissionMessage,
   isRestartInterruptionMarker,
 } from "@/lib/agent-message-origin";
 import { isAgentCardCarrier } from "@/lib/spawned-session";
@@ -56,6 +57,23 @@ export function flowStreamingBlockId(
   return streamingBlockId !== null && blocks.at(-1)?.id === streamingBlockId
     ? streamingBlockId
     : undefined;
+}
+
+/**
+ * The streaming block that opens a reply: text right after the prompt, with
+ * nothing of the reply on screen yet. Its first chunk shows without the
+ * per-word fade; its later chunks and every later block of the reply fade.
+ */
+export function replyOpenerBlockId(
+  blocks: readonly AgentBlockData[],
+  streamingBlockId: string | null,
+): string | null {
+  const last = blocks.at(-1);
+  if (streamingBlockId === null || last?.id !== streamingBlockId || last.type !== "text") {
+    return null;
+  }
+  const previous = blocks.at(-2);
+  return previous === undefined || previous.type === "user_message" ? last.id : null;
 }
 
 /**
@@ -156,6 +174,8 @@ function groupDisplayItems(blocks: AgentBlockData[], options: GroupOptions): Dis
 }
 
 function isHiddenByRenderer(block: AgentBlockData): boolean {
+  // A widget's answer shows as the widget it locked, not as a message.
+  if (isUiSubmissionMessage(block)) return true;
   if (shouldGateFullContent(block)) return false;
   if (block.type === "thinking") return !block.content.trim();
   // A todo update draws nothing (the composer's todos instrument shows it); as

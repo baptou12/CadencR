@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { memo, type ComponentType, type ReactElement, type ReactNode, type RefObject } from "react";
 import type { LucideProps } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -35,6 +36,8 @@ interface AgentSessionFrameProps extends Pick<
   status: LiveAgentStatus;
   blocks: AgentBlockData[];
   streamContent: ReactNode;
+  /** Above the full-page transcript, outside its scroller (notices about the whole conversation). */
+  topContent?: ReactNode;
   bottomContent: ReactNode;
   onToggle: () => void;
   IconComponent: ComponentType<LucideProps>;
@@ -56,6 +59,7 @@ export const AgentSessionFrame = memo(function AgentSessionFrame({
   status,
   blocks,
   streamContent,
+  topContent,
   bottomContent,
   onToggle,
   IconComponent,
@@ -69,6 +73,7 @@ export const AgentSessionFrame = memo(function AgentSessionFrame({
   onToggleMaximize,
   wsSessionId,
 }: AgentSessionFrameProps): ReactElement {
+  const { t } = useUiTranslation();
   const historyFailed = useHasHistoryLoadFailure(wsSessionId);
   // An empty transcript whose history is still on its way is not a new
   // conversation: it must not flash the empty state before its messages.
@@ -76,6 +81,7 @@ export const AgentSessionFrame = memo(function AgentSessionFrame({
   if (!collapsible) {
     return (
       <div ref={containerRef} className={cn("flex h-full flex-col", className)}>
+        {topContent}
         <TranscriptArea
           isIdle={isIdle}
           historyFailed={historyFailed}
@@ -124,7 +130,7 @@ export const AgentSessionFrame = memo(function AgentSessionFrame({
               {historyFailed ? (
                 <AgentSessionHistoryFailure sessionId={wsSessionId} variant="empty" />
               ) : (
-                "No output yet"
+                t("conversation.stream.agentSessionFrame.noOutputYet", "No output yet")
               )}
             </div>
           ) : (
@@ -186,8 +192,9 @@ function TranscriptArea({
   // No bottom padding: the dissolve is anchored to this box's bottom
   // edge, which is where the scroller clips. The last message's
   // breathing room lives inside the scroller — see `STREAM_BOTTOM_GAP_PX`.
+  // The phone's one-line header leaves less room, so 8px above the stream.
   return (
-    <div className="flex-1 min-h-0 px-4 pt-4" style={STREAM_DISSOLVE_STYLE}>
+    <div className="flex-1 min-h-0 px-4 pt-4 phone:pt-2" style={STREAM_DISSOLVE_STYLE}>
       {streamContent}
     </div>
   );

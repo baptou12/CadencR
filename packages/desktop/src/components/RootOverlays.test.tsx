@@ -61,6 +61,9 @@ vi.mock("@/components/KeyboardShortcutsModal", () => ({
   KeyboardShortcutsModal: () => null,
 }));
 
+vi.mock("@/components/editor/PluginEditorPresenceKeeper", () => ({
+  PluginEditorPresenceKeeper: () => null,
+}));
 vi.mock("@/components/plugin-tabs/PluginTabPresenceKeeper", () => ({
   PluginTabPresenceKeeper: () => null,
 }));
@@ -69,12 +72,16 @@ vi.mock("@/components/UnifiedAgentsShortcut", () => ({
   UnifiedAgentsShortcut: () => null,
 }));
 
-vi.mock("@/components/PostUpdateChangelogDialog", () => ({
-  PostUpdateChangelogDialog: () => null,
+vi.mock("@/components/LaunchDialogs", () => ({
+  LaunchDialogs: () => null,
 }));
 
 vi.mock("@/components/theme/ThemeDrawer", () => ({
   ThemeDrawer: () => null,
+}));
+
+vi.mock("@/components/season/SeasonEffects", () => ({
+  SeasonEffects: () => null,
 }));
 
 vi.mock("@/components/ArchiveCleanupNotices", () => ({

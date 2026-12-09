@@ -1,4 +1,5 @@
 import type { AgentMessageOrigin } from "@/api/generated";
+import type { UiTranslator } from "@/lib/i18n/ui";
 import type { AgentBlockData } from "@/types/agent-block";
 import { parseGeneratedSessionGate } from "@/lib/session-gate";
 import { parseGeneratedSessionReply } from "@/lib/session-reply";
@@ -19,6 +20,7 @@ export const RESTART_INTERRUPTION = "restart";
  * had left running after its turn ended.
  */
 export const RESTART_BACKGROUND_INTERRUPTION = "restart_background";
+export const QUIT_BACKGROUND_INTERRUPTION = "quit_background";
 
 /** `turn_interrupted` content for a turn the user stopped by quitting Cadencr. */
 export const QUIT_INTERRUPTION = "quit";
@@ -36,7 +38,9 @@ export function isServiceStopMarker(block: AgentBlockData): boolean {
   return (
     isRestartInterruptionMarker(block) ||
     (block.type === "turn_interrupted" &&
-      (block.content === QUIT_INTERRUPTION || block.content === RESTART_BACKGROUND_INTERRUPTION))
+      (block.content === QUIT_INTERRUPTION ||
+        block.content === RESTART_BACKGROUND_INTERRUPTION ||
+        block.content === QUIT_BACKGROUND_INTERRUPTION))
   );
 }
 
@@ -44,26 +48,96 @@ export function isServiceStopMarker(block: AgentBlockData): boolean {
 const RESTART_CONTINUATION_NOTE = "restart_continuation";
 
 /**
+ * Why Cadencr itself resumed a conversation: a restart cut its turn off, its
+ * agent process died mid-turn, or the provider stayed unreachable.
+ */
+export type ContinuationCause = "restart" | "agentExit" | "providerRetry";
+
+/** `agent_message_origins.note` → why Cadencr sent that "continue" prompt. */
+const CONTINUATION_CAUSES = new Map<string, ContinuationCause>([
+  [RESTART_CONTINUATION_NOTE, "restart"],
+  ["agent_exit_continuation", "agentExit"],
+  ["provider_retry_continuation", "providerRetry"],
+]);
+
+/** A user message Cadencr itself wrote, marked with `note`. */
+function isSystemGeneratedMessage(block: AgentBlockData, note: string): boolean {
+  return (
+    block.type === "user_message" &&
+    block.origin?.originKind === "system_generated" &&
+    block.origin.note === note
+  );
+}
+
+/**
  * Cadencr's own "continue" prompt, sent when a restart (an app update, a
  * rebuild, a crash) cut the conversation's turn off — not the person's words.
  */
 export function isRestartContinuationMessage(block: AgentBlockData): boolean {
-  return (
-    block.type === "user_message" &&
-    block.origin?.originKind === "system_generated" &&
-    block.origin.note === RESTART_CONTINUATION_NOTE
-  );
+  return isSystemGeneratedMessage(block, RESTART_CONTINUATION_NOTE);
+}
+
+/** Why Cadencr sent this "continue" prompt; null for any other message. */
+export function continuationCause(block: AgentBlockData): ContinuationCause | null {
+  if (block.type !== "user_message" || block.origin?.originKind !== "system_generated") return null;
+  return CONTINUATION_CAUSES.get(block.origin.note ?? "") ?? null;
+}
+
+/** `agent_message_origins.note` of a `cadencr-ui` widget's answer (`prompt.send` `source`). */
+const UI_SUBMISSION_NOTE = "ui_submission";
+
+/**
+ * The state a `cadencr-ui` widget sent when the user pressed its submit
+ * button: the agent reads it, the transcript shows the locked widget instead.
+ */
+export function isUiSubmissionMessage(block: AgentBlockData): boolean {
+  return isSystemGeneratedMessage(block, UI_SUBMISSION_NOTE);
+}
+
+/** Translate the generated interruption while preserving the canonical transcript. */
+export function interruptedToolResultText(
+  block: AgentBlockData,
+  t: UiTranslator,
+): string | undefined {
+  if (
+    block.type !== "tool_result" ||
+    !block.isError ||
+    block.origin?.originKind !== "system_generated"
+  ) {
+    return undefined;
+  }
+  switch (block.origin.note) {
+    case "tool_interrupted_by_restart":
+      return t(
+        "conversation.stream.toolInterruption.restart",
+        "Interrupted: Cadencr restarted before this finished.",
+      );
+    case "tool_interrupted_by_quit":
+      return t(
+        "conversation.stream.toolInterruption.quit",
+        "Stopped: Cadencr quit before this finished.",
+      );
+    case "tool_interrupted_by_user":
+      return t("conversation.stream.toolInterruption.user", "Stopped by the user.");
+    case "tool_interrupted_by_agent_exit":
+      return t(
+        "conversation.stream.toolInterruption.agentExit",
+        "Interrupted: the agent process ended before this finished.",
+      );
+    default:
+      return undefined;
+  }
 }
 
 /**
  * A message that carries its own name and time instead of the stream's
  * "User · time" line: one another agent sent (a plain bubble with a sender
- * tab), or Cadencr's restart continuation (a "Resumed after restart" divider).
+ * tab), or Cadencr's own "continue" prompt (a "Resumed after…" divider).
  * Agent replies and gates render as their own cards instead (see
  * renderGeneratedSessionMessage).
  */
 export function hasSenderTab(block: AgentBlockData): boolean {
-  if (isRestartContinuationMessage(block)) return true;
+  if (continuationCause(block)) return true;
   return (
     isAgentSentMessage(block) &&
     !parseGeneratedSessionReply(block.content, block.origin) &&

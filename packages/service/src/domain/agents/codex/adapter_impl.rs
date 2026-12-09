@@ -27,7 +27,15 @@ impl AgentRuntimeAdapter for CodexAdapter {
         &self,
         _cwd: Option<&std::path::Path>,
     ) -> Result<Option<super::runtime::ProviderProfilesResponse>, RuntimeError> {
-        Ok(Some(profile_runtime::profile_catalog()))
+        profile_runtime::profile_catalog().map(Some)
+    }
+
+    fn default_profile_id(&self) -> Option<&'static str> {
+        Some("default")
+    }
+
+    fn active_profile_id(&self) -> Result<Option<String>, RuntimeError> {
+        profiles::active_id().map_err(RuntimeError::Profile)
     }
 
     async fn resolve_profile(
@@ -45,7 +53,7 @@ impl AgentRuntimeAdapter for CodexAdapter {
         _read_pool: &sqlx::SqlitePool,
         cwd: Option<&std::path::Path>,
         profile: Option<&str>,
-    ) -> ProviderCatalogEntry {
+    ) -> Result<ProviderCatalogEntry, RuntimeError> {
         profile_runtime::catalog_for_profile(profile, cwd).await
     }
 
@@ -167,13 +175,15 @@ impl AgentRuntimeAdapter for CodexAdapter {
         content: Value,
         config: RuntimeSpawnConfig,
     ) -> Result<Box<dyn AgentRuntimeSession>, RuntimeError> {
-        let client =
-            CodexAppServerClient::spawn_with_options(spawn_options::app_server_spawn_options(
-                config.env.clone(),
-                config.env_unset.clone(),
-                Some(config.cwd.clone()),
-            ))
-            .await?;
+        let mut options = spawn_options::app_server_spawn_options(
+            config.env.clone(),
+            config.env_unset.clone(),
+            Some(config.cwd.clone()),
+        );
+        if config.purpose.is_none() {
+            options.child_session = crate::domain::agents::process_sessions::new();
+        }
+        let client = CodexAppServerClient::spawn_with_options(options).await?;
         let secrets = app_server_failure::secrets(config.env.as_ref());
         let startup = async {
             client.initialize().await?;
@@ -215,7 +225,7 @@ impl AgentRuntimeAdapter for CodexAdapter {
         let mut mcp_status_rx = client.subscribe();
         let mcp_config = launch::effective_thread_config(&config, &effective_config);
         let mcp_server_names = mcp_server_names(&mcp_config);
-        let browser_trust = trusted_mcp::browser_trust(&config, &effective_config);
+        let mcp_trust = trusted_mcp::mcp_trust(&config, &effective_config);
         let thread_id = launch::start_or_resume_thread(&client, &config, &mcp_config).await?;
         let session = CodexSession::new(
             client.clone(),
@@ -233,7 +243,7 @@ impl AgentRuntimeAdapter for CodexAdapter {
                 access_mode: config.access_mode,
                 cwd: config.cwd,
                 context_window: None,
-                browser_trust,
+                mcp_trust,
             },
         );
         // Start the turn before reading MCP statuses: `mcpServerStatus/list`

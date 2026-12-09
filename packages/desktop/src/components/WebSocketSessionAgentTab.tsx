@@ -1,13 +1,15 @@
+import { translateUi, useUiTranslation } from "@/lib/i18n/ui";
 import { useCallback, useLayoutEffect, useMemo, useRef, type ReactElement } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { BotIcon } from "lucide-react";
-import { AgentSession } from "@/components/agent-session";
+import { AgentIcon } from "@/components/AgentIcon";
+import { LazyAgentSession } from "@/components/lazy/agent-session-chunk";
+import { LazyBoundary } from "@/components/lazy/LazyBoundary";
 import { SessionInfoMcpServersProvider } from "@/components/agent-session/McpServersRow";
 import { isNewConversation } from "@/components/agent-session/AgentSessionHistoryFailure";
 import { resolveWorktreeChoice } from "@/lib/worktree-mode";
 import { toastError } from "@/lib/api-errors";
 import { checkoutSelectedBranch, saveWorktreeChoice } from "@/components/worktree-send-helpers";
-import type { FirstPromptBranchSetup } from "@/lib/ws-envelope";
+import type { FirstPromptBranchSetup, PromptDispatchOptions } from "@/lib/ws-envelope";
 import type { FeatureTabDef } from "@/components/feature-layout/types";
 import { useCheckoutBranch, useSetFeatureSetting } from "@/api/generated";
 import type { PromptAttachmentPayload } from "@/types/agent-types";
@@ -68,7 +70,7 @@ function useSessionConfigControls(
 ): SessionConfigControls | undefined {
   return useMemo<SessionConfigControls | undefined>(
     () =>
-      controls.ws.runtimeSessionId
+      controls.ws.runtimeConfigReady || controls.ws.runtimeSessionId
         ? {
             config: controls.ws.sessionConfig,
             loading: controls.ws.sessionConfigLoading,
@@ -83,6 +85,7 @@ function useSessionConfigControls(
       controls.ws.pendingSessionConfigId,
       controls.ws.requestSessionConfig,
       controls.ws.runtimeSessionId,
+      controls.ws.runtimeConfigReady,
       controls.ws.sessionConfig,
       controls.ws.sessionConfigError,
       controls.ws.sessionConfigLoading,
@@ -105,86 +108,89 @@ function AgentTabContent({
     args;
   const sessionConfigControls = useSessionConfigControls(controls);
   const callbacks = useStableSessionCallbacks(controls);
+  const { t } = useUiTranslation();
   return (
     <SessionInfoMcpServersProvider
       mcpServers={controls.ws.mcpServers}
       error={controls.ws.mcpServersError}
     >
-      <AgentSession
-        ref={refs.agent}
-        agentType="session"
-        featureId={featureId}
-        projectId={projectId}
-        wsSessionId={sessionId}
-        sessionId={controls.ws.sessionDbId ?? undefined}
-        blocks={controls.ws.blocks}
-        rootBlocks={controls.ws.rootBlocks}
-        toolResultMap={controls.ws.toolResultMap}
-        historyPrependDisplayOffset={controls.ws.historyPrependDisplayOffset}
-        status={controls.ws.status}
-        isCompacting={controls.ws.isCompacting}
-        lifecycle={controls.ws.lifecycle}
-        turnClock={controls.ws.turnClock}
-        onSend={onSend}
-        onStop={controls.ws.interrupt}
-        disabled={hasAccessModes && controls.isAccessModePending}
-        pendingPermission={controls.ws.pendingPermission}
-        onPermissionDecision={callbacks.onPermissionDecision}
-        isSubmittingPermission={controls.ws.isSubmittingPermission}
-        pendingQuestions={
-          controls.ws.pendingQuestions.length > 0 ? controls.ws.pendingQuestions : undefined
-        }
-        pendingQuestionRequestId={controls.ws.pendingRequestId}
-        onAnswerSubmit={controls.ws.respondToQuestion}
-        permissionMode={controls.ws.permissionMode}
-        enabledOptInModes={controls.enabledOptInModes}
-        providerModes={controls.providerModes}
-        providerAccessModes={controls.providerAccessModes}
-        accessMode={hasAccessModes ? controls.accessMode : undefined}
-        accessModeDefault={hasAccessModes ? controls.accessModeDefault : undefined}
-        isAccessModePending={hasAccessModes ? controls.isAccessModePending : false}
-        onAccessModeChange={hasAccessModes ? controls.handleAccessModeChange : undefined}
-        agentCatalog={controls.agentCatalog}
-        onPermissionModeToggle={controls.handlePermissionModeToggle}
-        onPermissionModeSet={controls.handlePermissionModeSet}
-        modelSupportsAutoMode={controls.modelSupportsAutoMode}
-        steeringAcknowledged={controls.steeringAcknowledged}
-        pendingPlanApproval={controls.ws.pendingPlanApproval}
-        onPlanApprove={controls.ws.approvePlan}
-        onPlanRequestChanges={controls.ws.requestPlanChanges}
-        onGateClose={callbacks.onGateClose}
-        contextUsage={controls.ws.contextUsage}
-        selection={controls.ws.currentSelection}
-        onProviderChange={controls.ws.setProvider}
-        onModelChange={callbacks.onModelChange}
-        currentThinkingEffort={controls.ws.currentThinkingEffort}
-        onThinkingEffortChange={callbacks.onThinkingEffortChange}
-        fastMode={controls.ws.fastMode}
-        onFastModeChange={callbacks.onFastModeChange}
-        runtimeProvider={controls.ws.currentSelection?.providerId}
-        runtimeSessionId={controls.ws.runtimeSessionId || undefined}
-        sessionConfigControls={sessionConfigControls}
-        slashCommandsOverride={data.session?.slashCommands ?? NO_SLASH_COMMANDS}
-        slashCommandsLoading={data.session?.slashCommandsLoading ?? false}
-        slashCommandsError={data.session?.slashCommandsError ?? null}
-        promptCommandPolicy={data.session?.promptCommandPolicy}
-        todos={agentVisible ? (data.session?.todos ?? null) : null}
-        disableShortcuts={!hotkeysEnabled}
-        agentTabActive={agentVisible && hotkeysEnabled}
-        claudeProfileSelection={controls.claudeProfile}
-        historyGaps={controls.ws.historyGaps}
-        onFillHistoryGap={controls.ws.fillHistoryGap}
-        onLoadPromptTurn={controls.ws.loadPromptTurn}
-        worktreeMode={controls.worktreeMode}
-        onWorktreeModeChange={controls.setWorktreeMode}
-        worktreeProjectId={projectId}
-        worktreeDefaultBranch={data.defaultBranch}
-        worktreeProjectPath={data.projectPath}
-        worktreeSelectedBranch={controls.selectedBranch}
-        onWorktreeBranchChange={controls.setSelectedBranch}
-        openingPreview={args.openingPreview}
-        className="h-full"
-      />
+      <LazyBoundary label={t("lazy.labels.conversation", "conversation")}>
+        <LazyAgentSession
+          ref={refs.agent}
+          agentType="session"
+          featureId={featureId}
+          projectId={projectId}
+          wsSessionId={sessionId}
+          sessionId={controls.ws.sessionDbId ?? undefined}
+          blocks={controls.ws.blocks}
+          rootBlocks={controls.ws.rootBlocks}
+          toolResultMap={controls.ws.toolResultMap}
+          historyPrependDisplayOffset={controls.ws.historyPrependDisplayOffset}
+          status={controls.ws.status}
+          isCompacting={controls.ws.isCompacting}
+          lifecycle={controls.ws.lifecycle}
+          turnClock={controls.ws.turnClock}
+          onSend={onSend}
+          onStop={controls.ws.interrupt}
+          disabled={hasAccessModes && controls.isAccessModePending}
+          pendingPermission={controls.ws.pendingPermission}
+          onPermissionDecision={callbacks.onPermissionDecision}
+          isSubmittingPermission={controls.ws.isSubmittingPermission}
+          pendingQuestions={
+            controls.ws.pendingQuestions.length > 0 ? controls.ws.pendingQuestions : undefined
+          }
+          pendingQuestionRequestId={controls.ws.pendingRequestId}
+          onAnswerSubmit={controls.ws.respondToQuestion}
+          permissionMode={controls.ws.permissionMode}
+          enabledOptInModes={controls.enabledOptInModes}
+          providerModes={controls.providerModes}
+          providerAccessModes={controls.providerAccessModes}
+          accessMode={hasAccessModes ? controls.accessMode : undefined}
+          accessModeDefault={hasAccessModes ? controls.accessModeDefault : undefined}
+          isAccessModePending={hasAccessModes ? controls.isAccessModePending : false}
+          onAccessModeChange={hasAccessModes ? controls.handleAccessModeChange : undefined}
+          agentCatalog={controls.agentCatalog}
+          onPermissionModeToggle={controls.handlePermissionModeToggle}
+          onPermissionModeSet={controls.handlePermissionModeSet}
+          modelSupportsAutoMode={controls.modelSupportsAutoMode}
+          steeringAcknowledged={controls.steeringAcknowledged}
+          pendingPlanApproval={controls.ws.pendingPlanApproval}
+          onPlanApprove={controls.ws.approvePlan}
+          onPlanRequestChanges={controls.ws.requestPlanChanges}
+          onGateClose={callbacks.onGateClose}
+          contextUsage={controls.ws.contextUsage}
+          selection={controls.ws.currentSelection}
+          onProviderChange={controls.ws.setProvider}
+          onModelChange={callbacks.onModelChange}
+          currentThinkingEffort={controls.ws.currentThinkingEffort}
+          onThinkingEffortChange={callbacks.onThinkingEffortChange}
+          fastMode={controls.ws.fastMode}
+          onFastModeChange={callbacks.onFastModeChange}
+          runtimeProvider={controls.ws.currentSelection?.providerId}
+          runtimeSessionId={controls.ws.runtimeSessionId || undefined}
+          sessionConfigControls={sessionConfigControls}
+          slashCommandsOverride={data.session?.slashCommands ?? NO_SLASH_COMMANDS}
+          slashCommandsLoading={data.session?.slashCommandsLoading ?? false}
+          slashCommandsError={data.session?.slashCommandsError ?? null}
+          promptCommandPolicy={data.session?.promptCommandPolicy}
+          todos={agentVisible ? (data.session?.todos ?? null) : null}
+          disableShortcuts={!hotkeysEnabled}
+          agentTabActive={agentVisible && hotkeysEnabled}
+          claudeProfileSelection={controls.claudeProfile}
+          historyGaps={controls.ws.historyGaps}
+          onFillHistoryGap={controls.ws.fillHistoryGap}
+          onLoadPromptTurn={controls.ws.loadPromptTurn}
+          worktreeMode={controls.worktreeMode}
+          onWorktreeModeChange={controls.setWorktreeMode}
+          worktreeProjectId={projectId}
+          worktreeDefaultBranch={data.defaultBranch}
+          worktreeProjectPath={data.projectPath}
+          worktreeSelectedBranch={controls.selectedBranch}
+          onWorktreeBranchChange={controls.setSelectedBranch}
+          openingPreview={args.openingPreview}
+          className="h-full"
+        />
+      </LazyBoundary>
     </SessionInfoMcpServersProvider>
   );
 }
@@ -202,14 +208,15 @@ export function changeFastMode(controls: SessionControls, enabled: boolean): Pro
 }
 
 export function useAgentTab(args: UseSessionTabsArgs): FeatureTabDef {
+  const { t } = useUiTranslation();
   const { sessionId, featureId, projectId, data, controls, refs, agentVisible, hotkeysEnabled } =
     args;
   const onSend = useAgentSendHandler({ featureId, projectId, data, controls });
   const hasAccessModes = controls.providerAccessModes.length > 0;
   return useMemo(
     () => ({
-      label: "Agent",
-      Icon: BotIcon,
+      label: t("conversation.webSocketSessionAgentTab.agentTab", "Agent"),
+      Icon: AgentIcon,
       shortcutId: "pane-agent",
       content: <AgentTabContent args={args} onSend={onSend} hasAccessModes={hasAccessModes} />,
     }),
@@ -225,6 +232,7 @@ export function useAgentTab(args: UseSessionTabsArgs): FeatureTabDef {
       projectId,
       refs.agent,
       sessionId,
+      t,
     ],
   );
 }
@@ -238,7 +246,9 @@ function useAgentSendHandler(args: {
   text: string,
   attachments?: PromptAttachmentPayload[],
   claudeProfile?: string,
+  options?: Pick<PromptDispatchOptions, "source" | "messageUuid">,
 ) => Promise<void> {
+  const { t } = useUiTranslation();
   const { featureId, projectId } = args;
   const queryClient = useQueryClient();
   const setFeatureSetting = useSetFeatureSetting();
@@ -247,7 +257,7 @@ function useAgentSendHandler(args: {
   // and so the composer's context, on every stream delta.
   const latest = useLatestRef(args);
   return useCallback(
-    async (text, attachments, claudeProfile) => {
+    async (text, attachments, claudeProfile, options) => {
       const { data, controls } = latest.current;
       if (text.trim() === "/clear") {
         controls.ws.clearSession();
@@ -266,8 +276,9 @@ function useAgentSendHandler(args: {
         selectedBranch: controls.selectedBranch,
         defaultBranch: data.defaultBranch,
       });
-      // First-prompt branch provisioning the backend acts on *after* auto-naming
-      // (so the new branch carries the feature's name). `undefined` = no setup.
+      // First-prompt branch provisioning, done by the backend: a new worktree's
+      // branch starts provisional and takes the feature's name once auto-named;
+      // a "From branch" fork waits for that name. `undefined` = no setup.
       let branchSetup: FirstPromptBranchSetup | undefined;
       if (isFirstPrompt) {
         if (choice.backendMode === "skip") {
@@ -298,19 +309,41 @@ function useAgentSendHandler(args: {
       // initializes; a rejection hands the text back to the composer.
       try {
         if (controls.ws.isCompacting && attachments?.length) {
-          throw new Error("Keep attachments in the composer until compaction finishes.");
+          throw new Error(
+            translateUi(
+              "conversation.webSocketSessionAgentTab.keepAttachmentsInTheComposerUntilCompactionFinishes",
+              "Keep attachments in the composer until compaction finishes.",
+            ),
+          );
+        }
+        // The service would refuse it: only typed prompts wait out a compaction.
+        if (controls.ws.isCompacting && options?.source) {
+          throw new Error(
+            translateUi(
+              "conversation.webSocketSessionAgentTab.submitAgainAfterCompaction",
+              "Compaction is in progress. Submit again once it finishes.",
+            ),
+          );
         }
         await controls.ws.deliverPrompt(text, {
           attachments,
           branchSetup,
           claudeProfile: claudeProfile ?? claudeProfileForPrompt(controls),
+          source: options?.source,
+          messageUuid: options?.messageUuid,
         });
       } catch (error) {
-        toastError(error, "Message not sent");
+        // A widget's answer says it under the widget instead.
+        if (!options?.source) {
+          toastError(
+            error,
+            t("conversation.webSocketSessionAgentTab.messageNotSent", "Message not sent"),
+          );
+        }
         throw error;
       }
     },
-    [checkoutMutateAsync, featureId, latest, projectId, queryClient, setFeatureSetting],
+    [checkoutMutateAsync, featureId, latest, projectId, queryClient, setFeatureSetting, t],
   );
 }
 

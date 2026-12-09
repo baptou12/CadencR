@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import {
   useCallback,
   useEffect,
@@ -24,6 +25,7 @@ import { apiErrorMessage } from "@/lib/api-errors";
 import { restrictPermissionModesToSession } from "@/lib/host-rendered-config-options";
 import { useResolvedModelContext } from "@/contexts/ResolvedModelContext";
 import { useWebSocketSession } from "@/hooks/useWebSocketSession";
+import { useSessionConfigLoader } from "@/hooks/useSessionConfigLoader";
 import { useEnabledOptInModes } from "@/hooks/useEnabledOptInModes";
 import {
   DEFAULT_WORKTREE_MODE_KEY,
@@ -135,7 +137,19 @@ function useWorktreePreference(projectId: number): WorktreePreferenceControls {
           },
           onError: (err) =>
             toast.error(
-              `Could not save the project's worktree default: ${apiErrorMessage(err, "Unknown error")}`,
+              translateUi(
+                "conversation.webSocketSessionControls.couldNotSaveWorktreeDefault",
+                "Could not save the project's worktree default: {{message}}",
+                {
+                  message: apiErrorMessage(
+                    err,
+                    translateUi(
+                      "conversation.webSocketSessionControls.unknownError",
+                      "Unknown error",
+                    ),
+                  ),
+                },
+              ),
             ),
         },
       );
@@ -311,22 +325,7 @@ export function useSessionControls(
     supportsProfiles ? claudeProfile.catalogProfile : undefined,
     resolvedProviderId,
   );
-  useEffect(() => {
-    if (
-      ws.runtimeSessionId &&
-      ws.sessionConfigSupported === null &&
-      !ws.sessionConfigLoading &&
-      !ws.sessionConfigError
-    ) {
-      void ws.requestSessionConfig();
-    }
-  }, [
-    ws.requestSessionConfig,
-    ws.runtimeSessionId,
-    ws.sessionConfigError,
-    ws.sessionConfigLoading,
-    ws.sessionConfigSupported,
-  ]);
+  useSessionConfigLoader(ws);
   const access = useAccessControls(ws, runtime.activeProviderId);
   const handlePermissionModeToggle = usePermissionModeToggle(
     sessionId,

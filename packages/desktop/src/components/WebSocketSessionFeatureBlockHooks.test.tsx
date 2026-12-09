@@ -11,7 +11,6 @@ import { createSessionEntry, type SessionEntry } from "@/stores/ws-session-types
 import { claudeProfileForPrompt, useWsSessionEffects } from "./WebSocketSessionFeatureBlockHooks";
 
 vi.mock("@/hooks/useAgentLetterFocus", () => ({ useAgentLetterFocus: vi.fn() }));
-
 type EffectsArgs = Parameters<typeof useWsSessionEffects>[0];
 
 function render(session: SessionEntry, autoInitSession: boolean) {
@@ -205,7 +204,7 @@ describe("claudeProfileForPrompt", () => {
     ({
       activeProviderId,
       supportsProfiles,
-      claudeProfile: { selectedClaudeProfile: "work" },
+      claudeProfile: { selectedClaudeProfile: "work", promptProfile: "work" },
     }) as unknown as Controls;
 
   it("attaches the profile for a provider with profiles", () => {

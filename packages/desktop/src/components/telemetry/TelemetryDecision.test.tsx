@@ -76,10 +76,11 @@ const initial: TelemetryState = {
   diagnostics_status: "disabled",
   usage_status: "disabled",
   audience_status: "not_configured",
+  service_log: { state: "off", reason: "starting" },
 };
 function mount(
   content = (
-    <OnboardingGate>
+    <OnboardingGate openSettings={vi.fn().mockResolvedValue(undefined)}>
       <button>Workspace action</button>
     </OnboardingGate>
   ),
@@ -215,7 +216,7 @@ describe("local telemetry decision", () => {
       return <p>Active terminal</p>;
     }
     const { client } = mount(
-      <OnboardingGate>
+      <OnboardingGate openSettings={vi.fn().mockResolvedValue(undefined)}>
         <Workspace />
       </OnboardingGate>,
     );

@@ -31,7 +31,7 @@ vi.mock("@/hooks/useFeatureTitle", () => ({
 }));
 vi.mock("@/api/generated", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/api/generated")>()),
-  useListFeatures: () => ({ data: [{ id: 7, label: "design" }] }),
+  useListFeatureLabels: () => ({ data: ["design"], isLoading: false, error: null }),
 }));
 vi.mock("@/components/SidebarRowActionsProvider", () => ({
   useSidebarRowActions: () => mocks.actions,
@@ -133,6 +133,18 @@ describe("PinnedConversationRow", () => {
     await user.click(screen.getByText("Pinned conversation"));
     expect(onNavigate).toHaveBeenCalledTimes(1);
   });
+  it("holds season-mode snow only while its conversation is the active one", () => {
+    const { unmount } = renderRow(feature.id);
+    const active = screen.getByText("Pinned conversation").closest("[data-season-surface]");
+    expect(active).toHaveAttribute("data-season-surface", `feature-${feature.id}`);
+    expect(active).not.toHaveAttribute("data-season-inert");
+    unmount();
+
+    renderRow();
+    const inactive = screen.getByText("Pinned conversation").closest("[data-season-surface]");
+    expect(inactive).toHaveAttribute("data-season-surface", `feature-${feature.id}`);
+    expect(inactive).toHaveAttribute("data-season-inert");
+  });
   it("does not navigate when the row is already active", async () => {
     const { user, onNavigate } = renderRow(feature.id);
     await user.click(screen.getByText("Pinned conversation"));
@@ -204,6 +216,7 @@ describe("PinnedConversationRow context menu", () => {
     expect(actions.archiveOrDelete).toHaveBeenCalledWith(feature);
     expect(dispatch("label")).toBe(true);
     expect(screen.getByText("Set label")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "design" })).toBeInTheDocument();
   });
 
   it("can't act from a shortcut outside the sidebar", () => {

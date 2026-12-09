@@ -1,7 +1,9 @@
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 import { memo, useCallback, useMemo, type RefObject, type ReactElement } from "react";
 import { parseThinkingEffort } from "@/shared/thinking-effort";
 import { contextUsageToShow } from "@/types/agent";
 import { AgentPromptBar, type AgentPromptBarHandle } from "../AgentPromptBar";
+import type { AgentPromptBarProps } from "../agent-prompt-bar-types";
 import { ContextUsageBar } from "../ContextUsageBar";
 import type { AgentSessionProps } from "./types";
 import { MetaBar, type MetaBarHandle, type MetaBarSection } from "./MetaBar";
@@ -19,7 +21,7 @@ export interface AgentSessionComposerProps {
   sessionProps: AgentSessionProps;
   promptBarRef: RefObject<AgentPromptBarHandle | null>;
   metaBarRef: RefObject<MetaBarHandle | null>;
-  onSend: AgentSessionProps["onSend"];
+  onSend: AgentPromptBarProps["onSend"];
   onCollapse: () => void;
   onToggleAutoScroll: () => void;
   shouldShowPromptBar: boolean;
@@ -129,7 +131,7 @@ export const AgentSessionComposer = memo(function AgentSessionComposer(
 }, composerPropsEqual);
 
 /** Why the active mode won't hold with this model, or null when it will. */
-function modeIncompatibleReason(session: AgentSessionProps): string | null {
+function modeIncompatibleReason(session: AgentSessionProps, t: UiTranslator): string | null {
   if (session.modelSupportsAutoMode !== false || !session.permissionMode) return null;
   const mode = findProviderMode(
     session.selection?.providerId,
@@ -137,7 +139,11 @@ function modeIncompatibleReason(session: AgentSessionProps): string | null {
     session.providerModes,
   );
   if (mode?.risk !== "auto") return null;
-  return `This model can't run ${mode.label}, so the session falls back to accepting edits only. Pick a model that supports it, or another mode.`;
+  return t(
+    "conversation.stream.agentSessionComposer.thisModelCanTRunSoThe",
+    "This model can't run {{mode}}, so the session falls back to accepting edits only. Pick a model that supports it, or another mode.",
+    { mode: mode.label },
+  );
 }
 
 function AgentSessionMeta(
@@ -146,13 +152,14 @@ function AgentSessionMeta(
     section: MetaBarSection;
   },
 ): ReactElement {
+  const { t } = useUiTranslation();
   const session = props.sessionProps;
   return (
     <MetaBar
       ref={props.section === "utilities" ? undefined : props.metaBarRef}
       section={props.section}
       onPermissionModeSet={session.onPermissionModeSet}
-      modeIncompatibleReason={modeIncompatibleReason(session)}
+      modeIncompatibleReason={modeIncompatibleReason(session, t)}
       variant={props.metaVariant}
       showAutoScrollChip={props.showAutoScrollChip}
       autoScrollEnabled={props.autoScrollEnabled}

@@ -1,11 +1,13 @@
 //! Raw OS process/socket enumeration.
 //!
-//! Listening sockets come from `lsof`, through a thin wrapper plus a pure
+//! Listening sockets come from `lsof`, restricted to the processes the scan
+//! picked (see `super::candidates`), through a thin wrapper plus a pure
 //! parser so attribution logic can be tested without a live process tree.
 //! The process tree comes from `shared::process_table`, and process working
 //! directories are read directly from the kernel (`proc_pidinfo` on macOS,
 //! `/proc/<pid>/cwd` on Linux) to avoid a second `lsof` pass that can wedge
-//! on unreachable mounts.
+//! on unreachable mounts. Other platforms have neither table, so port
+//! scanning reports an error there instead of falling back to `lsof`.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -20,10 +22,6 @@ pub struct ListenSocket {
     pub command: String,
     pub port: u16,
 }
-
-/// Cap on how many pids we hand to a single `lsof -p` invocation on fallback
-/// platforms, so a machine with many listeners can't build an over-long argv.
-const CWD_BATCH: usize = 256;
 
 /// `lsof` stats every mount it reports on and is known to wedge on an
 /// unreachable network or FUSE mount. Give up after a short timeout and let
@@ -47,9 +45,47 @@ impl std::fmt::Display for MissingTool {
 
 impl std::error::Error for MissingTool {}
 
-pub async fn listening_sockets() -> anyhow::Result<Vec<ListenSocket>> {
-    let out = capture("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]).await?;
+/// A scan tool outlived [`COMMAND_TIMEOUT`] (typically `lsof` stuck on an
+/// unreachable mount). Kept distinct so the cache can back off from it.
+#[derive(Debug)]
+pub struct ScanTimeout {
+    pub program: String,
+}
+
+impl std::fmt::Display for ScanTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}` timed out after {COMMAND_TIMEOUT:?}", self.program)
+    }
+}
+
+impl std::error::Error for ScanTimeout {}
+
+/// Listening TCP sockets of `pids` (`-a` ANDs the pid and socket filters).
+/// `lsof` reports nothing for a pid that has exited since it was picked.
+pub async fn listening_sockets(pids: &[i32]) -> anyhow::Result<Vec<ListenSocket>> {
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pid_list = pid_list(pids);
+    let args = [
+        "-nP",
+        "-a",
+        "-p",
+        &pid_list,
+        "-iTCP",
+        "-sTCP:LISTEN",
+        "-F",
+        "pcn",
+    ];
+    let out = capture("lsof", &args).await?;
     Ok(parse_listen_sockets(&out))
+}
+
+fn pid_list(pids: &[i32]) -> String {
+    pids.iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Map of pid -> parent pid for every process on the machine.
@@ -61,39 +97,22 @@ pub async fn parent_map() -> anyhow::Result<HashMap<i32, i32>> {
 
 /// Working directory of each requested pid. Pids that have exited between the
 /// socket scan and this call (or belong to another user) are simply absent.
+/// Paths that are not UTF-8 are kept lossily: the feature directories they
+/// are matched against are UTF-8, and a lossy name below one still matches.
 pub async fn cwd_map(pids: &[i32]) -> anyhow::Result<HashMap<i32, String>> {
     if pids.is_empty() {
         return Ok(HashMap::new());
     }
-    match crate::shared::process_table::cwds(pids).await {
-        Ok(paths) => Ok(paths
-            .into_iter()
-            .filter_map(|(pid, path)| {
-                let path = path.to_str()?;
-                (!path.is_empty()).then(|| (pid, path.to_owned()))
-            })
-            .collect()),
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-            cwd_map_via_lsof(pids).await
-        }
-        Err(error) => Err(anyhow::anyhow!(
-            "could not read process directories: {error}"
-        )),
-    }
-}
-
-async fn cwd_map_via_lsof(pids: &[i32]) -> anyhow::Result<HashMap<i32, String>> {
-    let mut cwds = HashMap::new();
-    for chunk in pids.chunks(CWD_BATCH) {
-        let list = chunk
-            .iter()
-            .map(i32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let out = capture("lsof", &["-a", "-d", "cwd", "-F", "pn", "-p", &list]).await?;
-        cwds.extend(parse_cwd_map(&out));
-    }
-    Ok(cwds)
+    let paths = crate::shared::process_table::cwds(pids)
+        .await
+        .map_err(|error| anyhow::anyhow!("could not read process directories: {error}"))?;
+    Ok(paths
+        .into_iter()
+        .filter_map(|(pid, path)| {
+            let path = path.to_string_lossy().into_owned();
+            (!path.is_empty()).then_some((pid, path))
+        })
+        .collect())
 }
 
 /// Run a command and return stdout. `lsof` exits non-zero when nothing matched,
@@ -110,7 +129,11 @@ async fn capture(program: &str, args: &[&str]) -> anyhow::Result<String> {
         .output();
     let output = tokio::time::timeout(COMMAND_TIMEOUT, run)
         .await
-        .map_err(|_| anyhow::anyhow!("`{program}` timed out after {COMMAND_TIMEOUT:?}"))?
+        .map_err(|_| {
+            anyhow::Error::from(ScanTimeout {
+                program: program.to_owned(),
+            })
+        })?
         .map_err(|error| spawn_error(program, error))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() && stdout.trim().is_empty() {
@@ -164,27 +187,6 @@ fn parse_listen_sockets(output: &str) -> Vec<ListenSocket> {
         }
     }
     sockets
-}
-
-/// Parse `lsof -d cwd -F pn` output into pid -> working directory.
-fn parse_cwd_map(output: &str) -> HashMap<i32, String> {
-    let mut cwds = HashMap::new();
-    let mut pid: Option<i32> = None;
-    for line in output.lines() {
-        let Some((tag, value)) = split_field(line) else {
-            continue;
-        };
-        match tag {
-            'p' => pid = value.trim().parse().ok(),
-            'n' => {
-                if let Some(pid) = pid {
-                    cwds.entry(pid).or_insert_with(|| value.to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    cwds
 }
 
 fn split_field(line: &str) -> Option<(char, &str)> {
@@ -253,16 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_first_cwd_reported_for_a_pid() {
-        let out = "p11\nn/Users/me/work\np22\nn/tmp\nn/ignored\n";
-
-        let cwds = parse_cwd_map(out);
-
-        assert_eq!(cwds.get(&11).map(String::as_str), Some("/Users/me/work"));
-        assert_eq!(cwds.get(&22).map(String::as_str), Some("/tmp"));
-    }
-
-    #[test]
     fn missing_program_is_reported_as_a_missing_tool() {
         let error = spawn_error("lsof", std::io::Error::from(std::io::ErrorKind::NotFound));
         let missing = error
@@ -274,6 +266,27 @@ mod tests {
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         );
         assert!(other.downcast_ref::<MissingTool>().is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn listening_sockets_lists_only_the_given_live_pids() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let self_pid = i32::try_from(std::process::id()).unwrap();
+        // Far above any pid limit: an exited process.
+        let gone = 99_999_999;
+
+        let own = listening_sockets(&[self_pid, gone]).await.unwrap();
+        let none = listening_sockets(&[gone]).await.unwrap();
+
+        assert!(
+            own.iter().any(|s| s.pid == self_pid && s.port == port),
+            "{own:?}"
+        );
+        assert!(own.iter().all(|s| s.pid == self_pid), "{own:?}");
+        assert!(none.is_empty(), "{none:?}");
+        assert!(listening_sockets(&[]).await.unwrap().is_empty());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

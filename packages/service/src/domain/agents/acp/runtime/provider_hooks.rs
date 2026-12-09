@@ -14,7 +14,7 @@ use crate::domain::agents::adapter::{
     RuntimePermissionMode, RuntimePermissionResponse, RuntimeSlashCommand, RuntimeUsage,
 };
 use crate::domain::agents::runtime::ProviderPromptCapabilities;
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 
 use super::events_stream_blocks::EventIndexer;
 use super::tool_result_flatten::unwrap_text_block;
@@ -45,6 +45,15 @@ pub trait AcpProviderHooks: Send + Sync {
     /// Map a raw ACP `toolName` (often lowercase or aliased) onto the
     /// canonical Cadencr Pascal-case tool name.
     fn normalize_tool_name(&self, raw: &str) -> String;
+
+    /// Provider-declared sub-agent carrier alias: when the raw ACP tool name
+    /// is this provider's dispatch tool, classify it as the canonical
+    /// `Agent` carrier for sub-agent tracking only. Permission dispatch
+    /// keeps using `normalize_tool_name`, so each concrete tool retains its
+    /// own permission identity.
+    fn subagent_carrier_alias(&self, _raw_tool_name: &str) -> Option<String> {
+        None
+    }
 
     /// Massage the tool input JSON for a known tool (e.g. rewriting OpenCode's
     /// `oldText`/`newText` into `old_string`/`new_string`).
@@ -289,7 +298,7 @@ pub trait AcpProviderHooks: Send + Sync {
         _session_id: &str,
         _cwd: &Path,
         _context_window: Option<u64>,
-        _browser_trust: CadencrBrowserTrust,
+        _browser_trust: CadencrMcpTrust,
         _tx: mpsc::Sender<Result<RuntimeEvent, RuntimeError>>,
     ) -> Option<JoinHandle<()>> {
         None
@@ -303,9 +312,9 @@ pub trait AcpProviderHooks: Send + Sync {
     async fn cadencr_browser_trust(
         &self,
         _cwd: &Path,
-        _injected: CadencrBrowserTrust,
-    ) -> CadencrBrowserTrust {
-        CadencrBrowserTrust::default()
+        _injected: CadencrMcpTrust,
+    ) -> CadencrMcpTrust {
+        CadencrMcpTrust::default()
     }
 
     /// Provider opt-in: invoked at the start of every `tool_call` (after the

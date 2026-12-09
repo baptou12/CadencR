@@ -3,17 +3,18 @@
 use crate::app_state::AppState;
 use crate::domain::ws_session::persistence::WsSessionPersistence;
 use crate::domain::ws_session::runtime::application::dispatch_queued_user_prompt;
+use crate::domain::ws_session::runtime::registry::APP_QUITTING_CODE;
 use crate::error::AppError;
 
 use super::store::{self, Pick, QueueOrigin, QueueRow};
 use crate::domain::mcp::control::message_queue as agent_messages;
 
 /// Deliver the oldest pending prompt right after a turn finished; true when
-/// one was sent. The caller (the stream reader's post-result hook) has already
-/// checked that no permission or question waits on the user; the finished
-/// turn's owner is still registered at that point, which is what routes the
-/// prompt into it. A failed delivery is recorded on the prompt's row, which
-/// the queue shows; only the log can carry a failure to read the queue.
+/// one was sent. Spawned off the stream reader so ACP turns never deadlock on
+/// `message_rx`; `drain_if_idle` serializes per session and re-checks that no
+/// turn or gate is active before claiming a row. A failed delivery is recorded
+/// on the prompt's row, which the queue shows; only the log can carry a failure
+/// to read the queue.
 pub async fn drain_next_after_turn(state: &AppState, session_id: i64) -> bool {
     match drain_next_if_idle(state, session_id).await {
         Ok(delivered) => delivered,
@@ -70,14 +71,21 @@ async fn drain_if_idle(
     let mut delivered = false;
     let mut last_error = None;
     loop {
-        // Every finished turn lands here; an empty queue must not cost a write.
-        if !store::has_pending(&state.read_pool, session_id, pick).await?
-            || !session_is_idle(state, session_id).await?
-        {
-            break;
-        }
-        let Some(prompt) = store::claim(&state.write_pool, session_id, pick).await? else {
-            break;
+        let prompt = {
+            // Serialize the idle check + claim (not the delivery RPC itself) so
+            // concurrent drains cannot both observe idle and claim back-to-back
+            // rows, while enqueuing during an in-flight delivery stays non-blocking.
+            let _drain = state.active_turns.lock_prompt_queue_drain(session_id).await;
+            // Every finished turn lands here; an empty queue must not cost a write.
+            if !store::has_pending(&state.read_pool, session_id, pick).await?
+                || !session_is_idle(state, session_id).await?
+            {
+                break;
+            }
+            let Some(prompt) = store::claim(&state.write_pool, session_id, pick).await? else {
+                break;
+            };
+            prompt
         };
         let origin = prompt.origin_kind;
         match deliver(state, prompt).await {
@@ -88,6 +96,7 @@ async fn drain_if_idle(
                 delivered = true;
                 pick = Pick::Next;
             }
+            Err(error) if error.code() == APP_QUITTING_CODE => break,
             Err(error) if origin == QueueOrigin::User => return Err(error),
             Err(error) => last_error = Some(error),
         }
@@ -136,6 +145,9 @@ async fn deliver(state: &AppState, prompt: QueueRow) -> Result<(), AppError> {
     let result = deliver_claimed(state, &prompt).await;
     let recorded = match &result {
         Ok(()) => store::mark_delivered(&state.write_pool, prompt.id).await,
+        Err(error) if error.code() == APP_QUITTING_CODE => {
+            store::defer_claim(&state.write_pool, prompt.id).await
+        }
         Err(error) => store::mark_error(&state.write_pool, prompt.id, &error.to_string()).await,
     };
     super::notify_changed(state, prompt.session_id);
@@ -166,6 +178,7 @@ async fn deliver_claimed(state: &AppState, prompt: &QueueRow) -> Result<(), AppE
             let delivered = agent_messages::deliver(state, feature_id, prompt, message_uuid).await;
             match delivered {
                 Ok(()) => Ok(()),
+                Err(error) if error.code() == APP_QUITTING_CODE => Err(error),
                 Err(error) => {
                     Err(agent_messages::report_failure(state, feature_id, prompt, error).await)
                 }

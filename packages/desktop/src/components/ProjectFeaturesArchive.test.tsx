@@ -32,7 +32,7 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => mockNavigate,
 }));
 
-const mockFeatures = [
+const defaultMockFeatures = [
   {
     id: 1,
     title: "Feature One",
@@ -50,6 +50,8 @@ const mockFeatures = [
     created_at: "2026-01-02T00:00:00Z",
   },
 ];
+
+let currentMockFeatures = defaultMockFeatures;
 
 vi.mock("@/api/generated", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/api/generated")>()),
@@ -80,7 +82,8 @@ vi.mock("@/api/generated", async (importOriginal) => ({
     }),
   ),
   useGetFeatureArchivePreview: mockUseArchivePreview,
-  useListFeatures: vi.fn(() => ({ data: mockFeatures })),
+  useGetArchivedFeatureCount: vi.fn(() => ({ data: undefined })),
+  useListFeatures: vi.fn(() => ({ data: currentMockFeatures })),
   useListFeaturePorts: vi.fn(() => ({ data: [], error: null })),
   useListFeatureActivity: vi.fn(() => ({ data: [], error: null })),
   useUpdateFeatureStatus: vi.fn(
@@ -138,8 +141,8 @@ vi.mock("@/stores/ws-session-store", () => ({
   ),
 }));
 
-function renderProjectFeatures(activeFeatureId: number | null = null): void {
-  render(
+function renderProjectFeatures(activeFeatureId: number | null = null) {
+  return render(
     <ProjectFeatures
       projectId={1}
       projectPath="/test/path"
@@ -158,6 +161,7 @@ function openFeatureContextMenu(featureTitle: string): void {
 describe("ProjectFeatures archived section", () => {
   beforeEach(() => {
     // Fixture dates are fixed in the past: keep every conversation out of "Dormant".
+    currentMockFeatures = defaultMockFeatures;
     useSidebarConfigStore.setState({
       config: { ...DEFAULT_SIDEBAR_CONFIG, dormantAfter: "never" },
     });
@@ -263,9 +267,9 @@ describe("ProjectFeatures archived section", () => {
     expect(screen.queryByText("Delete session?")).not.toBeInTheDocument();
   });
 
-  it("leaves the active chat route after archiving the current session", async () => {
+  it("leaves the active chat route without expanding archived when archiving the current session", async () => {
     const user = userEvent.setup();
-    renderProjectFeatures(1);
+    const { rerender } = renderProjectFeatures(1);
 
     openFeatureContextMenu("Feature One");
     await user.click(await screen.findByRole("menuitem", { name: "Archive" }));
@@ -275,7 +279,72 @@ describe("ProjectFeatures archived section", () => {
     await waitFor(() => expect(mockDisconnectSession).toHaveBeenCalledWith("ws-feature-1"));
     expect(mockNavigate).toHaveBeenCalledWith({
       to: "/",
+      search: { projectId: 1 },
     });
+
+    // Simulate the cache flipping Feature One to archived before the route leaves feature 1.
+    currentMockFeatures = defaultMockFeatures.map((feature) =>
+      feature.id === 1 ? { ...feature, status: "archived" } : feature,
+    );
+    rerender(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={1}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /archived \(2\)/i })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(screen.queryByText("Archived Session")).not.toBeInTheDocument();
+  });
+
+  it("navigates to the next neighbor in the active sidebar sort order when archiving", async () => {
+    const user = userEvent.setup();
+    useSidebarConfigStore.setState({
+      config: { ...DEFAULT_SIDEBAR_CONFIG, dormantAfter: "never", conversationSort: "title" },
+    });
+    // Activity order is [Alpha, Zeta, Middle]; Title sort order is [Alpha, Middle, Zeta].
+    currentMockFeatures = [
+      {
+        id: 2,
+        title: "Alpha",
+        status: "active",
+        type: "ws-session",
+        project_id: 1,
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: 1,
+        title: "Zeta",
+        status: "active",
+        type: "ws-session",
+        project_id: 1,
+        created_at: "2026-01-02T00:00:00Z",
+      },
+      {
+        id: 3,
+        title: "Middle",
+        status: "active",
+        type: "ws-session",
+        project_id: 1,
+        created_at: "2026-01-03T00:00:00Z",
+      },
+    ];
+    renderProjectFeatures(2);
+
+    openFeatureContextMenu("Alpha");
+    await user.click(await screen.findByRole("menuitem", { name: "Archive" }));
+    await user.click(screen.getByRole("button", { name: /archive/i }));
+
+    await waitFor(() =>
+      expect(mockNavigate).toHaveBeenCalledWith({
+        to: "/projects/$projectId/features/$featureId",
+        params: { projectId: "1", featureId: "3" },
+      }),
+    );
   });
 
   it("shows unarchive and delete actions for archived session context menus", async () => {
@@ -299,5 +368,54 @@ describe("ProjectFeatures archived section", () => {
       data: { status: "active" },
     });
     expect(mockDelete).not.toHaveBeenCalled();
+  });
+
+  it("defers loading archived features until the section is expanded", async () => {
+    const user = userEvent.setup();
+    const { useGetArchivedFeatureCount, useListFeatures } = await import("@/api/generated");
+    vi.mocked(useGetArchivedFeatureCount).mockReturnValue({
+      data: { count: 1661 },
+    } as ReturnType<typeof useGetArchivedFeatureCount>);
+    const calls: Array<{ params: unknown; enabled: boolean | undefined }> = [];
+    vi.mocked(useListFeatures).mockImplementation(((
+      params?: { archived_only?: boolean },
+      options?: { query?: { enabled?: boolean } },
+    ) => {
+      calls.push({ params, enabled: options?.query?.enabled });
+      if (params?.archived_only) {
+        return { data: undefined, isPending: true, error: null, refetch: vi.fn() };
+      }
+      return { data: [defaultMockFeatures[0]] };
+    }) as unknown as typeof useListFeatures);
+
+    try {
+      renderProjectFeatures();
+      const archivedButton = screen.getByRole("button", { name: /archived \(1661\)/i });
+      expect(archivedButton).toHaveAttribute("aria-expanded", "false");
+      expect(
+        calls.some(
+          (call) =>
+            (call.params as { archived_only?: boolean } | undefined)?.archived_only &&
+            call.enabled === true,
+        ),
+      ).toBe(false);
+
+      await user.click(archivedButton);
+      expect(
+        calls.some(
+          (call) =>
+            (call.params as { archived_only?: boolean } | undefined)?.archived_only &&
+            call.enabled === true,
+        ),
+      ).toBe(true);
+      expect(screen.getByText("Loading archived…")).toBeInTheDocument();
+    } finally {
+      vi.mocked(useGetArchivedFeatureCount).mockReturnValue({
+        data: undefined,
+      } as ReturnType<typeof useGetArchivedFeatureCount>);
+      vi.mocked(useListFeatures).mockImplementation((() => ({
+        data: currentMockFeatures,
+      })) as unknown as typeof useListFeatures);
+    }
   });
 });

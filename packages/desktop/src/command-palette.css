@@ -4,8 +4,8 @@
  * One fixed-size shell for every state (results, actions, steps), so typing,
  * switching mode or stepping into "New conversation…" never moves the box.
  * Results list on the left, preview of the selection on the right (hidden
- * below 768px). Rows are dense (34px) and single-line; the preview carries
- * the detail. Selection is the neutral `--accent` wash, like every list.
+ * in the phone layout). Rows are dense (34px) and single-line; the preview
+ * carries the detail. Selection is the neutral `--accent` wash, like every list.
  * Preview, footer, steps and phones: command-palette-panels.css.
  * ------------------------------------------------------------------------- */
 
@@ -333,14 +333,31 @@
   font-size: 11.5px;
 }
 
+/* Storage cleanup removed images and large tool outputs: a quiet glyph, the
+   date and what was removed in its label and the preview. */
+.cp-row-compacted {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+
+.cp-row-compacted svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* A note can be a whole sentence: it wraps and grows (the phone layout's text
+   width fits about 40 characters), while a one-line note keeps the row's
+   height. */
 .cp-section-note {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: var(--cp-row-height);
-  padding: 0 10px;
+  min-height: var(--cp-row-height);
+  padding: 8px 10px;
   color: var(--muted-foreground);
   font-size: 12px;
+  line-height: 16px;
 }
 
 .cp-section-note[data-tone="error"] {

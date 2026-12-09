@@ -159,22 +159,6 @@ pub(in crate::domain::ws_session) async fn persist_and_close_runtime(
     resume_sid
 }
 
-/// The value whose anchoring write succeeded, or `None` once the failure was
-/// reported to the requester.
-pub(in crate::domain::ws_session) fn saved_or_report<T>(
-    sender: &impl OutputTarget,
-    envelope_id: &str,
-    what: &str,
-    saved: Result<T, sqlx::Error>,
-) -> Option<T> {
-    saved
-        .map_err(|error| {
-            let message = format!("Failed to save the conversation's {what}: {error}");
-            send_error(sender, envelope_id, "DB_ERROR", &message);
-        })
-        .ok()
-}
-
 /// The setting that was read, or `None` once the read failure was reported to
 /// the requester. A setting that cannot be read never falls back to a default:
 /// the session would start with a value the user did not choose.
@@ -226,6 +210,29 @@ pub(in crate::domain::ws_session) async fn broadcast_session_error(
         .broadcast_all(feature_id, &session_error_message(code, message))
         .await;
 }
+
+/// Show a session warning to every viewer of the feature when no live request
+/// socket is waiting on the outcome.
+pub(in crate::domain::ws_session) async fn broadcast_session_warning(
+    feature_senders: &WsFeatureSenderRegistry,
+    feature_id: i64,
+    code: &str,
+    message: &str,
+) {
+    let envelope = WsEnvelope::session_event(&WsSessionEvent::Warning(
+        crate::domain::ws_session::protocol::SessionWarningPayload {
+            code: code.into(),
+            message: message.into(),
+            auto_name_reason: None,
+        },
+    ))
+    .expect("session warning should serialize");
+    let frame = Message::Text(String::from(envelope).into());
+    feature_senders.broadcast_all(feature_id, &frame).await;
+}
+
+/// Code surfaced when a Stop had to terminate an unresponsive agent process.
+pub(in crate::domain::ws_session) const AGENT_STOP_ESCALATED: &str = "AGENT_STOP_ESCALATED";
 
 /// The code of a session-state write that failed while the change itself
 /// applies; clients show it as a notice, not as a failed turn.
@@ -339,16 +346,32 @@ pub(in crate::domain::ws_session) async fn seed_known_subagents(
 /// Notify the frontend of the runtime session ID (used for --resume).
 pub(in crate::domain::ws_session) fn send_runtime_session_id(
     sender: &impl OutputTarget,
+    session_id: i64,
     cli_sid: &str,
+    config_ready: bool,
 ) {
+    sender
+        .send(runtime_session_id_message(
+            session_id,
+            cli_sid,
+            config_ready,
+        ))
+        .ignore_closed();
+}
+
+pub(in crate::domain::ws_session) fn runtime_session_id_message(
+    session_id: i64,
+    cli_sid: &str,
+    config_ready: bool,
+) -> Message {
     let envelope =
         WsEnvelope::session_event(&WsSessionEvent::RuntimeSessionId(RuntimeSessionIdPayload {
+            session_id: session_id.to_string(),
             runtime_session_id: cli_sid.to_string(),
+            config_ready,
         }))
         .expect("runtime session id payload should serialize");
-    sender
-        .send(Message::Text(String::from(envelope).into()))
-        .ignore_closed();
+    Message::Text(String::from(envelope).into())
 }
 
 #[cfg(test)]

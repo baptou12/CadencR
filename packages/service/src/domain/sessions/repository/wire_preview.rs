@@ -2,9 +2,12 @@
 
 use serde_json::Value;
 
+use crate::domain::blobs::extract::BLOB_REF_SCHEME;
+use crate::domain::blobs::inline_image::is_inline_image_block;
+
 pub(super) const CONTENT_PREVIEW_MAX_BYTES: usize = 64 * 1024;
 const METADATA_STRING_MAX_BYTES: usize = 4 * 1024;
-const TRUNCATION_MARKER: &str = "… [preview truncated; expand to load full content]";
+const TRUNCATION_MARKER: &str = "[…]";
 
 pub(super) fn content_preview(content: &str) -> (String, bool) {
     if content.len() <= CONTENT_PREVIEW_MAX_BYTES {
@@ -76,20 +79,21 @@ pub(super) fn tool_content_preview(content: &str) -> (String, bool) {
     value_preview(value)
 }
 
-/// Covers both wire shapes: Anthropic `{type:image, source:{data}}` and MCP
-/// `{type:image, data, mimeType}`, at any depth of the result envelope.
+/// Drop the payload of every inline image block ([`is_inline_image_block`]),
+/// at any depth of the result envelope.
 fn remove_image_payloads(value: &mut Value) -> bool {
     match value {
         Value::Array(values) => values.iter_mut().fold(false, |removed, value| {
             remove_image_payloads(value) | removed
         }),
         Value::Object(object) => {
-            let mut removed = false;
-            if object.get("type").and_then(Value::as_str) == Some("image") {
-                removed |= remove_inline_data(object);
+            let removed = is_inline_image_block(object);
+            if removed {
+                remove_inline_data(object);
                 if let Some(source) = object.get_mut("source").and_then(Value::as_object_mut) {
-                    removed |= remove_inline_data(source);
+                    remove_inline_data(source);
                 }
+                object.remove("image_url");
             }
             object.values_mut().fold(removed, |removed, value| {
                 remove_image_payloads(value) | removed
@@ -103,7 +107,7 @@ fn remove_inline_data(object: &mut serde_json::Map<String, Value>) -> bool {
     let inline = object
         .get("data")
         .and_then(Value::as_str)
-        .is_some_and(|data| !data.starts_with("cadencr-blob://"));
+        .is_some_and(|data| !data.starts_with(BLOB_REF_SCHEME));
     if inline {
         object.remove("data");
     }
@@ -180,7 +184,7 @@ fn json_string_bytes(content: &str) -> usize {
 }
 
 fn fallback_preview() -> String {
-    r#"{"_cadencrPreview":"structure too large; expand to load full content"}"#.to_string()
+    format!(r#"{{"_cadencrPreview":"{TRUNCATION_MARKER}"}}"#)
 }
 
 fn prefix_with_marker(content: &str, max_bytes: usize) -> String {
@@ -207,16 +211,23 @@ mod tests {
 
     #[test]
     fn structured_preview_is_valid_and_keeps_short_metadata() {
+        let old_marker = "… [preview truncated; expand to load full content]";
+        let literal = format!("literal {old_marker}");
         let content = serde_json::json!({
-            "status": "completed", "file_path": "src/main.rs",
-            "result": "x".repeat(CONTENT_PREVIEW_MAX_BYTES * 140),
+            "status": "completed", "file_path": "src/main.rs", "label": literal,
+            "aggregatedOutput": format!("{literal}\n{}", "x".repeat(CONTENT_PREVIEW_MAX_BYTES * 140)),
         })
         .to_string();
-        let (preview, truncated) = content_preview(&content);
+        let (preview, truncated) = tool_content_preview(&content);
         let parsed: Value = serde_json::from_str(&preview).expect("valid preview json");
         assert!(truncated && preview.len() <= CONTENT_PREVIEW_MAX_BYTES);
         assert_eq!(parsed["status"], "completed");
         assert_eq!(parsed["file_path"], "src/main.rs");
+        assert_eq!(parsed["label"], literal);
+        let output = parsed["aggregatedOutput"].as_str().unwrap();
+        assert!(output.starts_with(&literal));
+        assert!(output.ends_with(TRUNCATION_MARKER));
+        assert_eq!(preview.matches(old_marker).count(), 2);
     }
 
     #[test]
@@ -268,6 +279,23 @@ mod tests {
         assert_eq!(parsed[1]["source"]["media_type"], "image/png");
         assert!(parsed[1]["source"].get("data").is_none());
         assert!(parsed[2]["content"][0].get("data").is_none());
+    }
+
+    #[test]
+    fn tool_preview_drops_codex_input_image_payloads() {
+        let content = serde_json::json!([{
+            "type": "input_image", "detail": "high",
+            "image_url": format!("data:image/png;base64,{}", "A".repeat(CONTENT_PREVIEW_MAX_BYTES * 2))
+        }, {
+            "type": "text", "text": "Viewed the screenshot."
+        }])
+        .to_string();
+        let (preview, truncated) = tool_content_preview(&content);
+        let parsed: Value = serde_json::from_str(&preview).unwrap();
+        assert!(!truncated);
+        assert!(parsed[0].get("image_url").is_none());
+        assert_eq!(parsed[0]["detail"], "high");
+        assert_eq!(parsed[1]["text"], "Viewed the screenshot.");
     }
 
     #[test]

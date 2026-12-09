@@ -5,11 +5,15 @@ use std::path::Path;
 use tracing::{info, warn};
 #[cfg(test)]
 mod agent_session_profiles_migration_tests;
+#[cfg(test)]
+mod agent_sessions_feature_index_migration_tests;
 mod backup_rotation;
 mod checksum_repair;
 mod checksum_repair_data;
 #[cfg(test)]
 mod codex_permission_mode_migration_tests;
+#[cfg(test)]
+mod content_compacted_at_migration_tests;
 #[cfg(test)]
 mod context_window_null_default_migration_tests;
 #[cfg(test)]
@@ -31,6 +35,8 @@ mod prompt_queue_identity_migration_tests;
 #[cfg(test)]
 mod reply_wait_claim_migration_tests;
 #[cfg(test)]
+mod restart_work_migration_tests;
+#[cfg(test)]
 mod rewind_fork_migration_tests;
 #[cfg(test)]
 mod schedules_migration_tests;
@@ -47,7 +53,7 @@ mod usage_token_schema_migration_tests;
 #[cfg(test)]
 mod user_message_count_migration_tests;
 mod version_guard;
-use crate::shared::startup_progress::emit_phase;
+use crate::shared::startup_progress::{emit_phase, run_phase, StartupStep};
 pub(crate) use backup_rotation::naming::source_database_file_name as backup_source_database_file_name;
 pub(crate) use support::table_exists;
 use support::{backup_database, has_pending_migrations};
@@ -125,13 +131,12 @@ pub async fn run_migrations(ctx: &MigrationContext<'_>) -> anyhow::Result<()> {
     checksum_repair::repair_known_sqlx_checksum_mismatches(ctx.pool, &migrator).await?;
     seed::repair_agent_messages_content_column(ctx.pool).await?;
     if has_pending {
-        let detail = if rebuilds_conversation_search {
-            "Rebuilding conversation search without bulky tool results. Conversation data is not being deleted."
+        let step = if rebuilds_conversation_search {
+            StartupStep::RebuildSearch
         } else {
-            "Applying database schema updates. Your conversations are preserved."
+            StartupStep::UpdateSchema
         };
-        crate::shared::startup_progress::run_phase("migrating", detail, migrator.run(ctx.pool))
-            .await?;
+        run_phase(step, migrator.run(ctx.pool)).await?;
     } else {
         migrator.run(ctx.pool).await?;
     }

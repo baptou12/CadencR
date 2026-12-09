@@ -3,9 +3,7 @@ use crate::domain::telemetry::{
     turn_completed,
 };
 use crate::domain::ws_session::protocol::WsSessionEvent;
-use std::path::PathBuf;
 
-use anyhow::Result;
 use axum::extract::ws::Message;
 use tracing::{error, info};
 
@@ -14,14 +12,17 @@ use crate::domain::session_status::AgentStatus;
 use crate::domain::ws_session::persistence::{
     raw_event_with_agent_message_id, PersistedEventRef, WsSessionPersistence,
 };
-use crate::domain::ws_session::protocol::{
-    SessionEndedPayload, SessionErrorPayload, SessionMessagePayload, WsEnvelope,
-};
+use crate::domain::ws_session::protocol::{SessionEndedPayload, SessionErrorPayload, WsEnvelope};
 
+use super::stream_diagnostics::append_diagnostics_note;
 use super::stream_reader_task::{StreamReaderState, StreamReaderTask};
 
 impl StreamReaderTask {
-    async fn record_turn_outcome(&self, state: &StreamReaderState, outcome: TurnOutcome) {
+    pub(super) async fn record_turn_outcome(
+        &self,
+        state: &StreamReaderState,
+        outcome: TurnOutcome,
+    ) {
         let stopped = matches!(outcome, TurnOutcome::Interrupted);
         self.settle_followups(stopped, false).await;
         turn_completed(TurnSummary::new(
@@ -76,14 +77,7 @@ impl StreamReaderTask {
                 serde_json::Value::String(model.to_string()),
             );
         }
-        state.message_seq += 1;
-        Some(
-            WsEnvelope::session_event(&WsSessionEvent::Message(SessionMessagePayload {
-                blocks: vec![block],
-                seq: Some(state.message_seq),
-            }))
-            .expect("session event payload should serialize"),
-        )
+        Some(state.next_message_envelope(block))
     }
 
     async fn result_envelope(
@@ -116,7 +110,7 @@ impl StreamReaderTask {
                 self.settle_prompt_result(state, event.result_error().is_some())
                     .await;
             }
-            self.record_running().await;
+            self.record_turn_ended_with_background_work().await;
             return None;
         }
         if let Some(generation) = interrupted_generation {
@@ -139,6 +133,7 @@ impl StreamReaderTask {
             let status_tx = &self.session_status_tx;
             if failed {
                 status_tx.broadcast_turn_failed(self.db_session_id, self.feature_id);
+                self.plan_provider_resume(state).await;
             } else {
                 status_tx.broadcast(self.db_session_id, self.feature_id, AgentStatus::Idle, None);
             }
@@ -181,6 +176,17 @@ impl StreamReaderTask {
         interrupted_generation: u64,
         detached_reply: bool,
     ) -> Option<WsEnvelope> {
+        // Detached results already hold this lock across their dispatch.
+        let _generation_guard = if detached_reply {
+            None
+        } else {
+            Some(
+                self.app_state
+                    .active_turns
+                    .lock_turn_generation(self.db_session_id)
+                    .await,
+            )
+        };
         if !self
             .app_state
             .active_turns
@@ -204,8 +210,15 @@ impl StreamReaderTask {
         }
         // Both ways a stopped turn ends (its runtime's interrupted result, or
         // the runtime closing mid-interrupt) pass here exactly once.
-        WsSessionPersistence::persist_turn_interrupted_static(&self.write_pool, self.db_session_id)
-            .await;
+        self.check_write(
+            crate::domain::restart_continuations::write_stop_marker(
+                &self.write_pool,
+                self.db_session_id,
+            )
+            .await,
+            "the interruption marker",
+        )
+        .await;
         if let Some(gate) = self.gate_left_pending().await {
             self.show_gate_left_pending(gate);
         } else {
@@ -378,18 +391,5 @@ impl StreamReaderTask {
         .expect("session event payload should serialize");
         self.publish(Message::Text(String::from(end_env).into()))
             .await;
-    }
-}
-
-/// Append a pointer to the saved diagnostics dump — or a note that saving it
-/// failed — to a session error `message`. A failed dump must never hide the
-/// underlying agent error, but it is still surfaced (never swallowed).
-fn append_diagnostics_note(message: &mut String, db_session_id: i64, dump: Result<PathBuf>) {
-    match dump {
-        Ok(path) => message.push_str(&format!("\n\nDiagnostics saved to: {}", path.display())),
-        Err(err) => {
-            error!(db_session_id, error = %err, "failed to save diagnostics dump");
-            message.push_str("\n\n(Failed to save stream diagnostics to disk.)");
-        }
     }
 }

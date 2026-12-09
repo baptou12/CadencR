@@ -13,6 +13,7 @@ pub(crate) use registry::SessionRuntimeRegistry;
 
 pub(crate) mod access;
 pub(crate) mod control_policy;
+pub(crate) mod desktop_quit;
 pub(crate) mod detached_closes;
 pub(crate) mod detached_runtime;
 pub(crate) mod followup_stops;
@@ -22,6 +23,6 @@ pub(crate) mod session_init_resume;
 pub(crate) mod session_profile;
 pub(crate) mod session_runtime_config;
 
-use helpers::{default_permission_mode, send_error, send_runtime_session_id};
+use helpers::{default_permission_mode, send_error};
 use state::{QueryState, SdkHandle, SdkSessions, SessionConfig, WsSender};
 use turns::ActiveTurnRegistry;

@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { loader as vegaLoader, logger as vegaLogger, parse, View, Warn } from "vega";
 import { expressionInterpreter } from "vega-interpreter";
 import { compile, type Config, type TopLevelSpec } from "vega-lite";
@@ -6,11 +7,14 @@ import { apiErrorMessage } from "@/lib/api-errors";
 
 /** Narrower than this, axes and legend no longer fit. */
 const MIN_CHART_WIDTH = 120;
+/** Shorter than this, a fullscreen chart loses legibility. */
+const MIN_CHART_HEIGHT = 200;
 
-const EXTERNAL_DATA_ERROR =
-  "Charts in the conversation cannot load external resources; inline the data in data.values.";
+export type SpecParseError = { kind: "invalidJson"; detail: string } | { kind: "expectedObject" };
 
-export type SpecParseResult = { ok: true; spec: TopLevelSpec } | { ok: false; error: string };
+export type SpecParseResult =
+  | { ok: true; spec: TopLevelSpec }
+  | { ok: false; error: SpecParseError };
 
 /** The fence body as a Vega-Lite spec object, or why it is not one. */
 export function parseVegaLiteSpec(code: string): SpecParseResult {
@@ -20,14 +24,18 @@ export function parseVegaLiteSpec(code: string): SpecParseResult {
   } catch (error) {
     return {
       ok: false,
-      error: `Invalid JSON: ${apiErrorMessage(error, String(error))}`,
+      error: { kind: "invalidJson", detail: apiErrorMessage(error, String(error)) },
     };
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { ok: false, error: "A Vega-Lite spec must be a JSON object." };
+    return { ok: false, error: { kind: "expectedObject" } };
   }
   // Compilation (and its schema errors) happens at render time.
   return { ok: true, spec: value as TopLevelSpec };
+}
+
+function isSingleOrLayered(spec: TopLevelSpec): boolean {
+  return "mark" in spec || "layer" in spec;
 }
 
 /**
@@ -36,15 +44,23 @@ export function parseVegaLiteSpec(code: string): SpecParseResult {
  * `"container"` would follow window resizes only, not a pane resize.
  */
 export function fitsContainerWidth(spec: TopLevelSpec): boolean {
-  return !("width" in spec) && ("mark" in spec || "layer" in spec);
+  return !("width" in spec) && isSingleOrLayered(spec);
 }
 
-function withWidth(spec: TopLevelSpec, width: number): TopLevelSpec {
-  if (!fitsContainerWidth(spec)) return spec;
+/** A single or layered view without its own `height` can also fill fullscreen height. */
+export function fitsContainerHeight(spec: TopLevelSpec): boolean {
+  return !("height" in spec) && isSingleOrLayered(spec);
+}
+
+function withSize(spec: TopLevelSpec, width: number, height: number | undefined): TopLevelSpec {
+  const fitW = fitsContainerWidth(spec);
+  const fitH = height !== undefined && fitsContainerHeight(spec);
+  if (!fitW && !fitH) return spec;
   return {
     ...spec,
-    width: Math.max(width, MIN_CHART_WIDTH),
-    autosize: { type: "fit-x", contains: "padding" },
+    ...(fitW && { width: Math.max(width, MIN_CHART_WIDTH) }),
+    ...(fitH && { height: Math.max(height, MIN_CHART_HEIGHT) }),
+    autosize: { type: fitW && fitH ? "fit" : fitW ? "fit-x" : "fit-y", contains: "padding" },
   } as TopLevelSpec;
 }
 
@@ -53,11 +69,16 @@ function withWidth(spec: TopLevelSpec, width: number): TopLevelSpec {
  * treats a failed load as a mere warning that leaves an empty chart, so each
  * refusal is also reported through `onRefuse`.
  */
-function offlineLoader(onRefuse: () => void) {
+function offlineLoader(onRefuse: (message: string) => void) {
   const loader = vegaLoader();
+  let message: string | undefined;
   const refuse = () => {
-    onRefuse();
-    return Promise.reject(new Error(EXTERNAL_DATA_ERROR));
+    message ??= translateUi(
+      "conversation.stream.vegaChart.chartsInTheConversationCannotLoadExternal",
+      "Charts in the conversation cannot load external resources; inline the data in data.values.",
+    );
+    onRefuse(message);
+    return Promise.reject(new Error(message));
   };
   loader.load = refuse;
   loader.sanitize = refuse;
@@ -75,16 +96,21 @@ export async function renderVegaLite(
   container: HTMLElement,
   spec: TopLevelSpec,
   config: Config,
+  options?: { fitHeight?: boolean },
 ): Promise<View> {
   const errors: string[] = [];
   const logger = vegaLogger(Warn, undefined, (method, _level, args) => {
     if (method === "error")
       errors.push(args.map((arg) => apiErrorMessage(arg, String(arg))).join(" "));
   });
-  const { spec: vegaSpec } = compile(withWidth(spec, container.clientWidth), { config, logger });
+  const targetHeight = options?.fitHeight ? container.clientHeight : undefined;
+  const { spec: vegaSpec } = compile(withSize(spec, container.clientWidth, targetHeight), {
+    config,
+    logger,
+  });
   const view = new View(parse(vegaSpec, undefined, { ast: true }), {
     expr: expressionInterpreter,
-    loader: offlineLoader(() => errors.push(EXTERNAL_DATA_ERROR)),
+    loader: offlineLoader((message) => errors.push(message)),
     logger,
     renderer: "svg",
     container,
@@ -98,12 +124,17 @@ export async function renderVegaLite(
   return view;
 }
 
-/** Follow the container's width (pane resizes) when the chart fills it. */
+/** Follow the container's size (pane or fullscreen resizes) when the chart fills it. */
 export async function resizeToContainer(
   view: View,
   spec: TopLevelSpec,
   width: number,
+  height?: number,
 ): Promise<void> {
-  if (!fitsContainerWidth(spec)) return;
-  await view.width(Math.max(width, MIN_CHART_WIDTH)).runAsync();
+  const fitW = fitsContainerWidth(spec);
+  const fitH = height !== undefined && height > 0 && fitsContainerHeight(spec);
+  if (!fitW && !fitH) return;
+  if (fitW) view.width(Math.max(width, MIN_CHART_WIDTH));
+  if (fitH) view.height(Math.max(height, MIN_CHART_HEIGHT));
+  await view.runAsync();
 }

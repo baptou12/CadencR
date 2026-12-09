@@ -8,6 +8,7 @@ import {
   filterRenderableBlocks,
   flowStreamingBlockId,
   liveDisplayItemKey,
+  replyOpenerBlockId,
 } from "@/lib/agent-stream-display";
 
 function block(id: string, content: string, extra: Partial<AgentBlockData> = {}): AgentBlockData {
@@ -50,6 +51,19 @@ describe("agentStreamDisplay", () => {
     expect(filterRenderableBlocks([marker, prompt])).toEqual([marker, prompt]);
     expect(filterRenderableBlocks([stopped, resume])).toEqual([stopped, resume]);
     expect(countRenderableDisplayRows([marker, resume])).toBe(1);
+  });
+
+  it("hides a widget's answer, which shows as the locked widget instead", () => {
+    const widget = block("widget", "```cadencr-ui\n{}\n```");
+    const answer = block("answer", '<cadencr-ui-submit widget="w">\n{}\n</cadencr-ui-submit>', {
+      type: "user_message",
+      origin: { originKind: "system_generated", note: "ui_submission" },
+    });
+    // The same text typed by the person stays a message.
+    const typed = block("typed", answer.content, { type: "user_message" });
+
+    expect(filterRenderableBlocks([widget, answer, typed])).toEqual([widget, typed]);
+    expect(countRenderableDisplayRows([widget, answer])).toBe(1);
   });
 
   it("keeps the stopped-background-work marker above the resume", () => {
@@ -435,6 +449,31 @@ describe("flowStreamingBlockId", () => {
     expect(flowStreamingBlockId(run, "read")).toBeUndefined();
     expect(flowStreamingBlockId(run, "elsewhere")).toBeUndefined();
     expect(flowStreamingBlockId(run, null)).toBeUndefined();
+  });
+});
+
+describe("replyOpenerBlockId", () => {
+  const prompt = block("prompt", "hi", { type: "user_message" });
+
+  it("names the streaming text that opens a reply", () => {
+    expect(replyOpenerBlockId([prompt, block("answer", "LEDGER")], "answer")).toBe("answer");
+    // A transcript whose first row is the reply (history before it not loaded).
+    expect(replyOpenerBlockId([block("answer", "LEDGER")], "answer")).toBe("answer");
+  });
+
+  it("names nothing once the reply already shows something", () => {
+    const tool = block("read", "", { type: "tool_call", toolName: "Read" });
+    const thinking = block("think", "…", { type: "thinking" });
+    expect(replyOpenerBlockId([prompt, tool, block("after", "x")], "after")).toBeNull();
+    expect(replyOpenerBlockId([prompt, thinking, block("after", "x")], "after")).toBeNull();
+    expect(replyOpenerBlockId([prompt, block("a", "x"), block("b", "y")], "b")).toBeNull();
+  });
+
+  it("names nothing for a non-text block or when nothing streams", () => {
+    const thinking = block("think", "…", { type: "thinking" });
+    expect(replyOpenerBlockId([prompt, thinking], "think")).toBeNull();
+    expect(replyOpenerBlockId([prompt, block("answer", "x")], null)).toBeNull();
+    expect(replyOpenerBlockId([prompt, block("answer", "x")], "prompt")).toBeNull();
   });
 });
 

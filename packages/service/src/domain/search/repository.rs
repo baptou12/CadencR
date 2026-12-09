@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use sqlx::{AssertSqlSafe, SqlitePool};
 
 use super::models::{ConversationIndexEntry, MessageSearchHit};
-use crate::domain::features::repository::{LAST_ACTIVITY_COLUMN, LATEST_SESSION_JOIN};
+use crate::domain::features::repository::{last_activity_cte, LATEST_SESSION_JOIN};
 use crate::error::AppError;
 
 /// Matching prompts and replies scanned before keeping one per conversation,
@@ -16,16 +16,20 @@ const SNIPPET_TOKENS: i64 = 16;
 /// the palette's Recent matches it.
 fn conversation_index_sql() -> String {
     format!(
-        "SELECT f.id, f.project_id, f.title, f.status, f.label, f.is_pinned, \
+        "{} \
+         SELECT f.id, f.project_id, f.title, f.status, f.label, f.is_pinned, \
                 COALESCE(ls.runtime_provider, f.agent_runtime_session) AS runtime_provider, \
                 (SELECT fs.value FROM feature_settings fs \
                  WHERE fs.feature_id = f.id AND fs.key = 'worktree_branch' AND fs.value <> '') \
                   AS worktree_branch, \
                 COALESCE(f.created_at, datetime('now')) AS created_at, \
-                {LAST_ACTIVITY_COLUMN}, f.archived_at \
-         FROM features f \
+                activity.last_activity_at AS last_activity_at, f.archived_at, \
+                f.content_compacted_at \
+         FROM activity \
+         JOIN features f ON f.id = activity.feature_id \
          {LATEST_SESSION_JOIN} \
-         ORDER BY datetime(last_activity_at) DESC, f.id DESC"
+         ORDER BY datetime(activity.last_activity_at) DESC, f.id DESC",
+        last_activity_cte("TRUE")
     )
 }
 
@@ -58,7 +62,7 @@ pub fn fts_prefix_query(text: &str) -> Option<String> {
 // rowid (not `m.id`) keeps SQLite walking the index newest first.
 const MESSAGE_SEARCH_SQL: &str = r#"
 SELECT m.id AS message_id, f.id AS feature_id, f.project_id, f.title AS feature_title,
-       f.status AS feature_status, m.role,
+       f.status AS feature_status, f.content_compacted_at AS feature_content_compacted_at, m.role,
        snippet(agent_messages_fts, 0, char(2), char(3), '…', ?) AS snippet, m.created_at
 FROM agent_messages_fts
 JOIN agent_messages m ON m.id = agent_messages_fts.rowid

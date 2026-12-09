@@ -1,6 +1,8 @@
 import { SessionTransportRegistry } from "./ws-session-transport";
 import { describe, expect, it, vi } from "vitest";
+import { AxiosError } from "axios";
 import { toast } from "sonner";
+import * as api from "@/api/generated";
 
 import type { AgentBlockData } from "@/types/agent-block";
 import { handleMessageBatch } from "./ws-message-envelope-handler";
@@ -111,6 +113,63 @@ describe("handleEnvelope turn_complete", () => {
     );
     warnSpy.mockRestore();
   });
+
+  it.each([
+    {
+      name: "reports a network error on the open socket",
+      socketOpen: true,
+      failure: new AxiosError("Network Error", "ERR_NETWORK"),
+      reported: "Network Error",
+    },
+    {
+      name: "reports a service error once the socket is gone",
+      socketOpen: false,
+      failure: new AxiosError("Request failed with status code 500", "ERR_BAD_RESPONSE"),
+      reported: "Request failed with status code 500",
+    },
+    {
+      name: "leaves a network error once the socket is gone to the next turn end",
+      socketOpen: false,
+      failure: new AxiosError("Network Error", "ERR_NETWORK"),
+      reported: null,
+    },
+  ])(
+    "$name when the post-turn repair fails, and keeps the repair armed",
+    async ({ socketOpen, failure, reported }) => {
+      vi.mocked(toast.error).mockClear();
+      const read = vi.spyOn(api, "getFeatureAgentState").mockRejectedValue(failure);
+      try {
+        const session = { ...createSessionEntry(), featureId: 42, sessionDbId: 7 };
+        session.lifecycle = transitionTurn(session.lifecycle, { type: "prompt_sent" });
+        session.streamingState.tailRepairNeeded = true;
+        const ctx = createTestContext(session);
+        ctx.transport.ensure("s1").conn = {
+          isOpen: () => socketOpen,
+          isConnecting: () => false,
+          send: vi.fn(() => true),
+          sendJson: vi.fn(() => true),
+          close: vi.fn(),
+        };
+
+        handleEnvelope(ctx, "s1", { domain: "session", action: "turn_complete", payload: {} });
+        await vi.waitFor(() =>
+          expect(ctx.getSession("s1").streamingState.tailRepairNeeded).toBe(true),
+        );
+
+        expect(read).toHaveBeenCalledWith(42, { session: 7 });
+        if (reported === null) {
+          expect(toast.error).not.toHaveBeenCalled();
+        } else {
+          expect(toast.error).toHaveBeenCalledWith("Could not refresh this conversation", {
+            id: "tail-repair:s1",
+            description: reported,
+          });
+        }
+      } finally {
+        read.mockRestore();
+      }
+    },
+  );
 });
 
 describe("handleEnvelope RATE_LIMITED", () => {
@@ -658,7 +717,7 @@ describe("handleEnvelope workflow worktree events", () => {
     // The git-status subscription hook listens to this counter so it can
     // re-issue subscribe and force the backend to re-resolve `worktree_path`
     // once the worktree exists. Drives both feature-view and ws-session.
-    useGitStatusStore.setState({ byFeature: {}, errorByFeature: {}, watcherEpoch: {} });
+    useGitStatusStore.setState(useGitStatusStore.getInitialState());
     const ctx = createTestContext(createSessionEntry());
 
     handleEnvelope(ctx, "s1", {
@@ -671,7 +730,7 @@ describe("handleEnvelope workflow worktree events", () => {
   });
 
   it("also bumps on worktree.ready (re-emit path on a fresh frontend session)", () => {
-    useGitStatusStore.setState({ byFeature: {}, errorByFeature: {}, watcherEpoch: { 42: 5 } });
+    useGitStatusStore.setState({ ...useGitStatusStore.getInitialState(), watcherEpoch: { 42: 5 } });
     const ctx = createTestContext(createSessionEntry());
 
     handleEnvelope(ctx, "s1", {
@@ -684,7 +743,7 @@ describe("handleEnvelope workflow worktree events", () => {
   });
 
   it("does not bump for unrelated workflow envelopes", () => {
-    useGitStatusStore.setState({ byFeature: {}, errorByFeature: {}, watcherEpoch: {} });
+    useGitStatusStore.setState(useGitStatusStore.getInitialState());
     const ctx = createTestContext(createSessionEntry());
 
     handleEnvelope(ctx, "s1", {
@@ -698,6 +757,34 @@ describe("handleEnvelope workflow worktree events", () => {
 });
 
 describe("handleEnvelope error handling", () => {
+  it.each(["SETTINGS_INVALID", "SETTINGS_READ_FAILED"])(
+    "reports %s for a new prompt without ending the earlier turn or failing its receipts",
+    (code) => {
+      const session = createSessionEntry();
+      session.lifecycle = transitionTurn(session.lifecycle, { type: "prompt_sent" });
+      session.blocks = [
+        {
+          id: "earlier-prompt",
+          type: "user_message",
+          content: "Already sent",
+          messageUuid: "a48cc11a-8a72-47f7-8577-d5c533d7909c",
+          promptDeliveryState: "pending_agent",
+        },
+      ];
+      const ctx = createTestContext(session);
+      handleEnvelope(ctx, "s1", {
+        domain: "session",
+        action: "error",
+        ref: "refused-prompt",
+        payload: { code, message: "Could not read settings.json" },
+      });
+
+      expect(ctx.getSession("s1").lifecycle).toEqual(session.lifecycle);
+      expect(ctx.getSession("s1").blocks[0].promptDeliveryState).toBe("pending_agent");
+      expect(ctx.getSession("s1").blocks.at(-1)?.content).toBe("Could not read settings.json");
+    },
+  );
+
   it("fails pending prompts even when the terminal error has no message text", () => {
     const session = createSessionEntry();
     session.blocks = [

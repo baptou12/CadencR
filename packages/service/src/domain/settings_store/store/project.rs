@@ -2,7 +2,7 @@
 //! derives from the project name (see `paths::project_file`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
 use tokio::sync::MutexGuard;
@@ -11,20 +11,17 @@ use crate::domain::projects::models::ProjectSetting;
 use crate::error::AppError;
 use crate::shared::no_replace_rename::rename_no_replace;
 
-use super::super::{cache, dir, lock, paths, Scope, SettingWarning};
-use super::{load, load_key, read_for_edit, set_value, set_values, write_content};
+use super::super::{cache, dir, file, lock, paths, Scope, SettingWarning};
+use super::{read, read_for_edit, read_key, set_value, set_values, write_content, SettingsMap};
 
 pub async fn project_path(pool: &SqlitePool, project_id: i64) -> Result<PathBuf, AppError> {
     paths::project_file(&dir::global_dir(), pool, project_id).await
 }
 
 /// The project document's path and validated scalar values (plus warnings).
-pub async fn project_map(
-    pool: &SqlitePool,
-    project_id: i64,
-) -> Result<(PathBuf, BTreeMap<String, String>, Vec<SettingWarning>), AppError> {
+pub async fn project_map(pool: &SqlitePool, project_id: i64) -> Result<SettingsMap, AppError> {
     let path = project_path(pool, project_id).await?;
-    let (map, warnings) = load(&path, Scope::Project);
+    let (map, warnings) = read(&path, Scope::Project)?;
     Ok((path, map, warnings))
 }
 
@@ -34,14 +31,14 @@ pub async fn project_get(
     key: &str,
 ) -> Result<Option<String>, AppError> {
     let path = project_path(pool, project_id).await?;
-    Ok(load_key(&path, Scope::Project, key))
+    read_key(&path, Scope::Project, key)
 }
 
 pub async fn project_list(
     pool: &SqlitePool,
     project_id: i64,
 ) -> Result<Vec<ProjectSetting>, AppError> {
-    let (_path, map, _warnings) = project_map(pool, project_id).await?;
+    let (_, map, _) = project_map(pool, project_id).await?;
     Ok(map
         .into_iter()
         .map(|(key, value)| ProjectSetting {
@@ -128,10 +125,7 @@ pub async fn project_rename(
     project_id: i64,
     new_name: &str,
 ) -> Result<ProjectSettingsRename, AppError> {
-    let mut rename = ProjectSettingsRename {
-        moved: None,
-        _guard: lock::write_lock().lock().await,
-    };
+    let guard = lock::write_lock().lock().await;
     // Resolve the settings dir on the calling thread before `spawn_blocking`
     // so `cfg(test)`'s thread-local test dir stays intact.
     let dir = dir::global_dir();
@@ -139,32 +133,27 @@ pub async fn project_rename(
     let from = paths::project_file_for_name(&dir, &old_name);
     let to = paths::project_file_for_name(&dir, new_name);
     if from == to {
-        return Ok(rename);
+        return Ok(ProjectSettingsRename {
+            moved: None,
+            _guard: guard,
+        });
     }
     let shared = paths::name_is_shared_for(pool, project_id, &old_name).await?;
     let from_owned = from.clone();
     let to_owned = to.clone();
-    let did_move = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-        if !from_owned.exists() || to_owned.exists() {
-            return Ok(false);
-        }
-        let moved = if shared {
-            std::fs::copy(&from_owned, &to_owned).map(|_| ())
-        } else {
-            std::fs::rename(&from_owned, &to_owned)
-        };
-        moved.map_err(|e| {
-            AppError::internal(format!(
-                "failed to move project settings from {} to {}: {e}",
-                from_owned.display(),
-                to_owned.display()
-            ))
-        })?;
-        Ok(true)
+    // The guard rides along with the move and comes back with its result, so
+    // a dropped caller cannot free the lock while the file is being moved.
+    let (guard, did_move) = tokio::task::spawn_blocking(move || {
+        let moved = move_document(&from_owned, &to_owned, shared);
+        (guard, moved)
     })
     .await
-    .map_err(|error| AppError::internal(format!("settings rename task failed: {error}")))??;
-    if did_move {
+    .map_err(|error| AppError::internal(format!("settings rename task failed: {error}")))?;
+    let mut rename = ProjectSettingsRename {
+        moved: None,
+        _guard: guard,
+    };
+    if did_move? {
         cache::invalidate_path(&from);
         cache::invalidate_path(&to);
         if !shared {
@@ -172,6 +161,36 @@ pub async fn project_rename(
         }
     }
     Ok(rename)
+}
+
+/// Copy (when the old name is still in use) or move a project's settings
+/// document; `false` when there is nothing to carry or the target exists.
+fn move_document(from: &Path, to: &Path, shared: bool) -> Result<bool, AppError> {
+    if !document_exists(from)? || document_exists(to)? {
+        return Ok(false);
+    }
+    let moved = if shared {
+        std::fs::copy(from, to).map(|_| ())
+    } else {
+        std::fs::rename(from, to)
+    };
+    moved.map_err(|e| {
+        AppError::internal(format!(
+            "failed to move project settings from {} to {}: {e}",
+            from.display(),
+            to.display()
+        ))
+    })?;
+    Ok(true)
+}
+
+fn document_exists(path: &Path) -> Result<bool, AppError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(file::read_failed(path, "not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(file::read_failed(path, error)),
+    }
 }
 
 pub async fn project_read_for_edit(
@@ -214,6 +233,43 @@ mod tests {
                 .unwrap();
         }
         pool
+    }
+
+    #[tokio::test]
+    async fn project_get_reports_bad_documents_until_repaired() {
+        let pool = pool_with(&[(1, "Alpha")]).await;
+        let path = project_path(&pool, 1).await.unwrap();
+        assert_eq!(project_get(&pool, 1, "setup_worktree").await.unwrap(), None);
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            project_get(&pool, 1, "setup_worktree").await,
+            Err(AppError::Coded {
+                code: crate::domain::settings_store::file::SETTINGS_READ_FAILED,
+                ..
+            })
+        ));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "[]").unwrap();
+        assert!(matches!(
+            project_get(&pool, 1, "setup_worktree").await,
+            Err(AppError::Coded {
+                code: file::SETTINGS_INVALID,
+                ..
+            })
+        ));
+        let (_, raw, warnings) = project_read_for_edit(&pool, 1).await.unwrap();
+        assert_eq!(raw, "[]");
+        assert!(!warnings.is_empty());
+
+        std::fs::write(&path, r#"{"setup_worktree":"pnpm install"}"#).unwrap();
+        assert_eq!(
+            project_get(&pool, 1, "setup_worktree")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pnpm install")
+        );
     }
 
     #[tokio::test]

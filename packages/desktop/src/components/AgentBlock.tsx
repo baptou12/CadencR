@@ -1,6 +1,8 @@
 import { memo, useMemo, type ReactNode } from "react";
 import { AgentResultBlock, CodeBlock, TextBlock } from "@/components/AgentTextBlocks";
 import { toRelativePath } from "@/lib/utils";
+import { displayBlockPreview } from "@/lib/block-content-budget";
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { isCadencrPlanPresentationTool } from "@/lib/tool-call-parser";
 import {
   extractBashCommand,
@@ -13,8 +15,14 @@ import {
 import { ToolCallBlock } from "@/components/AgentToolCallBlock";
 import { renderFileChangeBlocks } from "@/components/file-change-block";
 import { UserMessageBlock } from "@/components/UserMessageBlock";
+import { ConversationUiActionsContext } from "@/components/generative-ui/ConversationUiActionsContext";
 import { AgentMessageSender } from "@/components/AgentMessageSender";
-import { isAgentSentMessage, isRestartContinuationMessage } from "@/lib/agent-message-origin";
+import {
+  interruptedToolResultText,
+  isAgentSentMessage,
+  continuationCause,
+} from "@/lib/agent-message-origin";
+import { toolResultOf } from "@/lib/tool-results";
 import { renderGeneratedSessionMessage } from "@/components/session-generated-message";
 import { UserMessageActions } from "@/components/agent-session/UserMessageActions";
 import { TaskAgentBlock } from "@/components/TaskAgentBlock";
@@ -50,6 +58,8 @@ import type { AgentBlockData } from "@/types/agent-block";
 interface AgentBlockProps {
   block: AgentBlockData;
   isStreaming?: boolean;
+  /** A streaming text block that opens the reply: its first chunk skips the fade. */
+  revealFirstChunk?: boolean;
   basePath?: string;
   /** Map of toolUseId → tool_result block for inlining results into tool_call blocks */
   toolResultMap?: Map<string, AgentBlockData>;
@@ -61,9 +71,39 @@ interface AgentBlockProps {
   contentMode?: "normal" | "preview" | "loaded-full";
 }
 
-export const AgentBlock = memo(function AgentBlock({
+export const AgentBlock = memo(function AgentBlock(props: AgentBlockProps) {
+  return (
+    <WidgetActionScope block={props.block}>
+      <AgentBlockBody {...props} />
+    </WidgetActionScope>
+  );
+});
+
+/**
+ * Only the agent's own reply runs its `cadencr-ui` widgets' actions: a
+ * widget drafted in thinking, pasted in a user bubble, written by a
+ * sub-agent (inside its tool card) or by another session (a reply card)
+ * keeps its local state and answers no one.
+ */
+function WidgetActionScope({
+  block,
+  children,
+}: {
+  block: AgentBlockData;
+  children: ReactNode;
+}): ReactNode {
+  if (block.type === "text" && !block.parentToolUseId) return children;
+  return (
+    <ConversationUiActionsContext.Provider value={null}>
+      {children}
+    </ConversationUiActionsContext.Provider>
+  );
+}
+
+function AgentBlockBody({
   block,
   isStreaming,
+  revealFirstChunk,
   basePath,
   toolResultMap,
   verbosityMode = "maximal",
@@ -110,6 +150,7 @@ export const AgentBlock = memo(function AgentBlock({
           content={block.content}
           cacheKey={markdownCacheKey}
           isStreaming={isStreaming}
+          revealFirstChunk={revealFirstChunk}
           disableCache={loadedFullContent}
           actions={actions}
         />
@@ -128,7 +169,9 @@ export const AgentBlock = memo(function AgentBlock({
         />
       );
     case "tool_result":
-      return <ToolResultContent block={block} actions={actions} />;
+      return rendersStandaloneToolResult(block) ? (
+        <ToolResultContent block={block} actions={actions} />
+      ) : null;
     case "thinking":
       return (
         <ThinkingBlock
@@ -159,7 +202,7 @@ export const AgentBlock = memo(function AgentBlock({
     default:
       return null;
   }
-});
+}
 
 /** Prose past this sits under the preview mask anyway; parsing it only costs. */
 const PROSE_PREVIEW_CHARS = 16 * 1024;
@@ -192,9 +235,11 @@ function TruncatedBlockBody({
       return { ...block, content, toolArgs, truncatedContent: false };
     }
     const prose = block.type === "text" || block.type === "thinking";
+    const preview = displayBlockPreview(block);
     return {
       ...block,
-      content: prose ? sliceUtf16(block.content, PROSE_PREVIEW_CHARS) : block.content,
+      content: prose ? sliceUtf16(preview, PROSE_PREVIEW_CHARS) : preview,
+      toolArgs: block.toolArgs === block.content ? preview : block.toolArgs,
       truncatedContent: false,
     };
   }, [block, content, mode]);
@@ -237,31 +282,35 @@ function ToolCallContent({
   onExpandedChange,
   compact,
 }: ToolCallContentProps): ReactNode {
+  const { t } = useUiTranslation();
   if (!rendersToolCall(block)) return null;
   const skill = semanticSkillPresentation(block.toolName, block.toolArgs);
-  if (skill) return <ToolCallBlock name="Skill" args={skill.args} basePath={basePath} />;
+  if (skill) return <ToolCallBlock name="Skill" skill args={skill.args} basePath={basePath} />;
   if (isSubagentCarrier(block)) {
     return <TaskAgentBlock block={block} basePath={basePath} compact={compact} />;
   }
-  if (isSpawnedSessionCarrier(block)) {
-    const result = block.toolUseId ? toolResultMap?.get(block.toolUseId) : undefined;
+  const result = toolResultOf(toolResultMap, block);
+  if (isSpawnedSessionCarrier(block))
     return <SpawnedSessionBlock block={block} result={result} basePath={basePath} />;
-  }
   if (
     block.toolName === "ExitPlanMode" ||
     (isPlanPresentationTool(block.toolName) && hasAttachedPlanContent(block.toolArgs))
   ) {
     return <PlanBlock args={block.toolArgs} approvalStatus={block.planApprovalStatus} />;
   }
+  const interruption = result ? interruptedToolResultText(result, t) : undefined;
   if (block.toolName === "Bash") {
-    const result = block.toolUseId ? toolResultMap?.get(block.toolUseId) : undefined;
     const outputBlock = result ?? block;
-    const resultOutput = result ? extractBashResultOutput(result.content) : undefined;
+    const resultOutput =
+      interruption ?? (result ? extractBashResultOutput(result.content) : undefined);
     const rawCommand = extractBashCommand(block.toolArgs);
     return (
       <BashBlock
         command={rawCommand ? toRelativePath(rawCommand, basePath) : rawCommand}
         content={resultOutput ?? extractBashOutput(block.toolArgs)}
+        previewContent={
+          result && resultOutput === result.content ? displayBlockPreview(result) : undefined
+        }
         running={!result && isToolCallRunning(block.toolArgs)}
         isError={result?.isError ?? isToolCallError(block.toolArgs)}
         messageId={blockMessageDbId(outputBlock) ?? undefined}
@@ -284,13 +333,12 @@ function ToolCallContent({
   }
   // A failed call shows its result's message (a Read of a missing file); a
   // successful one keeps its result folded away.
-  const result = block.toolUseId ? toolResultMap?.get(block.toolUseId) : undefined;
   return (
     <ToolCallBlock
-      name={block.toolName ?? "unknown"}
+      name={block.toolName}
       args={block.toolArgs}
       basePath={basePath}
-      error={result?.isError ? result.content : undefined}
+      error={result?.isError ? (interruption ?? displayBlockPreview(result)) : undefined}
     />
   );
 }
@@ -302,11 +350,12 @@ function ToolResultContent({
   block: AgentBlockData;
   actions: boolean;
 }): ReactNode {
-  if (!rendersStandaloneToolResult(block)) return null;
+  const { t } = useUiTranslation();
+  const content = interruptedToolResultText(block, t) ?? block.content;
   if (block.isError && shouldHideToolCall(block.sourceToolName)) {
-    return <ErrorBlock content={block.content} />;
+    return <ErrorBlock content={content} />;
   }
-  return <AgentResultBlock content={block.content} actions={actions} />;
+  return <AgentResultBlock content={content} actions={actions} />;
 }
 
 function UserMessageContent({
@@ -319,8 +368,8 @@ function UserMessageContent({
   /** Off for a truncated preview: Retry would resend it without its images. */
   actions: boolean;
 }): ReactNode {
-  if (isRestartContinuationMessage(block))
-    return <RestartResumedDivider sentAt={block.createdAt} />;
+  const continuation = continuationCause(block);
+  if (continuation) return <RestartResumedDivider cause={continuation} sentAt={block.createdAt} />;
   const generated = renderGeneratedSessionMessage(block.content, block.origin, sessionReply);
   if (generated) return generated;
   return (

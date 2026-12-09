@@ -2,17 +2,20 @@ pub mod browser;
 pub mod project;
 mod project_archive_schema;
 mod project_gate_schema;
+mod project_merge_schema;
 mod project_schedule_schema;
 mod project_schema;
+mod project_ui_schema;
 mod send_message_schema;
 mod settings_schema;
 pub mod workspace;
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::model::{
-    CacheScope, Implementation, ListToolsResult, ProtocolVersion, ServerCapabilities, ServerInfo,
+    CacheScope, Implementation, ListToolsResult, ProtocolVersion, ServerCapabilities, ServerConfig,
     Tool,
 };
 
@@ -34,6 +37,14 @@ pub enum AgentType {
 impl AgentType {
     pub const ALL: &'static [AgentType] =
         &[AgentType::Browser, AgentType::Project, AgentType::Workspace];
+
+    pub(crate) fn owns_tool(self, tool: &str) -> bool {
+        match self {
+            Self::Browser => super::tools::browser::BROWSER_TOOL_NAMES.contains(&tool),
+            Self::Project => project_schema::PROJECT_TOOL_NAMES.contains(&tool),
+            Self::Workspace => workspace::WORKSPACE_TOOL_NAMES.contains(&tool),
+        }
+    }
 
     /// Short identifier used in MCP server names (`cadencr-<short>`).
     pub fn short_name(self) -> &'static str {
@@ -66,6 +77,16 @@ pub fn cadencr_mcp_required_tools(server_name: &str) -> &'static [&'static str] 
         "cadencr-workspace" => &["workspace_list_projects", "workspace_send_session_message"],
         _ => &[],
     }
+}
+
+/// How long an agent CLI should let one call to the named server's tools run,
+/// for a CLI that bounds MCP calls by default; `None` keeps its default.
+/// `cadencr-project` holds `project_ask_ui` open until the user answers, and
+/// the service ends that wait itself after `UI_ASK_TIMEOUT`: the CLI's bound
+/// leaves a margin so the agent reads that outcome, not a transport timeout.
+pub fn cadencr_mcp_tool_timeout(server_name: &str) -> Option<Duration> {
+    (server_name == mcp_server_name(AgentType::Project))
+        .then(|| crate::domain::ui_asks::UI_ASK_TIMEOUT + Duration::from_secs(60))
 }
 
 /// Whether the named server runs any tool that requires the elicitation
@@ -142,12 +163,22 @@ fn tool_list_result(_ctx: &McpContext, tools: Vec<Tool>) -> ListToolsResult {
         .with_cache_scope(CacheScope::Private)
 }
 
+/// Normalize omitted MCP `tools/call` arguments (`None`) to an empty JSON object
+/// so downstream handlers always receive an object payload.
+fn normalize_tool_args(
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+) -> serde_json::Value {
+    arguments
+        .map(serde_json::Value::Object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 /// Build the `initialize` result for the named Cadencr server: tools-only
 /// capabilities, a legacy fallback version, and orchestration instructions
 /// for `cadencr-project`.
-fn server_info(name: &str) -> ServerInfo {
+fn server_info(name: &str) -> ServerConfig {
     let caps = ServerCapabilities::builder().enable_tools().build();
-    let mut info = ServerInfo::new(caps).with_server_info(Implementation::new(name, "1.0.0"));
+    let mut info = ServerConfig::new(caps).with_server_info(Implementation::new(name, "1.0.0"));
     info.protocol_version = DEFAULT_PROTOCOL_VERSION;
     if name == "cadencr-project" {
         return info.with_instructions(
@@ -159,7 +190,10 @@ fn server_info(name: &str) -> ServerInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{cadencr_mcp_required_tools, mcp_server_name, server_info, AgentType};
+    use super::{
+        cadencr_mcp_required_tools, mcp_server_name, normalize_tool_args, server_info, AgentType,
+    };
+    use serde_json::json;
 
     #[test]
     fn mcp_server_name_uses_current_cadencr_prefix() {
@@ -185,6 +219,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_project_server_outlasts_an_interactive_ui_ask() {
+        let project = super::cadencr_mcp_tool_timeout("cadencr-project").unwrap();
+        assert!(project > crate::domain::ui_asks::UI_ASK_TIMEOUT);
+        assert!(project.as_secs() >= 1800);
+        for name in ["cadencr-browser", "cadencr-workspace", "custom"] {
+            assert_eq!(super::cadencr_mcp_tool_timeout(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn required_tools_rejects_legacy_prefix() {
         assert!(cadencr_mcp_required_tools("legacy-session").is_empty());
     }
@@ -206,5 +250,14 @@ mod tests {
         assert!(instructions.contains("steer active turns by default"));
         assert!(instructions.contains("do not poll"));
         assert!(instructions.contains("delivery=next_turn"));
+    }
+
+    #[test]
+    fn normalize_tool_args_defaults_none_to_empty_object() {
+        assert_eq!(normalize_tool_args(None), json!({}));
+
+        let mut map = serde_json::Map::new();
+        map.insert("tab_id".to_string(), json!("t1"));
+        assert_eq!(normalize_tool_args(Some(map)), json!({ "tab_id": "t1" }));
     }
 }

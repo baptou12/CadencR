@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useCallback, useMemo } from "react";
 import { PROVIDER_IDS } from "@/lib/providers";
 import { useAgentCatalog } from "../../api/agentRuntime";
@@ -68,19 +69,37 @@ export function useAgentSessionModelAndProfile(
       try {
         await props.onFastModeChange(enabled);
       } catch (error) {
-        toastError(error, "Could not update fast mode");
+        toastError(
+          error,
+          translateUi(
+            "conversation.stream.useAgentSessionModelAndProfile.couldNotUpdateFastMode",
+            "Could not update fast mode",
+          ),
+        );
       }
     },
     [isFastModePending, props.onFastModeChange],
   );
 
   const handleSend = useCallback(
-    (message: string, images?: Parameters<AgentSessionProps["onSend"]>[1]) => {
+    (
+      message: string,
+      images?: Parameters<AgentSessionProps["onSend"]>[1],
+      options?: Parameters<AgentSessionProps["onSend"]>[3],
+    ) => {
       scrollToBottom();
-      const claudeProfile = sendsProfile ? profile.selectedClaudeProfile : undefined;
-      return onSend(message, images, claudeProfile);
+      const claudeProfile = sendsProfile ? profile.promptProfile : undefined;
+      return onSend(message, images, claudeProfile, options);
     },
-    [onSend, profile.selectedClaudeProfile, scrollToBottom, sendsProfile],
+    [onSend, profile.promptProfile, scrollToBottom, sendsProfile],
+  );
+
+  // A `cadencr-ui` widget's answer: Cadencr-generated, so the transcript
+  // hides it and the widget shows what it sent.
+  const sendUiSubmission = useCallback(
+    (text: string, messageUuid: string) =>
+      Promise.resolve(handleSend(text, undefined, { source: "ui_submission", messageUuid })),
+    [handleSend],
   );
 
   const visibleProviders = useMemo(
@@ -96,6 +115,7 @@ export function useAgentSessionModelAndProfile(
     isClaudeProvider: supportsProfiles || isClaudeProvider,
     profile,
     handleSend,
+    sendUiSubmission,
     visibleProviders,
     isFastModePending,
     handleFastModeChange,

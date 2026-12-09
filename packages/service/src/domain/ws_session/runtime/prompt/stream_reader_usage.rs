@@ -35,6 +35,7 @@ impl StreamReaderState {
             background_work_recorded: false,
             background_work_save_failed: false,
             context_window_save_failed: false,
+            live_resume: None,
         }
     }
 }
@@ -253,7 +254,9 @@ mod tests {
             .kill_on_drop(true);
         let mut session = spawn_acp_runtime_session(AcpRuntimeSpawnArgs {
             command,
+            child_session: None,
             spawn_guard: None,
+            wire_transform: None,
             client_info: AcpClientInfo::default(),
             stderr_policy: AcpStderrPolicy::Log,
             process_tree_policy: AcpProcessTreePolicy::Inherit,
@@ -286,7 +289,7 @@ mod tests {
         let receipts = [Uuid::new_v4(), Uuid::new_v4()];
         for (text, id) in ["P2", "P3"].into_iter().zip(receipts) {
             persistence
-                .persist_user_message_with_delivery(text, id, Some("pending_agent"))
+                .persist_user_message_with_delivery(text, id, Some("pending_agent"), None)
                 .await
                 .unwrap();
         }

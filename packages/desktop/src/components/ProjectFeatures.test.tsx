@@ -19,6 +19,13 @@ vi.mock("@/hooks/useManualConversationOrder", async (importOriginal) => ({
   moveConversation: mockMoveConversation,
 }));
 
+const formFactor = vi.hoisted(() => ({ phone: false, touch: false }));
+vi.mock("@/hooks/useIsMobile", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useIsMobile: () => formFactor.phone,
+}));
+vi.mock("@/hooks/useIsTouchDevice", () => ({ useIsTouchDevice: () => formFactor.touch }));
+
 vi.mock("@/hooks/usePersistedIdSet", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   ...(await import("@/test/persisted-id-set-mock")),
@@ -44,10 +51,17 @@ const mockDeleteWorktree = vi.fn();
 const mockDeleteBranch = vi.fn();
 const mockDisconnectSession = vi.fn();
 
-const { mockCopyToClipboard } = vi.hoisted(() => ({
+const { mockCopyToClipboard, mockListFeatureLabels } = vi.hoisted(() => ({
   mockCopyToClipboard: vi.fn<(text: string, successLabel: string) => Promise<void>>(() =>
     Promise.resolve(),
   ),
+  mockListFeatureLabels:
+    vi.fn<
+      (
+        params: unknown,
+        options?: unknown,
+      ) => { data: string[] | undefined; isLoading: boolean; error: Error | null }
+    >(),
 }));
 interface MockFeatureWorktreeInfo {
   feature_id: number;
@@ -137,6 +151,7 @@ vi.mock("@/api/generated", async (importOriginal) => ({
     error: null,
   })),
   useListFeatures: vi.fn(() => ({ data: mockFeatures })),
+  useListFeatureLabels: mockListFeatureLabels,
   useListFeaturePorts: vi.fn(() => ({ data: [], error: null })),
   useListFeatureActivity: vi.fn(() => ({
     data: [
@@ -233,6 +248,8 @@ describe("ProjectFeatures", () => {
     resetMockIds();
     mockNavigate.mockClear();
     mockUpdateLabel.mockClear();
+    mockListFeatureLabels.mockReset();
+    mockListFeatureLabels.mockReturnValue({ data: [], isLoading: false, error: null });
     mockUpdateStatus.mockClear();
     mockUpdatePinned.mockClear();
     mockDelete.mockClear();
@@ -520,6 +537,25 @@ describe("ProjectFeatures", () => {
     expect(featureEl).toHaveClass("bg-sidebar-accent");
   });
 
+  it("only lets the active feature hold season-mode snow", () => {
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={1}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    const active = screen.getByText("Feature One").closest("[role=button]");
+    expect(active).toHaveAttribute("data-season-surface", "feature-1");
+    expect(active).not.toHaveAttribute("data-season-inert");
+
+    // The other rows stay snow surfaces by name but are inert: no snow stays on them.
+    const inactive = screen.getByText("Feature Two").closest("[role=button]");
+    expect(inactive).toHaveAttribute("data-season-surface", "feature-2");
+    expect(inactive).toHaveAttribute("data-season-inert");
+  });
+
   it("navigates to feature on click", async () => {
     const user = userEvent.setup();
     render(
@@ -687,6 +723,102 @@ describe("ProjectFeatures", () => {
     expect(mockUpdateLabel).toHaveBeenCalledWith({ id: 1, data: { label: "QA" } });
   });
 
+  it("suggests labels that only archived conversations use, without listing those", async () => {
+    const user = userEvent.setup();
+    mockListFeatureLabels.mockReturnValue({
+      data: ["Blocked", "Shipped"],
+      isLoading: false,
+      error: null,
+    });
+    vi.mocked(useListFeatures).mockClear();
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    expect(mockListFeatureLabels).not.toHaveBeenCalled();
+
+    await openLabelEditor(user, "Feature One");
+
+    expect(mockListFeatureLabels).toHaveBeenLastCalledWith({ project_id: 1 }, expect.anything());
+    await user.clear(screen.getByDisplayValue("Review"));
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Blocked",
+      "Shipped",
+    ]);
+
+    await user.click(screen.getByRole("option", { name: "Shipped" }));
+    expect(mockUpdateLabel).toHaveBeenCalledWith({ id: 1, data: { label: "Shipped" } });
+    for (const [params, options] of vi.mocked(useListFeatures).mock.calls) {
+      expect(params?.include_archived).not.toBe(true);
+      if (params?.archived_only) expect(options?.query?.enabled).toBe(false);
+    }
+  });
+
+  it("selects the current label when the editor opens, so typing replaces it", async () => {
+    const user = userEvent.setup();
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+
+    await openLabelEditor(user, "Feature One");
+    const input = screen.getByDisplayValue<HTMLInputElement>("Review");
+    await waitFor(() => expect(input).toHaveFocus());
+    await waitFor(() =>
+      expect([input.selectionStart, input.selectionEnd]).toEqual([0, "Review".length]),
+    );
+
+    await user.keyboard("QA{Enter}");
+    expect(mockUpdateLabel).toHaveBeenCalledWith({ id: 1, data: { label: "QA" } });
+  });
+
+  it("shows that the label suggestions are loading", async () => {
+    const user = userEvent.setup();
+    mockListFeatureLabels.mockReturnValue({ data: undefined, isLoading: true, error: null });
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+
+    await openLabelEditor(user, "Feature One");
+
+    expect(screen.getByText("Loading existing labels…")).toBeInTheDocument();
+  });
+
+  it("keeps the labels it has when refreshing them failed, and says so", async () => {
+    const user = userEvent.setup();
+    mockListFeatureLabels.mockReturnValue({
+      data: ["Review"],
+      isLoading: false,
+      error: new Error("Service unreachable"),
+    });
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+
+    await openLabelEditor(user, "Feature One");
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Service unreachable");
+    expect(screen.getByRole("option", { name: "Review" })).toBeInTheDocument();
+  });
+
   it("opens the active feature label editor with Cmd+Shift+L", () => {
     render(
       <ProjectFeatures
@@ -714,9 +846,11 @@ describe("ProjectFeatures", () => {
     );
 
     await openLabelEditor(user, "Feature One");
+    await waitFor(() => expect(screen.getByDisplayValue("Review")).toHaveFocus());
     await user.keyboard("{Enter}");
 
     expect(mockUpdateLabel).not.toHaveBeenCalled();
+    expect(screen.queryByText("Set feature label")).not.toBeInTheDocument();
   });
 
   it("opens the label editor popover from the context menu", async () => {
@@ -1038,5 +1172,87 @@ describe("ProjectFeatures manual reordering", () => {
       targetId: 3,
       position: "after",
     });
+  });
+});
+
+describe("ProjectFeatures on the phone layout", () => {
+  beforeEach(() => {
+    useSidebarConfigStore.setState({
+      config: { ...DEFAULT_SIDEBAR_CONFIG, dormantAfter: "never" },
+    });
+    mockUpdatePinned.mockClear();
+    mockNavigate.mockClear();
+    formFactor.phone = true;
+    formFactor.touch = true;
+    onTestFinished(() => {
+      formFactor.phone = false;
+      formFactor.touch = false;
+    });
+  });
+
+  function renderList() {
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    const row = screen.getByText("Feature One").closest("[role=button]");
+    if (!(row instanceof HTMLElement)) throw new Error("row not found");
+    return row;
+  }
+
+  function swipeLeft(row: HTMLElement): void {
+    const at = (clientX: number) => ({ touches: [{ clientX, clientY: 100 }] });
+    fireEvent.touchStart(row, at(250));
+    fireEvent.touchMove(row, at(235));
+    fireEvent.touchMove(row, at(130));
+    fireEvent.touchEnd(row, { touches: [] });
+  }
+
+  it("gives the title the row: Pin and Archive move to the swipe tray", () => {
+    const row = renderList();
+    expect(row.querySelector(".sidebar-row-actions")).toBeNull();
+    const tray = row.querySelector("[data-row-swipe-tray]");
+    if (!(tray instanceof HTMLElement)) throw new Error("tray not found");
+    // Each action names the conversation it acts on.
+    expect(within(tray).getByRole("button", { name: "Pin “Feature One”" })).toBeInTheDocument();
+    expect(within(tray).getByRole("button", { name: "Archive “Feature One”" })).toBeInTheDocument();
+    expect(row).toHaveAttribute("data-row-swipe-row");
+  });
+
+  it("reveals the tray on a left swipe and pins through the same write as desktop", async () => {
+    const row = renderList();
+    swipeLeft(row);
+    const tray = row.querySelector<HTMLElement>("[data-row-swipe-tray]");
+    expect(tray?.style.getPropertyValue("--row-swipe-x")).toBe("112px");
+    fireEvent.click(within(row).getByRole("button", { name: "Pin “Feature One”" }));
+    expect(mockUpdatePinned).toHaveBeenCalledWith({ id: 1, data: { pinned: true } });
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it("archives through the archive dialog", async () => {
+    const row = renderList();
+    swipeLeft(row);
+    fireEvent.click(within(row).getByRole("button", { name: "Archive “Feature One”" }));
+    expect(await screen.findByText("Archive session?")).toBeInTheDocument();
+  });
+
+  it("keeps the hover actions in a narrow window driven by a mouse", () => {
+    formFactor.touch = false;
+    const row = renderList();
+    expect(row.querySelector(".sidebar-row-actions")).not.toBeNull();
+    expect(row.querySelector("[data-row-swipe-tray]")).toBeNull();
+    expect(row).not.toHaveAttribute("data-row-swipe-row");
+  });
+
+  it("keeps desktop rows as they were: hover actions, no tray", () => {
+    formFactor.phone = false;
+    const row = renderList();
+    expect(row.querySelector(".sidebar-row-actions")).not.toBeNull();
+    expect(row.querySelector("[data-row-swipe-tray]")).toBeNull();
+    expect(row).not.toHaveAttribute("data-row-swipe-row");
   });
 });

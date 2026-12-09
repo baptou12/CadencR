@@ -1,21 +1,23 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryObserver } from "@tanstack/react-query";
 import { act, renderHook, within } from "@testing-library/react";
-import { render, screen } from "@/test-utils";
-import type { GitStatusSnapshot } from "@/api/generated";
+import { createTestQueryClient, render, screen } from "@/test-utils";
+import { getGetGitStatusQueryKey, type GitStatusSnapshot } from "@/api/generated";
 import { useGitStatusStore } from "@/stores/useGitStatusStore";
+import { useSessionStatusStore } from "@/stores/session-status-store";
+import { useGitStatusSubscription } from "@/hooks/useGitStatusSubscription";
 import { useCommitOutputStore } from "@/stores/useCommitOutputStore";
 import { usePushOutputStore } from "@/stores/usePushOutputStore";
+import { mergeOutput, updateOutput } from "@/stores/gitRunOutputStores";
+import { toast } from "sonner";
+import { PhoneCommitBar } from "../diff/PhoneCommitBar";
 import { GitActionButton } from "./GitActionButton";
 import {
   resetStashMutationCoordinatorForTest,
   useStashMutationCoordinator,
 } from "../diff/useStashMutationCoordinator";
 
-const buttonMocks = vi.hoisted(() => ({ isMobile: false, updatePending: false }));
-
-vi.mock("@/hooks/useIsMobile", () => ({
-  useIsMobile: () => buttonMocks.isMobile,
-}));
+const buttonMocks = vi.hoisted(() => ({ updatePending: false }));
 
 vi.mock("./useGitUpdatePending", () => ({
   gitUpdateMutationKey: (featureId: number) => ["git-update", featureId],
@@ -79,12 +81,165 @@ function makeDirtyMergeableSnapshot(featureId: number): GitStatusSnapshot {
 }
 
 beforeEach(() => {
-  buttonMocks.isMobile = false;
   buttonMocks.updatePending = false;
-  useGitStatusStore.setState({ byFeature: {}, errorByFeature: {}, watcherEpoch: {} });
+  useGitStatusStore.setState(useGitStatusStore.getInitialState());
+  useSessionStatusStore.setState({ isConnected: false });
   useCommitOutputStore.setState({ byFeature: {} });
   usePushOutputStore.setState({ byFeature: {} });
+  mergeOutput.useStore.setState({ byFeature: {} });
+  updateOutput.useStore.setState({ byFeature: {} });
   resetStashMutationCoordinatorForTest();
+});
+
+afterEach(() => useSessionStatusStore.setState(useSessionStatusStore.getInitialState()));
+
+function SubscribedGitActionButton() {
+  useGitStatusSubscription(42);
+  return <GitActionButton featureId={42} projectId={7} />;
+}
+
+describe("GitActionButton status recovery", () => {
+  it("blocks Commit during a checkout outage and offers retry in the same view", async () => {
+    const git = useGitStatusStore.getState();
+    git.setStatus(makeDirtyMergeableSnapshot(42));
+    useSessionStatusStore.setState({ isConnected: true });
+    const { user } = render(<GitActionButton featureId={42} projectId={7} />);
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+    act(() =>
+      git.setStatusError({
+        feature_id: 42,
+        error: "The feature's worktree is no longer available",
+        code: "WORKTREE_UNAVAILABLE",
+      }),
+    );
+    expect(screen.queryByRole("button", { name: "Commit" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Worktree unavailable" }));
+    expect(useGitStatusStore.getState().watcherEpoch[42]).toBe(1);
+    act(() => git.setSubscription(42, "pending"));
+    expect(screen.getByRole("button", { name: "Refreshing Git status…" })).toBeDisabled();
+    act(() => {
+      git.setSubscription(42, "answered");
+      git.setStatus({ ...makeDirtyMergeableSnapshot(42), computed_at: 2 }, null);
+    });
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+  });
+
+  it("offers a retry for an initial failure and restores actions after the status arrives", async () => {
+    const git = useGitStatusStore.getState();
+    const unsubscribe = vi.fn((featureId: number) => git.setSubscription(featureId));
+    const subscribeGitStatus = vi.fn((featureId: number) => {
+      git.setSubscription(featureId, "pending");
+      return () => unsubscribe(featureId);
+    });
+    useSessionStatusStore.setState({ isConnected: true, subscribeGitStatus });
+    const { user } = render(<SubscribedGitActionButton />);
+    expect(screen.getByRole("button", { name: "Loading…" })).toBeDisabled();
+    act(() => {
+      git.setSubscription(42, "answered");
+      git.setStatusError({ feature_id: 42, error: "Cannot read Git status" });
+    });
+    await user.click(screen.getByRole("button", { name: "Git status unavailable" }));
+    expect(unsubscribe).toHaveBeenCalledWith(42);
+    expect(subscribeGitStatus.mock.calls).toEqual([[42], [42]]);
+    expect(screen.getByRole("button", { name: "Refreshing Git status…" })).toBeDisabled();
+    act(() => {
+      git.setSubscription(42, "answered");
+      git.setStatus(makeDirtyMergeableSnapshot(42), null);
+    });
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+  });
+
+  it("offers retry on a phone when watcher setup fails after a valid snapshot", async () => {
+    useSessionStatusStore.setState({ isConnected: true });
+    const git = useGitStatusStore.getState();
+    const snapshot = makeDirtyMergeableSnapshot(42);
+    git.setStatus(snapshot);
+    const { user } = render(<GitActionButton featureId={42} projectId={7} phone />);
+    act(() => git.setStatus({ ...snapshot, computed_at: 2 }, "inotify limit"));
+    await user.click(
+      screen.getByRole("button", { name: "Conversation actions, something failed" }),
+    );
+    expect(screen.getByText(/inotify limit/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Retry Git status" }));
+    expect(useGitStatusStore.getState().watcherEpoch[42]).toBe(1);
+    act(() => git.setStatus({ ...snapshot, computed_at: 3 }, null));
+    expect(screen.queryByText(/inotify limit/)).not.toBeInTheDocument();
+  });
+
+  it("shows an offline retry until its own HTTP request settles", async () => {
+    const queryClient = createTestQueryClient();
+    const requests = new Map<number, (status: GitStatusSnapshot) => void>();
+    const observe = (featureId: number): (() => void) =>
+      new QueryObserver(queryClient, {
+        queryKey: getGetGitStatusQueryKey({ feature_id: featureId }),
+        queryFn: () =>
+          new Promise<GitStatusSnapshot>((resolve) => requests.set(featureId, resolve)),
+        initialData: makeMergeableSnapshot(featureId),
+        staleTime: Infinity,
+      }).subscribe(() => {});
+    const stopObserving = [observe(42), observe(43)];
+    useGitStatusStore
+      .getState()
+      .setStatusError({ feature_id: 42, error: "Cannot read Git status" });
+    const { user } = render(<GitActionButton featureId={42} projectId={7} />, { queryClient });
+
+    // Another conversation's request is not this button's retry.
+    act(() => {
+      void queryClient.refetchQueries({
+        queryKey: getGetGitStatusQueryKey({ feature_id: 43 }),
+        exact: true,
+      });
+    });
+    await act(() => vi.waitFor(() => expect(requests.has(43)).toBe(true)));
+    const retry = screen.getByRole("button", { name: "Git status unavailable" });
+    expect(retry).toBeEnabled();
+    await act(async () => requests.get(43)?.(makeMergeableSnapshot(43)));
+
+    await user.click(retry);
+    expect(await screen.findByRole("button", { name: "Refreshing Git status…" })).toBeDisabled();
+    await act(async () => requests.get(42)?.(makeMergeableSnapshot(42)));
+    expect(await screen.findByRole("button", { name: "Git status unavailable" })).toBeEnabled();
+    for (const stop of stopObserving) stop();
+  });
+
+  it("stops showing an HTTP retry as pending once the socket is back", async () => {
+    const queryClient = createTestQueryClient();
+    const queryKey = getGetGitStatusQueryKey({ feature_id: 42 });
+    const stopObserving = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: () => new Promise<GitStatusSnapshot>(() => {}),
+    }).subscribe(() => {});
+    useGitStatusStore
+      .getState()
+      .setStatusError({ feature_id: 42, error: "Cannot read Git status" });
+    render(<GitActionButton featureId={42} projectId={7} />, { queryClient });
+
+    expect(screen.getByRole("button", { name: "Refreshing Git status…" })).toBeDisabled();
+    act(() => useSessionStatusStore.setState({ isConnected: true }));
+    expect(screen.getByRole("button", { name: "Git status unavailable" })).toBeEnabled();
+    act(() => useSessionStatusStore.setState({ isConnected: false }));
+    expect(screen.getByRole("button", { name: "Refreshing Git status…" })).toBeDisabled();
+    stopObserving();
+  });
+
+  it.each([true, false])(
+    "never walks the query cache when another query changes (connected: %s)",
+    async (isConnected) => {
+      useSessionStatusStore.setState({ isConnected });
+      useGitStatusStore.getState().setStatus(makeMergeableSnapshot(42));
+      const queryClient = createTestQueryClient();
+      render(<GitActionButton featureId={42} projectId={7} />, { queryClient });
+      const walk = vi.spyOn(queryClient.getQueryCache(), "getAll");
+
+      await act(async () => {
+        for (let i = 0; i < 20; i += 1) queryClient.setQueryData(["unrelated", i], i);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+
+      expect(walk).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("GitActionButton shortcuts", () => {
@@ -115,8 +270,7 @@ describe("GitActionButton shortcuts", () => {
     expect(await screen.findByRole("dialog", { name: "Commit progress" })).toBeInTheDocument();
   });
 
-  it("keeps the Git actions menu available on mobile while committing", async () => {
-    buttonMocks.isMobile = true;
+  it("keeps the Git actions menu available while committing", async () => {
     useGitStatusStore.getState().setStatus(makeDirtyMergeableSnapshot(42));
     useCommitOutputStore.getState().start(42);
 
@@ -127,16 +281,6 @@ describe("GitActionButton shortcuts", () => {
 
     expect(await screen.findByText("View commit progress")).toBeInTheDocument();
     expect(screen.getByText("Merge")).toBeInTheDocument();
-  });
-
-  it("names the checked-out branch on the mobile trigger", () => {
-    buttonMocks.isMobile = true;
-    useGitStatusStore.getState().setStatus(makeMergeableSnapshot(42));
-
-    render(<GitActionButton featureId={42} projectId={7} />);
-
-    const trigger = screen.getByRole("button", { name: /^Git actions, on / });
-    expect(trigger).toHaveTextContent(useGitStatusStore.getState().byFeature[42]!.current_branch);
   });
 
   it("replaces the primary action with a clickable Pushing control", async () => {
@@ -165,6 +309,48 @@ describe("GitActionButton shortcuts", () => {
 
     await user.click(screen.getByRole("button", { name: "Push failed" }));
     expect(await screen.findByRole("dialog", { name: "Push progress" })).toBeInTheDocument();
+  });
+
+  it("replaces the primary action with a clickable Merging control", async () => {
+    useGitStatusStore.getState().setStatus(makeMergeableSnapshot(42));
+    mergeOutput.useStore.getState().start(42);
+
+    const { user } = render(<GitActionButton featureId={42} projectId={7} />);
+
+    const progressButton = screen.getByRole("button", { name: "Merging" });
+    expect(progressButton.querySelector(".animate-spin")).not.toBeNull();
+    await user.click(progressButton);
+
+    expect(await screen.findByRole("dialog", { name: "Merge branch" })).toBeInTheDocument();
+  });
+
+  it("keeps a backgrounded merge failure reachable from the Git actions menu", async () => {
+    // Once the merge is rolled back, nothing in the snapshot tells it apart
+    // from a branch never merged: only the run itself can show the error.
+    useGitStatusStore.getState().setStatus(makeMergeableSnapshot(42));
+    const store = mergeOutput.useStore.getState();
+    store.start(42);
+    store.append(42, "CONFLICT (content): Merge conflict in a.txt\n");
+    store.complete(42, false);
+
+    const { user } = render(<GitActionButton featureId={42} projectId={7} />);
+
+    expect(screen.getByRole("button", { name: "Merge failed" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /more git actions/i }));
+    await user.click(await screen.findByRole("option", { name: /View merge error/ }));
+    expect(await screen.findByRole("dialog", { name: "Merge branch" })).toBeInTheDocument();
+  });
+
+  it("reopens a backgrounded update from its Updating control", async () => {
+    useGitStatusStore.getState().setStatus({ ...makeMergeableSnapshot(42), behind_target: 3 });
+    updateOutput.useStore.getState().start(42);
+
+    const { user } = render(<GitActionButton featureId={42} projectId={7} />);
+
+    await user.click(screen.getByRole("button", { name: "Updating" }));
+    expect(
+      await screen.findByRole("dialog", { name: "Update current branch" }),
+    ).toBeInTheDocument();
   });
 
   it("prefers commit over push when both are running", () => {
@@ -327,5 +513,56 @@ describe("GitActionButton shortcuts", () => {
     expect(activity.querySelector(".animate-spin")).not.toBeNull();
     await user.click(screen.getByRole("button", { name: /more git actions/i }));
     expect(screen.getAllByText("Update request in progress").length).toBeGreaterThan(0);
+  });
+});
+
+function commitBarButton(): HTMLElement {
+  const bar = document.querySelector<HTMLElement>("[data-phone-commit-bar]");
+  if (!bar) throw new Error("no Commit bar");
+  return within(bar).getByRole("button", { name: "Commit" });
+}
+
+describe("the phone Commit bar", () => {
+  it("opens one commit dialog while two headers for the conversation are mounted", async () => {
+    useGitStatusStore.getState().setStatus(makeDirtyMergeableSnapshot(42));
+    const { user } = render(
+      <>
+        <GitActionButton featureId={42} projectId={7} />
+        <GitActionButton featureId={42} projectId={7} />
+        <PhoneCommitBar featureId={42} />
+      </>,
+    );
+
+    await user.click(commitBarButton());
+    expect(await screen.findAllByRole("dialog", { name: "Commit progress" })).toHaveLength(1);
+  });
+
+  it("says why when the header cannot commit", async () => {
+    const error = vi.spyOn(toast, "error").mockImplementation(() => "");
+    buttonMocks.updatePending = true;
+    useGitStatusStore.getState().setStatus(makeDirtyMergeableSnapshot(42));
+    const { user } = render(
+      <>
+        <GitActionButton featureId={42} projectId={7} />
+        <PhoneCommitBar featureId={42} />
+      </>,
+    );
+
+    await user.click(commitBarButton());
+    expect(screen.queryByRole("dialog", { name: "Commit progress" })).not.toBeInTheDocument();
+    expect(error).toHaveBeenCalledWith("Cannot commit", {
+      description: "Update request in progress",
+    });
+    error.mockRestore();
+  });
+
+  it("says so when no header can run the commit", async () => {
+    const error = vi.spyOn(toast, "error").mockImplementation(() => "");
+    useGitStatusStore.getState().setStatus(makeDirtyMergeableSnapshot(42));
+    const { user } = render(<PhoneCommitBar featureId={42} />);
+
+    await user.click(commitBarButton());
+    expect(error).toHaveBeenCalledWith("Commit isn't available here");
+    error.mockRestore();
   });
 });

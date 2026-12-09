@@ -30,11 +30,14 @@ import type { TurnClock } from "@/lib/turn-clock";
 import type { RuntimeSelection } from "@/shared/models";
 import type { RuntimeSessionConfigSnapshot, RuntimeSessionConfigValue } from "@/api/generated";
 
+import type { SessionConfigError } from "@/stores/ws-session-types";
+import type { PromptDispatchOptions } from "@/lib/ws-envelope";
+
 export interface SessionConfigControls {
   config: RuntimeSessionConfigSnapshot | null;
   loading: boolean;
   supported: boolean | null;
-  error: string | null;
+  error: SessionConfigError | null;
   pendingId: string | null;
   onRefresh: () => void;
   onChange: (configId: string, value: RuntimeSessionConfigValue) => void;
@@ -77,6 +80,8 @@ export interface AgentSessionProps {
     message: string,
     attachments?: PromptAttachmentPayload[],
     claudeProfile?: string,
+    /** `source` marks a prompt the person did not type (a widget's answer). */
+    options?: Pick<PromptDispatchOptions, "source" | "messageUuid">,
   ) => void | Promise<void>;
   /** Called when the user clicks the stop button */
   onStop: () => void;

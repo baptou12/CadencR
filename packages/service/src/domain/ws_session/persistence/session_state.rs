@@ -40,11 +40,27 @@ impl WsSessionPersistence {
         Ok(())
     }
 
-    pub async fn mark_running_static(
-        pool: &SqlitePool,
+    pub async fn mark_running_static<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
         session_id: i64,
     ) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE agent_sessions SET status = 'running', ended_at = NULL WHERE id = ?")
+            .bind(session_id)
+            .execute(executor)
+            .await?;
+        Ok(())
+    }
+
+    /// The turn ended, but background work keeps the session `running`.
+    /// `ended_at` is the durable turn boundary: a restart capture reads it to
+    /// tell background-only work from a turn in progress. The next turn's
+    /// [`Self::mark_running_static`] clears it.
+    pub async fn mark_turn_ended_running_static(
+        pool: &SqlitePool,
+        session_id: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE agent_sessions SET status = 'running', ended_at = ? WHERE id = ?")
+            .bind(chrono::Utc::now().to_rfc3339())
             .bind(session_id)
             .execute(pool)
             .await?;

@@ -11,7 +11,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::domain::restart_continuations::{
-    capture_cut_off_turn, is_shutting_down, record_background_work,
+    end_background_work, is_shutting_down, write_background_work,
 };
 
 use super::stream_reader_task::{StreamReaderState, StreamReaderTask};
@@ -29,13 +29,13 @@ impl StreamReaderTask {
     /// session it captures as a turn: once the resume turn has started, the
     /// record is only dropped after `running` reached the database.
     pub(super) async fn sync_background_work(&self, state: &mut StreamReaderState) {
-        let owed = state.runtime_hold.owes_resume();
+        let Some(owed) = state.runtime_hold.background_work_owed() else {
+            return;
+        };
         if owed == state.background_work_recorded {
             return;
         }
         if owed {
-            // Dated now, before the write: a Stop that lands in between is
-            // later than this record, so the capture skips it.
             self.record(state, Some(chrono::Utc::now())).await;
             if !state.runtime_hold.owes_resume() {
                 self.record(state, None).await;
@@ -45,15 +45,18 @@ impl StreamReaderTask {
         }
     }
 
-    /// Whether the session row says `running`. A failed read keeps the record
-    /// (the next event or tick retries) and is reported like a failed write.
+    /// Whether the session row says a turn is `running` (not one that ended
+    /// while background work kept it `running`). A failed read keeps the
+    /// record (the next event or tick retries) and is reported like a failed
+    /// write.
     async fn running_persisted(&self, state: &mut StreamReaderState) -> bool {
-        let status =
-            sqlx::query_scalar::<_, String>("SELECT status FROM agent_sessions WHERE id = ?")
-                .bind(self.db_session_id)
-                .fetch_one(&self.write_pool)
-                .await;
-        let running = status.as_ref().is_ok_and(|status| status == "running");
+        let status = sqlx::query_scalar::<_, bool>(
+            "SELECT status = 'running' AND ended_at IS NULL FROM agent_sessions WHERE id = ?",
+        )
+        .bind(self.db_session_id)
+        .fetch_one(&self.write_pool)
+        .await;
+        let running = status.as_ref().is_ok_and(|running| *running);
         self.report_usage_write(
             &mut state.background_work_save_failed,
             WHAT,
@@ -82,21 +85,50 @@ impl StreamReaderTask {
         if !state.background_work_recorded {
             return;
         }
-        if shutting_down && !capture_cut_off_turn(&self.write_pool, self.db_session_id).await {
-            return;
-        }
-        self.record(state, None).await;
+        let written = end_background_work(
+            &self.write_pool,
+            self.db_session_id,
+            &self.signals.reader_id.to_string(),
+            shutting_down,
+        )
+        .await;
+        self.report_usage_write(
+            &mut state.background_work_save_failed,
+            WHAT,
+            written.map(|()| true),
+        )
+        .await;
     }
 
     async fn record(&self, state: &mut StreamReaderState, owed_since: Option<DateTime<Utc>>) {
-        let written = record_background_work(&self.write_pool, self.db_session_id, owed_since)
-            .await
-            .map(|()| true);
-        if written.is_ok() {
-            state.background_work_recorded = owed_since.is_some();
+        // The cell protects publication against a runtime replacement. A
+        // retiring reader can still delete its own row without the cell.
+        let cell = if owed_since.is_some() {
+            let cell = self.sdk_sessions.lock().await;
+            if !self.owns_runtime(cell.get(&self.db_session_id)) {
+                return;
+            }
+            Some(cell)
+        } else {
+            None
+        };
+        let written = write_background_work(
+            &self.write_pool,
+            self.db_session_id,
+            &self.signals.reader_id.to_string(),
+            owed_since,
+        )
+        .await;
+        drop(cell);
+        if let Ok(recorded) = &written {
+            state.background_work_recorded = *recorded;
         }
-        self.report_usage_write(&mut state.background_work_save_failed, WHAT, written)
-            .await;
+        self.report_usage_write(
+            &mut state.background_work_save_failed,
+            WHAT,
+            written.map(|_| true),
+        )
+        .await;
     }
 }
 
@@ -135,6 +167,29 @@ mod tests {
         .await
         .unwrap()
             == 1
+    }
+
+    #[tokio::test]
+    async fn another_running_signal_for_the_same_turn_keeps_its_stop() {
+        let (task, _runtime) = reader_task().await;
+        task.record_running().await;
+        crate::domain::restart_continuations::record_user_stop(
+            &task.write_pool,
+            task.db_session_id,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        task.record_running().await;
+
+        let pending: bool =
+            sqlx::query_scalar("SELECT marker_pending FROM agent_user_stops WHERE session_id = ?")
+                .bind(task.db_session_id)
+                .fetch_one(&task.write_pool)
+                .await
+                .unwrap();
+        assert!(pending, "an intermediate status is not a successor turn");
     }
 
     /// The conversation stays recorded through the resume grace: when the
@@ -178,13 +233,78 @@ mod tests {
         task.sync_background_work(&mut state).await;
         assert!(recorded(&task).await, "the session is not `running` yet");
 
-        sqlx::query("UPDATE agent_sessions SET status = 'running' WHERE id = ?")
-            .bind(task.db_session_id)
-            .execute(&task.write_pool)
-            .await
-            .unwrap();
+        crate::domain::ws_session::persistence::WsSessionPersistence::mark_turn_ended_running_static(
+            &task.write_pool,
+            task.db_session_id,
+        )
+        .await
+        .unwrap();
+        task.sync_background_work(&mut state).await;
+        assert!(
+            recorded(&task).await,
+            "an ended turn kept `running` by background work is not the resume turn"
+        );
+
+        crate::domain::ws_session::persistence::WsSessionPersistence::mark_running_static(
+            &task.write_pool,
+            task.db_session_id,
+        )
+        .await
+        .unwrap();
         task.sync_background_work(&mut state).await;
         assert!(!recorded(&task).await);
+    }
+
+    /// An ACP connector ends its prompt with `backgroundWorkPending: true`.
+    /// The session stays visibly `running`, but a quit must capture the
+    /// background work, never a turn in progress: a quit resumes only turns.
+    #[tokio::test]
+    async fn a_result_with_pending_background_work_is_captured_as_background() {
+        use crate::domain::agents::adapter::BackgroundAgentSignal;
+        use crate::domain::ws_session::persistence::WsSessionPersistence;
+
+        let (task, _runtime) = reader_task().await;
+        let mut state = fresh_state();
+        let id = task.db_session_id;
+        let pool = &task.write_pool;
+        let mut persistence =
+            WsSessionPersistence::with_session_id(pool.clone(), task.feature_id, Some(id));
+        task.app_state
+            .active_turns
+            .begin_turn(id, &task.sdk_sessions)
+            .await;
+        WsSessionPersistence::mark_running_static(pool, id)
+            .await
+            .unwrap();
+        state.turn_state.mark_fresh_turn_started();
+        // What the ACP runtime emits for a result whose `_meta` reports
+        // `backgroundWorkPending: true`.
+        let result = RuntimeEvent::new(RuntimeEventMetadata::default(), RuntimeEventKind::Result)
+            .with_background_agent(Some(BackgroundAgentSignal::Started {
+                agent_id: "acp-background-work".into(),
+            }))
+            .with_background_task_count(Some(1));
+
+        task.handle_runtime_event(&mut state, None, &mut persistence, result)
+            .await;
+        task.sync_background_work(&mut state).await;
+
+        let (status, ended): (String, bool) =
+            sqlx::query_as("SELECT status, ended_at IS NOT NULL FROM agent_sessions WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), ended), ("running", true));
+        assert!(recorded(&task).await);
+        assert!(crate::domain::restart_continuations::capture_cut_off_turn(pool, id).await);
+        let kind: String =
+            sqlx::query_scalar("SELECT kind FROM restart_continuations WHERE session_id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, "background");
     }
 
     /// A user Stop ends any resume the conversation was owed, even though

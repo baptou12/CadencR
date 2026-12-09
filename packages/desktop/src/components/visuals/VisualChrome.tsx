@@ -1,8 +1,9 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { useState, type ReactNode } from "react";
-import { CodeIcon } from "lucide-react";
+import { CodeIcon, Maximize2Icon } from "lucide-react";
 import { CodeBlockShell } from "@/components/CodeBlockShell";
 import { CopyButton } from "@/components/CopyButton";
-import { highlightCode } from "@/components/markdown/highlight-cache";
+import { HighlightedCode } from "@/components/markdown/HighlightedCode";
 import { isLargeCodeBlock, LargeCodeBlock } from "@/components/markdown/LargeCodeBlock";
 import { Button } from "@/components/ui/button";
 import { SourceToggle } from "@/components/visuals/SourceToggle";
@@ -22,7 +23,7 @@ interface VisualFenceInfo {
 export function VisualSource({ code, language }: { code: string; language: string }) {
   return (
     <pre className="overflow-x-auto p-3 text-xs leading-relaxed">
-      <code className="hljs">{highlightCode(language, code) ?? code}</code>
+      <HighlightedCode language={language} code={code} />
     </pre>
   );
 }
@@ -58,7 +59,12 @@ export function VisualSourceBlock({
  * frame: its source and copy actions float over its corner on hover (always
  * shown on touch), and "Source" swaps it for the fence as a code block.
  */
-export function VisualChrome({ children, ...fence }: VisualFenceInfo & { children: ReactNode }) {
+export function VisualChrome({
+  children,
+  onExpand,
+  ...fence
+}: VisualFenceInfo & { children: ReactNode; onExpand?: () => void }) {
+  const { t } = useUiTranslation();
   const [showSource, setShowSource] = useState(false);
 
   if (showSource) {
@@ -83,16 +89,27 @@ export function VisualChrome({ children, ...fence }: VisualFenceInfo & { childre
           variant="ghost"
           size="icon-xs"
           onClick={() => setShowSource(true)}
-          title="View source"
-          aria-label="View source"
+          title={t("conversation.stream.visualChrome.viewSource", "View source")}
+          aria-label={t("conversation.stream.visualChrome.viewSource", "View source")}
         >
           <CodeIcon />
         </Button>
         <CopyButton
           text={fence.code}
-          label="Copy source"
+          label={t("conversation.stream.visualChrome.copySource", "Copy source")}
           className="flex size-6 items-center justify-center rounded-md hover:bg-accent hover:text-foreground"
         />
+        {onExpand && (
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            onClick={onExpand}
+            title={t("conversation.stream.visualChrome.fullScreen", "Full screen")}
+            aria-label={t("conversation.stream.visualChrome.fullScreen", "Full screen")}
+          >
+            <Maximize2Icon />
+          </Button>
+        )}
       </div>
       {children}
     </div>

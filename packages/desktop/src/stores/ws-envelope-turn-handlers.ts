@@ -1,3 +1,7 @@
+import { scopedToastDescription } from "@/components/ToastScope";
+import { apiErrorMessage } from "@/lib/api-errors";
+import { historyReadText } from "@/lib/history-read-error";
+import { translateUi } from "@/lib/i18n/ui";
 import {
   parseEndedPayload,
   parseStreamStatusPayload,
@@ -12,6 +16,7 @@ import {
   markPromptsReceived,
   trimTailPromptTurnBoundary,
 } from "./ws-pending-prompts";
+import { isNetworkError } from "./ws-session-history-recovery";
 import { repairPersistedBlocksAfterTurn } from "./ws-session-resync";
 import { repairRecoveredPersistence } from "./ws-persistence-resync";
 import type { StoreAccessors } from "./ws-envelope-types";
@@ -76,6 +81,28 @@ export function handleUsageUpdate(ctx: StoreAccessors, sessionId: string, payloa
   ctx.set(updateSession(ctx.get(), sessionId, { contextUsage: next }));
 }
 
+/**
+ * The transcript may show a truncated answer until the next turn's end repairs
+ * it. A network error once the socket is gone is the service going away right
+ * after the turn: like a closed-socket resync, it is left to that retry.
+ */
+function reportTailRepairFailure(ctx: StoreAccessors, sessionId: string, error: unknown): void {
+  if (isNetworkError(error) && !ctx.transport.get(sessionId)?.conn?.isOpen()) return;
+  const featureId = ctx.get().sessions[sessionId]?.featureId ?? undefined;
+  toast.error(
+    translateUi("conversation.history.refreshError", "Could not refresh this conversation"),
+    {
+      // One per session: a repeated failure replaces it.
+      id: `tail-repair:${sessionId}`,
+      // Names the conversation, which may be a hidden one.
+      description: scopedToastDescription(
+        { featureId },
+        apiErrorMessage(error, historyReadText({ issue: "incomplete" }, translateUi)),
+      ),
+    },
+  );
+}
+
 export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
   const session = ctx.getSession(sessionId);
   if (session.pendingPlanApproval != null) {
@@ -85,7 +112,10 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
   if (!ended) {
     console.warn("[ws-session] dropped malformed session.ended envelope", payload);
     toast.error(
-      "The agent sent an invalid turn-complete update. The conversation was not changed.",
+      translateUi(
+        "conversation.stream.invalidTurn",
+        "The agent sent an invalid turn-complete update. The conversation was not changed.",
+      ),
     );
     return;
   }
@@ -103,7 +133,7 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
     state.tailRepairNeeded = false;
     repairPersistedBlocksAfterTurn(ctx, sessionId).catch((err: unknown) => {
       state.tailRepairNeeded = true;
-      console.warn("[ws-session] post-turn transcript repair failed; will retry", err);
+      reportTailRepairFailure(ctx, sessionId, err);
     });
   }
   // The turn only ends once every subagent — foreground and background — has
@@ -136,7 +166,15 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
   });
   // A retry the provider never reported recovering from ends with the turn.
   const streamRecovered = session.streamHealth.state === "degraded";
-  if (blocks === session.blocks && lifecycle === session.lifecycle && !streamRecovered) {
+  // A manual compaction whose turn ended (completed, interrupted, or stream
+  // closed) without a compact_boundary must not leave the UI stuck compacting.
+  const clearingCompacting = session.pendingManualCompact;
+  if (
+    blocks === session.blocks &&
+    lifecycle === session.lifecycle &&
+    !streamRecovered &&
+    !clearingCompacting
+  ) {
     repairRecoveredPersistence(ctx, sessionId);
     return;
   }
@@ -145,6 +183,7 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
       ...(blocks === session.blocks ? {} : blocksPatchWithDerived(state, blocks)),
       lifecycle,
       ...(streamRecovered ? { streamHealth: { state: "ok", since: Date.now() } } : {}),
+      ...(clearingCompacting ? { pendingManualCompact: false } : {}),
     }),
   );
   repairRecoveredPersistence(ctx, sessionId);

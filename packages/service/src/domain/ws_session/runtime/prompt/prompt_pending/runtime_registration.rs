@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tracing::info;
 
-use super::super::prompt_worktree::spawn_auto_name_if_needed;
+use super::super::prompt_worktree::{spawn_auto_name_if_needed, FirstPromptNaming};
 use super::super::stream_reader::spawn_stream_reader;
 use super::{active_session, PendingPromptContext};
 use crate::domain::ws_session::persistence::WsSessionPersistence;
@@ -10,7 +10,7 @@ use crate::domain::ws_session::persistence::WsSessionPersistence;
 pub(in crate::domain::ws_session) async fn register_runtime(
     mut context: PendingPromptContext,
     mut runtime_session: Box<dyn crate::domain::agents::adapter::AgentRuntimeSession>,
-    auto_name_handled: bool,
+    naming: FirstPromptNaming,
 ) -> Result<(), String> {
     info!(
         context.db_session_id,
@@ -77,13 +77,9 @@ pub(in crate::domain::ws_session) async fn register_runtime(
         publish_prompt_steering(&context, supported).await;
     }
     spawn_auto_name_if_needed(
-        auto_name_handled,
-        context.app_state.write_pool.clone(),
-        context.app_state.feature_events_tx.clone(),
-        context
-            .app_state
-            .ws_feature_senders
-            .feature_output_sender(context.feature_id, &context.sender),
+        naming,
+        &context.app_state,
+        &context.sender,
         context.feature_id,
         context.payload.text.clone(),
         context.config.cwd.to_string_lossy().to_string(),

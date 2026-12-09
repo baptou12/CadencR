@@ -1,13 +1,5 @@
-import {
-  memo,
-  useRef,
-  useState,
-  useCallback,
-  useMemo,
-  forwardRef,
-  useImperativeHandle,
-} from "react";
-import type { EditorView } from "@codemirror/view";
+import { useUiTranslation, translateUi } from "@/lib/i18n/ui";
+import { memo, useState, useCallback, useMemo, forwardRef, useImperativeHandle } from "react";
 import { useAddSelectionToPrompt } from "./useAddSelectionToPrompt";
 import { useScopedGlobalShortcutById, useScopedShortcut } from "@/hooks/useShortcut";
 import { isInCodeMirrorEditor } from "@/lib/shortcuts/dom-targets";
@@ -16,6 +8,7 @@ import { useEditorStore } from "@/stores/editor-store";
 import { useFeatureLayoutContext } from "@/components/feature-layout/FeatureLayoutContext";
 import {
   getFocusedTab,
+  isTabVisible,
   selectFeatureLayout,
   useFeatureLayoutStore,
 } from "@/stores/feature-layout-store";
@@ -31,7 +24,7 @@ import FileTree from "./FileTree";
 import FileSearchDialog from "./FileSearchDialog";
 import { saveAll } from "./editorSaveRegistry";
 import { toast } from "sonner";
-import { apiErrorMessage } from "@/lib/api-errors";
+import { editorErrorMessage } from "./editor-error-message";
 import { useFileWatcher } from "@/hooks/useFileWatcher";
 import {
   ConfirmedConflictPathsProvider,
@@ -39,7 +32,13 @@ import {
 } from "./useAutoConflictResolution";
 import { EditorLeaveDialog } from "./EditorLeaveDialog";
 import { useFeatureEditorEffects } from "./useFeatureEditorEffects";
-import { focusNeovimEditor } from "./neovim/focusNeovimEditor";
+import { useEditorBackend } from "@/hooks/useEditorBackend";
+import type { EditorTarget } from "@/lib/editors/editor-registry";
+import { rememberFeatureProject } from "@/lib/plugin-tabs/feature-projects";
+import { useEffect } from "react";
+import { useEditorFocusState } from "./useEditorFocusState";
+import { SelectedEditorSurface } from "./SelectedEditorSurface";
+import { rememberEditorSurface } from "@/lib/editors/editor-navigation-store";
 
 interface FeatureEditorTabProps {
   featureId: number;
@@ -55,47 +54,6 @@ export interface FeatureEditorTabHandle {
 }
 
 const EDITOR_SIDEBAR_COLLAPSED_SETTING = "editor_sidebar_collapsed";
-
-function useEditorFocusState(featureId: number, activePaneId: string, isEditorFocused: boolean) {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const editorViewsRef = useRef<Map<string, EditorView>>(new Map());
-  const focusActiveEditor = useCallback((): void => {
-    const editor = editorViewsRef.current.get(activePaneId);
-    if (editor) editor.focus();
-    else focusNeovimEditor(featureId);
-  }, [activePaneId, featureId]);
-  const shouldRestoreEditorFocus = useCallback((): boolean => {
-    const active = document.activeElement;
-    return !(active instanceof HTMLElement && rootRef.current?.contains(active));
-  }, []);
-  const handleEditorViewChange = useCallback(
-    (paneId: string, view: EditorView | null): void => {
-      if (!view) {
-        editorViewsRef.current.delete(paneId);
-        return;
-      }
-      editorViewsRef.current.set(paneId, view);
-      if (isEditorFocused && paneId === activePaneId && shouldRestoreEditorFocus()) {
-        requestAnimationFrame(() => view.focus());
-      }
-    },
-    [activePaneId, isEditorFocused, shouldRestoreEditorFocus],
-  );
-  const getActiveView = useCallback(
-    () => editorViewsRef.current.get(activePaneId) ?? null,
-    [activePaneId],
-  );
-  return useMemo(
-    () => ({
-      focusActiveEditor,
-      getActiveView,
-      handleEditorViewChange,
-      rootRef,
-      shouldRestoreEditorFocus,
-    }),
-    [focusActiveEditor, getActiveView, handleEditorViewChange, shouldRestoreEditorFocus],
-  );
-}
 
 type EditorFocusState = ReturnType<typeof useEditorFocusState>;
 
@@ -145,7 +103,12 @@ function useEditorLeaveGuard(
       pendingProceed?.();
       setPendingProceed(null);
     } catch (error) {
-      toast.error(apiErrorMessage(error, "Failed to save files"));
+      toast.error(
+        editorErrorMessage(
+          error,
+          translateUi("workspace.editor.sidebar.saveFailed", "Failed to save files"),
+        ),
+      );
     } finally {
       setIsSaving(false);
     }
@@ -216,9 +179,20 @@ const FeatureEditorTab = memo(
   forwardRef<FeatureEditorTabHandle, FeatureEditorTabProps>(function FeatureEditorTab(props, ref) {
     const layoutFeatureId = useFeatureLayoutContext()?.featureId ?? props.featureId;
     const editor = useEditorState(props.featureId);
+    const target = useEditorBackend(props.featureId, props.projectId);
+    useEffect(
+      () => rememberFeatureProject(props.featureId, props.projectId),
+      [props.featureId, props.projectId],
+    );
+    useEffect(() => {
+      if (target.kind === "plugin") rememberEditorSurface(props.featureId, target.id);
+    }, [props.featureId, target.kind, target.id]);
     const navigatePane = useEditorStore((state) => state.navigatePane);
     const layoutEditorFocused = useFeatureLayoutStore(
       (state) => getFocusedTab(selectFeatureLayout(layoutFeatureId)(state)) === "editor",
+    );
+    const visible = useFeatureLayoutStore((state) =>
+      isTabVisible(selectFeatureLayout(layoutFeatureId)(state), "editor"),
     );
     const isEditorFocused = props.focusedOverride ?? layoutEditorFocused;
     const [fileSearchOpen, setFileSearchOpen] = useState(false);
@@ -227,7 +201,12 @@ const FeatureEditorTab = memo(
     );
     useFileWatcher(props.projectId, props.featureId);
     const confirmedConflicts = useConfirmedConflictPaths(props.featureId);
-    const focus = useEditorFocusState(props.featureId, editor.activePaneId, isEditorFocused);
+    const focus = useEditorFocusState(
+      props.featureId,
+      editor.activePaneId,
+      isEditorFocused,
+      target,
+    );
     const leave = useEditorLeaveGuard(ref, editor.panes, focus);
     const handleToggleSidebar = useCallback(() => {
       // The file tree's visibility is this view's own state; the setting only
@@ -271,6 +250,8 @@ const FeatureEditorTab = memo(
         setFileSearchOpen={setFileSearchOpen}
         isWorktree={isWorktree}
         handleToggleSidebar={handleToggleSidebar}
+        target={target}
+        visible={visible}
       />
     );
   }),
@@ -286,6 +267,8 @@ function FeatureEditorView({
   setFileSearchOpen,
   isWorktree,
   handleToggleSidebar,
+  target,
+  visible,
 }: {
   props: FeatureEditorTabProps;
   editor: ReturnType<typeof useEditorState>;
@@ -296,6 +279,8 @@ function FeatureEditorView({
   setFileSearchOpen: (open: boolean) => void;
   isWorktree: boolean;
   handleToggleSidebar: () => void;
+  target: EditorTarget;
+  visible: boolean;
 }) {
   const openFileSearch = useCallback(() => setFileSearchOpen(true), [setFileSearchOpen]);
   const sidebar = useMemo(
@@ -315,14 +300,30 @@ function FeatureEditorView({
   );
   const editorPane = useMemo(
     () => (
-      <EditorSplitTree
-        node={editor.splitTree}
+      <SelectedEditorSurface
         featureId={props.featureId}
         projectId={props.projectId}
-        onEditorViewChange={focus.handleEditorViewChange}
-      />
+        projectPath={props.projectPath}
+        target={target}
+        visible={visible}
+      >
+        <EditorSplitTree
+          node={editor.splitTree}
+          featureId={props.featureId}
+          projectId={props.projectId}
+          onEditorViewChange={focus.handleEditorViewChange}
+        />
+      </SelectedEditorSurface>
     ),
-    [editor.splitTree, focus.handleEditorViewChange, props.featureId, props.projectId],
+    [
+      editor.splitTree,
+      focus.handleEditorViewChange,
+      props.featureId,
+      props.projectId,
+      props.projectPath,
+      target,
+      visible,
+    ],
   );
   return (
     <ConfirmedConflictPathsProvider conflicts={confirmedConflicts}>
@@ -359,15 +360,19 @@ function SidebarHeader({
   onToggle: () => void;
   onOpenFileSearch: () => void;
 }) {
+  const { t } = useUiTranslation();
   const fuzzyKeys = useShortcutKeys("editor-fuzzy");
   const toggleSidebarKeys = useShortcutKeys("editor-toggle-sidebar");
   return (
     <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border shrink-0">
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         {isWorktree && (
-          <ShortcutTooltip label="On a worktree branch" alignLeft>
+          <ShortcutTooltip
+            label={t("workspace.editor.sidebar.worktree", "On a worktree branch")}
+            alignLeft
+          >
             <GitBranch
-              aria-label="On a worktree branch"
+              aria-label={t("workspace.editor.sidebar.worktree", "On a worktree branch")}
               className="h-3.5 w-3.5 shrink-0 text-primary"
             />
           </ShortcutTooltip>
@@ -378,14 +383,20 @@ function SidebarHeader({
           className="group flex min-w-0 flex-1 items-center gap-1.5 rounded-sm border border-border/60 bg-background/40 px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
         >
           <Search className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">Search files…</span>
+          <span className="min-w-0 flex-1 truncate">
+            {t("workspace.editor.sidebar.searchFiles", "Search files…")}
+          </span>
           <KbdShortcut keys={fuzzyKeys} size="sm" />
         </button>
       </div>
-      <ShortcutTooltip label="Collapse sidebar" keys={toggleSidebarKeys} alignRight>
+      <ShortcutTooltip
+        label={t("workspace.editor.sidebar.collapseSidebar", "Collapse sidebar")}
+        keys={toggleSidebarKeys}
+        alignRight
+      >
         <button
           type="button"
-          aria-label="Collapse file tree sidebar"
+          aria-label={t("workspace.editor.sidebar.closeTree", "Collapse file tree sidebar")}
           className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           onClick={onToggle}
         >

@@ -10,6 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
+use serde_json::json;
 
 use super::models::{
     PairRequest, PairResponse, PairingCodeResponse, RemoteBrowserOrigins, RemoteStatus,
@@ -166,10 +167,14 @@ pub async fn browser_origins_handler(State(state): State<AppState>) -> Json<Remo
 /// internal.
 #[track_caller]
 fn start_error(err: RemoteError) -> AppError {
-    match err {
-        RemoteError::NoRendererDir | RemoteError::RendererIndexMissing(_) => {
-            AppError::ServiceUnavailable(err.to_string())
-        }
+    match &err {
+        RemoteError::NoRendererDir => AppError::ServiceUnavailable(err.to_string())
+            .with_public_details(json!({ "code": "REMOTE_RENDERER_DIRECTORY_MISSING" })),
+        RemoteError::RendererIndexMissing(path) => AppError::ServiceUnavailable(err.to_string())
+            .with_public_details(json!({
+                "code": "REMOTE_RENDERER_INDEX_MISSING",
+                "path": path.to_string_lossy(),
+            })),
         RemoteError::BindFailed => {
             AppError::coded(StatusCode::CONFLICT, "REMOTE_BIND_FAILED", err.to_string())
         }
@@ -203,11 +208,10 @@ pub async fn disable_handler(
 pub async fn pairing_code_handler(
     State(state): State<AppState>,
 ) -> Result<Json<PairingCodeResponse>, AppError> {
-    let info = state
-        .remote
-        .status()
-        .await
-        .ok_or_else(|| AppError::Conflict("Enable remote access before pairing".into()))?;
+    let info = state.remote.status().await.ok_or_else(|| {
+        AppError::Conflict("Enable remote access before pairing".into())
+            .with_public_details(json!({ "code": "REMOTE_PAIRING_DISABLED" }))
+    })?;
     let minted = state.remote.pairing().mint();
     let urls = pairing_urls(&info, &minted.code);
     Ok(Json(PairingCodeResponse {
@@ -228,14 +232,9 @@ pub async fn revoke_handler(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<RemoteStatus>, AppError> {
-    if !repo::revoke_device(&state.write_pool, id).await? {
+    if !super::revocation::revoke_device(&state, id).await? {
         return Err(AppError::NotFound(format!("device {id}")));
     }
-    // Force-close any live sockets and evict the auth cache synchronously as
-    // soon as the revocation commits, before the fallible audit write below.
-    state.remote.live().cancel_device(id);
-    state.remote.token_cache().evict_device(id);
-    repo::record_audit(&state.write_pool, "revoke", Some(id), None).await?;
     Ok(Json(current_status(&state).await?))
 }
 
@@ -368,20 +367,7 @@ mod tests {
     async fn revoke_closes_sockets_even_when_the_audit_write_fails() {
         // One connection so the in-memory schema is shared; no `remote_audit`
         // table, so the audit insert fails after the revocation commits.
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::query(
-            "CREATE TABLE remote_devices (id INTEGER PRIMARY KEY AUTOINCREMENT, \
-             token_hash TEXT NOT NULL UNIQUE, label TEXT, \
-             created_at TEXT NOT NULL DEFAULT (datetime('now')), \
-             last_seen_at TEXT, revoked_at TEXT)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let pool = repo::remote_devices_test_pool().await;
         let id = repo::insert_device(&pool, "hash", "phone").await.unwrap();
         let state = AppState::with_pool(pool);
         let (open_socket, _) = state.remote.live().register(id);
@@ -390,7 +376,7 @@ mod tests {
 
         assert!(result.is_err(), "the audit failure is still reported");
         assert!(open_socket.token.is_cancelled());
-        assert!(!repo::revoke_device(&state.write_pool, id).await.unwrap());
+        assert!(!repo::mark_revoked(&state.write_pool, id).await.unwrap());
     }
 
     #[tokio::test]
@@ -473,6 +459,61 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"], "Internal server error");
+        assert!(body.get("details").is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_renderer_errors_preserve_the_legacy_response_and_add_details() {
+        use axum::response::IntoResponse;
+        let path = "/tmp/Mon projet 日本語/index.html";
+        let cases = [
+            (
+                RemoteError::NoRendererDir,
+                "Service unavailable: remote access requires a packaged build (no renderer dir)"
+                    .to_owned(),
+                json!({ "code": "REMOTE_RENDERER_DIRECTORY_MISSING" }),
+            ),
+            (
+                RemoteError::RendererIndexMissing(path.into()),
+                format!("Service unavailable: remote access needs a built frontend: no index.html at {path}"),
+                json!({ "code": "REMOTE_RENDERER_INDEX_MISSING", "path": path }),
+            ),
+        ];
+        for (error, message, details) in cases {
+            let response = start_error(error).into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body,
+                json!({ "code": "SERVICE_UNAVAILABLE", "error": message, "details": details })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_code_reports_disabled_access_as_a_structured_conflict() {
+        use axum::response::IntoResponse;
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let response = pairing_code_handler(State(AppState::with_pool(pool)))
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "code": "CONFLICT",
+                "error": "Conflict: Enable remote access before pairing",
+                "details": { "code": "REMOTE_PAIRING_DISABLED" },
+            })
+        );
     }
 
     const IPHONE_SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) \

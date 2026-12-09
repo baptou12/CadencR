@@ -1,13 +1,11 @@
 import { useEffect } from "react";
 import { useGetFeatureAgentState } from "@/api/generated";
 import type { UseWebSocketSessionOptions } from "@/hooks/useWebSocketSession";
-import { apiErrorMessage, toastError } from "@/lib/api-errors";
+import { apiErrorMessage } from "@/lib/api-errors";
 import { CONVERSATION_SNAPSHOT_PARAMS, takeSnapshotHydration } from "@/lib/conversation-preload";
 import { conversationSnapshot } from "@/lib/conversation-snapshot";
 import { useWsSessionStore } from "@/stores/ws-session-store";
 import type { SessionEntry } from "@/stores/ws-session-types";
-
-const HISTORY_FAILURE_FALLBACK = "The service didn't return this conversation's history.";
 
 /**
  * Loads the conversation's saved history once per session entry. A failed
@@ -44,7 +42,7 @@ export function usePersistedSessionLoader(
     if (isError) {
       // A retry's refetch still reports the previous error until it settles.
       if (isFetching) return;
-      store.failPersistedLoad(sessionId, apiErrorMessage(error, HISTORY_FAILURE_FALLBACK));
+      store.failPersistedLoad(sessionId, apiErrorMessage(error, "") || { issue: "missing" });
       return;
     }
     if (!data) return;
@@ -64,9 +62,7 @@ export function usePersistedSessionLoader(
 function useSnapshotCatchUp(sessionId: string, isLive: boolean): void {
   useEffect(() => {
     if (!isLive || !takeSnapshotHydration(sessionId)) return;
-    useWsSessionStore
-      .getState()
-      .refreshSessionMessages(sessionId)
-      .catch((error: unknown) => toastError(error, "Could not refresh this conversation"));
+    // Never rejects: a failed read is shown as the history failure, or retried by the reconnect.
+    void useWsSessionStore.getState().refreshSessionMessages(sessionId);
   }, [isLive, sessionId]);
 }

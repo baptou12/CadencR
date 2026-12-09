@@ -1,10 +1,10 @@
-import { useCallback, useRef, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, type ReactNode } from "react";
 import { ROOT_LEAF_ID, type LayoutLeaf, type TabKind } from "@/stores/feature-layout-schema";
 import { useFeatureLayoutStore, useFocusedPaneId } from "@/stores/feature-layout-store";
 import { makeTabHostKey, useTabHostRegistry } from "@/stores/tab-host-registry";
 import { useFreezeWidthDuringResize } from "@/lib/use-freeze-width-during-resize";
 import { noteUserLayoutChange } from "@/lib/auto-layout/auto-layout-controller";
-import { PaneChrome, type PaneChromeProps } from "./PaneChrome";
+import { PaneChrome, type PaneChromeProps, type TabPlacement } from "./PaneChrome";
 import type { FeatureTabActivationHandlers, FeatureTabs, PaneSlot } from "./types";
 
 interface TabPaneProps extends FeatureTabActivationHandlers {
@@ -15,6 +15,7 @@ interface TabPaneProps extends FeatureTabActivationHandlers {
   rootStripActions?: ReactNode;
   /** Where the pane sits in its parent split; absent for a lone root pane. */
   slot?: PaneSlot;
+  tabPlacement?: TabPlacement;
 }
 
 /**
@@ -35,18 +36,22 @@ export function TabPane({
   splitsEnabled = true,
   rootStripActions,
   slot,
+  tabPlacement,
 }: TabPaneProps): ReactNode {
   const registerHost = useTabHostRegistry((s) => s.registerHost);
   const unregisterHost = useTabHostRegistry((s) => s.unregisterHost);
-  const setPaneActiveTab = useFeatureLayoutStore((s) => s.setPaneActiveTab);
   const setFocusedPane = useFeatureLayoutStore((s) => s.setFocusedPane);
   const focusedPaneId = useFocusedPaneId(featureId);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const hostKey = makeTabHostKey(featureId, leaf.id);
+  // With splits off this pane is a flat view of the stored layout, which may
+  // still hold panes (hydrated from the desktop's saved layout): its root id
+  // names a pane that does not hold every tab, so focusing it would swap the
+  // tab on screen for the stored root's. Activation moves focus instead.
   const markPaneFocused = useCallback((): void => {
-    setFocusedPane(featureId, leaf.id);
-  }, [featureId, leaf.id, setFocusedPane]);
+    if (splitsEnabled) setFocusedPane(featureId, leaf.id);
+  }, [featureId, leaf.id, setFocusedPane, splitsEnabled]);
 
   // Tab-resize perf: lock the pane's content host width for the duration of
   // any panel-resize drag. This single freeze covers every tab (terminal,
@@ -76,7 +81,8 @@ export function TabPane({
   );
 
   const isRoot = leaf.id === ROOT_LEAF_ID;
-  const isFocused = focusedPaneId === leaf.id;
+  // A flat view is its feature's one pane on screen, whichever stored pane holds focus.
+  const isFocused = !splitsEnabled || focusedPaneId === leaf.id;
   const activatedTabRef = useRef<TabKind | null>(null);
 
   const notifyTabActivation = useCallback(
@@ -99,11 +105,11 @@ export function TabPane({
       // must not hold off the agent's next reveal.
       if (leaf.activeTabId !== tab) {
         noteUserLayoutChange(featureId);
-        setPaneActiveTab(featureId, leaf.id, tab);
+        showTab(featureId, leaf.id, tab, splitsEnabled);
       }
       notifyTabActivation(tab);
     },
-    [featureId, leaf.activeTabId, leaf.id, markPaneFocused, notifyTabActivation, setPaneActiveTab],
+    [featureId, leaf.activeTabId, leaf.id, markPaneFocused, notifyTabActivation, splitsEnabled],
   );
 
   const handleTabChange = useCallback(
@@ -112,6 +118,8 @@ export function TabPane({
     },
     [activateTab],
   );
+
+  const layoutActions = useMemo(() => paneLayoutActions(featureId, leaf.id), [featureId, leaf.id]);
 
   return (
     <PaneChrome
@@ -123,14 +131,27 @@ export function TabPane({
       splitsEnabled={splitsEnabled}
       stripActions={isRoot ? rootStripActions : undefined}
       slot={slot}
+      tabPlacement={tabPlacement}
       containerRef={containerRef}
       contentRef={setContentRef}
       onFocusPane={markPaneFocused}
       onTabChange={handleTabChange}
       onActivateTab={activateTab}
-      {...paneLayoutActions(featureId, leaf.id)}
+      {...layoutActions}
     />
   );
+}
+
+/**
+ * Makes `tab` the pane's active tab. A flat view (splits off) instead activates
+ * it in the stored pane that holds it and focuses that pane, since the view
+ * shows the focused pane's tab. (`addTab` would also place a tab the stored
+ * layout lacks; parsing restores every built-in, so that is only a fallback.)
+ */
+function showTab(featureId: number, paneId: string, tab: TabKind, splitsEnabled: boolean): void {
+  const store = useFeatureLayoutStore.getState();
+  if (splitsEnabled) store.setPaneActiveTab(featureId, paneId, tab);
+  else store.addTab(featureId, tab);
 }
 
 /**

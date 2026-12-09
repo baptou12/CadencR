@@ -12,14 +12,16 @@ use super::control_dispatch_payload::replay_payload;
 use super::prompt_outcome::{publish_warnings, PromptDispatchOutcome};
 use super::PromptOrigin;
 use crate::domain::ws_session::runtime::prompt::prompt_followup::{
-    handle_followup_prompt, FollowupPromptContext,
+    handle_followup_prompt, DeliveryWait, FollowupPromptContext,
 };
 use crate::domain::ws_session::runtime::prompt::prompt_pending::{
     handle_pending_prompt, PendingPromptContext,
 };
 use crate::domain::ws_session::runtime::prompt::prompt_runtime_config::apply_respawn_if_needed;
 use crate::domain::ws_session::runtime::prompt::prompt_selection_sync;
+use crate::domain::ws_session::runtime::prompt::resume_admission;
 use crate::domain::ws_session::runtime::prompt::user_selection::PromptedSelection;
+use crate::domain::ws_session::runtime::prompt::McpSettings;
 use crate::domain::ws_session::runtime::state::{QueryState, SdkSessions};
 
 pub(super) async fn dispatch(
@@ -49,7 +51,11 @@ async fn dispatch_control_prompt_inner(
     origin: PromptOrigin,
     sender: &SessionOutput,
 ) -> Result<(), AppError> {
+    if !app_state.session_runtimes.accepting_prompts() {
+        return Err(super::super::registry::quit_conflict());
+    }
     require_session_row(&app_state.read_pool, feature_id, session_id).await?;
+    McpSettings::read()?;
     if dispatch_to_active_owner(app_state, sender, session_id, payload.clone(), origin).await? {
         return Ok(());
     }
@@ -104,7 +110,16 @@ async fn dispatch_to_active_owner(
                 provider_id: handle.runtime_provider.clone(),
                 internal_replay: origin.is_replay(),
                 user_selection: origin.is_user().then(|| PromptedSelection::active(handle)),
-                wait_for_delivery: true,
+                delivery_wait: match origin {
+                    PromptOrigin::UserQueue => DeliveryWait::Submission,
+                    PromptOrigin::Control { .. } | PromptOrigin::LiveResume(_) => {
+                        DeliveryWait::Settlement
+                    }
+                },
+                resume_admission: origin.resume_admission(),
+                ui_asks: app_state.ui_asks.clone(),
+                // Sent after the turn that asked, or by another agent.
+                cancels_ui_asks: false,
             }),
             QueryState::Pending(_) => None,
         };
@@ -122,7 +137,13 @@ async fn dispatch_to_active_owner(
     };
     handle_followup_prompt(context, payload)
         .await
-        .map_err(|error| AppError::internal(error))?;
+        .map_err(|error| {
+            if error == resume_admission::superseded_reason() {
+                resume_admission::superseded()
+            } else {
+                AppError::internal(error)
+            }
+        })?;
     Ok(true)
 }
 
@@ -159,7 +180,11 @@ async fn dispatch_control_pending(
     payload: PromptSendPayload,
     origin: PromptOrigin,
 ) -> Result<(), AppError> {
-    let spawn_claim = app_state.session_runtimes.claim_spawn(session_id).await;
+    let spawn_claim = app_state
+        .session_runtimes
+        .claim_spawn(session_id)
+        .await
+        .ok_or_else(super::super::registry::quit_conflict)?;
     let feature_id = {
         let guard = sessions.lock().await;
         guard
@@ -185,6 +210,17 @@ async fn dispatch_control_pending(
                 "session runtime changed before follow-up delivery".into(),
             ))
         };
+    }
+    // Under the spawn claim no other prompt can start this session's turn:
+    // a resume the conversation outran stops here.
+    if let Some(admission) = origin.resume_admission() {
+        let own = payload.message_uuid.as_deref();
+        if !admission
+            .still_owed(&app_state.write_pool, session_id, own)
+            .await?
+        {
+            return Err(resume_admission::superseded());
+        }
     }
     let Some(context) = pending_context_from_handle(
         app_state,
@@ -353,7 +389,7 @@ mod tests {
         sessions.lock().await.insert(7, handle);
         state.session_runtimes.bind(7, &sessions).await;
         for _ in 0..2 {
-            let claim = state.session_runtimes.claim_spawn(7).await;
+            let claim = state.session_runtimes.claim_spawn(7).await.unwrap();
             let context = pending_context_from_handle(
                 &state,
                 &SessionOutput::headless(),

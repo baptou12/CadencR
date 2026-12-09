@@ -1,3 +1,4 @@
+import type { HistoryReadDetail } from "@/lib/history-read-error";
 /**
  * Types and helpers for WebSocket session state.
  */
@@ -26,16 +27,21 @@ import { defaultEditModeFor } from "../lib/provider-modes";
 import type { PermissionMode } from "../types/permission-mode";
 import type { AccessMode } from "@/types/access-mode";
 import type { PromptAttachmentPayload } from "@/types/agent-types";
-import type { RuntimeSessionConfigSnapshot } from "@/api/generated";
+import type { PromptSource, RuntimeSessionConfigSnapshot } from "@/api/generated";
 import type { PersistenceStatus } from "./ws-persistence-status";
 
 export type { PermissionMode };
+
+export type SessionConfigError =
+  | { kind: "provider"; message: string }
+  | { kind: "timeout" }
+  | { kind: "invalid" };
 
 export interface SessionConfigState {
   sessionConfig: RuntimeSessionConfigSnapshot | null;
   sessionConfigLoading: boolean;
   sessionConfigSupported: boolean | null;
-  sessionConfigError: string | null;
+  sessionConfigError: SessionConfigError | null;
   pendingSessionConfigId: string | null;
 }
 
@@ -95,6 +101,7 @@ export interface QueuedPrompt {
   attachments?: PromptAttachmentPayload[];
   branchSetup?: FirstPromptBranchSetup;
   claudeProfile?: string;
+  source?: PromptSource;
 }
 
 export interface McpServerStatus {
@@ -131,7 +138,9 @@ export function createStreamHealth(): StreamHealth {
 // ---------------------------------------------------------------------------
 
 export interface HistoryLoadFailure {
-  message: string;
+  /** A reconnect retries the unread range of this session, keeping its loaded history. */
+  resyncSessionDbId?: number;
+  message: HistoryReadDetail;
   retrying: boolean;
 }
 
@@ -210,6 +219,8 @@ export interface SessionEntry extends SessionConfigState {
    */
   currentSelection: RuntimeSelection | null;
   runtimeSessionId: string;
+  /** Confirmed by a live binding or stream, never inferred from a persisted resume id. */
+  runtimeConfigReady: boolean;
   mcpServers: McpServerStatus[] | null;
   /** Why the runtime could not report its MCP servers; `mcpServers` is then empty. */
   mcpServersError: string | null;
@@ -304,6 +315,7 @@ export function createSessionEntry(): SessionEntry {
     pendingManualCompact: false,
     currentSelection: null,
     runtimeSessionId: "",
+    runtimeConfigReady: false,
     ...createSessionConfigState(),
     currentProfile: undefined,
     mcpServers: null,
