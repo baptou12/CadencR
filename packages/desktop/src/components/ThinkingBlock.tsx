@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { memo, useMemo, useState } from "react";
 import type { ReactElement } from "react";
 import { BrainIcon, ChevronRightIcon } from "lucide-react";
@@ -56,6 +57,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   onExpandedChange,
   disableCache,
 }: ThinkingBlockProps): ReactElement | null {
+  const { t } = useUiTranslation();
   const [internalExpanded, setInternalExpanded] = useState(true);
   const isExpanded = expanded ?? internalExpanded;
   // Throttle re-parse of the actively streaming thinking block (see hook).
@@ -80,7 +82,10 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   // `--block-thinking-border` (a whisper of the thinking accent in the CadencR
   // pair) and falls back to the neutral `--border` everywhere else.
   return (
-    <div className="my-1 rounded-md border border-[var(--block-thinking-border,var(--border))] bg-[var(--block-thinking-bg)]">
+    <div
+      data-season-surface="thinking"
+      className="my-1 rounded-md border border-[var(--block-thinking-border,var(--border))] bg-[var(--block-thinking-bg)]"
+    >
       <button
         type="button"
         className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
@@ -95,7 +100,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
             isStreaming && "thinking-glow",
           )}
         >
-          Thinking
+          {t("conversation.stream.thinkingBlock.thinking", "Thinking")}
         </span>
         {!isExpanded && preview && (
           <span className="min-w-0 flex-1 truncate text-muted-foreground" title={preview}>

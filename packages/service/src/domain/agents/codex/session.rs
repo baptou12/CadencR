@@ -6,6 +6,8 @@ mod options;
 mod question;
 mod stream;
 
+use crate::domain::agents::adapter::RuntimeEffectiveConfig;
+use crate::shared::discard::IgnoreClosed;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,17 +29,17 @@ use super::permissions::PendingCodexRequest;
 use super::prompt_receipts::PendingPromptReceipts;
 use super::responses::response_value;
 use super::session_permissions::{
-    is_plan_approval_request_id, permission_kind_for_request_id, take_pending,
+    is_plan_approval_request_id, permission_kind_for_request_id, take_pending, unanswered_close,
+    UnansweredClose,
 };
 use super::timeouts::with_probe_timeout;
 use super::turn_commands::SharedTurnCommands;
-use super::turn_start::{turn_start_params, TurnStartOptions};
 use crate::domain::agents::adapter::{
     AgentRuntimeSession, KnownSubagent, RuntimeAccessMode, RuntimeError, RuntimeEvent,
     RuntimeMcpServerStatus, RuntimeMessageRx, RuntimePermissionMode, RuntimePermissionResponse,
     RuntimePermissionResponseKind,
 };
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 pub(super) use options::CodexSessionOptions;
 use stream::{error_receiver, spawn_local_forwarder, stream_channel};
 
@@ -61,6 +63,8 @@ pub(super) struct CodexSession {
     effective_effort: Arc<RwLock<Option<String>>>,
     summary: Option<String>,
     fast_mode: Arc<RwLock<Option<bool>>>,
+    native_fast_mode: bool,
+    delivered_controls: RwLock<RuntimeEffectiveConfig>,
     permission_mode: Arc<RwLock<Option<RuntimePermissionMode>>>,
     access_mode: Arc<RwLock<Option<RuntimeAccessMode>>>,
     cwd: PathBuf,
@@ -78,7 +82,8 @@ pub(super) struct CodexSession {
     mcp_servers: Arc<RwLock<Vec<RuntimeMcpServerStatus>>>,
     context_window: Option<u64>,
     known_subagents: Vec<KnownSubagent>,
-    browser_trust: CadencrBrowserTrust,
+    automatic_mcp: Arc<Mutex<super::trusted_mcp::McpApprovalTurn>>,
+    mcp_trust: CadencrMcpTrust,
 }
 
 impl CodexSession {
@@ -104,6 +109,8 @@ impl CodexSession {
             effective_effort: Arc::new(RwLock::new(options.effective_effort)),
             summary: options.summary,
             fast_mode: Arc::new(RwLock::new(options.fast_mode)),
+            native_fast_mode: options.native_fast_mode,
+            delivered_controls: RwLock::default(),
             permission_mode: Arc::new(RwLock::new(options.permission_mode)),
             access_mode: Arc::new(RwLock::new(options.access_mode)),
             cwd: options.cwd,
@@ -120,7 +127,8 @@ impl CodexSession {
             mcp_servers: Arc::new(RwLock::new(Vec::new())),
             context_window: options.context_window,
             known_subagents: Vec::new(),
-            browser_trust: options.browser_trust,
+            automatic_mcp: Default::default(),
+            mcp_trust: options.mcp_trust,
         }
     }
 
@@ -135,56 +143,21 @@ impl CodexSession {
             self.context_window,
             self.mcp_servers.read().await.clone(),
         );
-        let _ = self.local_tx.send(Ok(event));
+        self.local_tx.send(Ok(event)).ignore_closed();
     }
 
     pub(super) async fn start_initial_turn(&self, content: Value) -> Result<(), RuntimeError> {
         let input = self.convert_input(content).await?;
         self.start_turn(input, None).await
     }
-
-    async fn start_turn(
-        &self,
-        input: Vec<Value>,
-        client_message_id: Option<&str>,
-    ) -> Result<(), RuntimeError> {
-        let model = self.model.read().await.clone();
-        let effort = self.effort.read().await.clone();
-        let collaboration_model = self.effective_model.read().await.clone();
-        // Before `turn/start`: its `turn/started` can arrive before the reply.
-        *self.turn_model.write().await = collaboration_model.clone();
-        let collaboration_effort = self.effective_effort.read().await.clone();
-        let fast_mode = *self.fast_mode.read().await;
-        let permission_mode = self.permission_mode.read().await.clone();
-        let access_mode = self.access_mode.read().await.clone();
-        let mut params = turn_start_params(
-            &self.thread_id,
-            input,
-            TurnStartOptions {
-                cwd: &self.cwd,
-                permission_mode: permission_mode.as_ref(),
-                access_mode: access_mode.as_ref(),
-                model,
-                effort,
-                collaboration_model,
-                collaboration_effort,
-                summary: self.summary.clone(),
-                fast_mode,
-            },
-        );
-        if let Some(client_message_id) = client_message_id {
-            params["clientUserMessageId"] = Value::String(client_message_id.to_string());
-        }
-        let _starting = self.turn_start.lock().await;
-        let turn = self.client.turn_start(params).await?;
-        *self.active_turn_id.write().await = Some(turn.id.clone());
-        *self.last_root_turn_id.write().await = Some(turn.id);
-        Ok(())
-    }
 }
 
 #[async_trait]
 impl AgentRuntimeSession for CodexSession {
+    async fn delivered_turn_config(&self) -> Option<RuntimeEffectiveConfig> {
+        Some(self.delivered_controls.read().await.clone())
+    }
+
     fn context_window(&self) -> Option<u64> {
         self.context_window
     }
@@ -218,7 +191,8 @@ impl AgentRuntimeSession for CodexSession {
             .closing(Arc::clone(&self.closing))
             .compaction(Arc::clone(&self.compaction))
             .known_subagents(std::mem::take(&mut self.known_subagents))
-            .browser_trust(self.browser_trust)
+            .automatic_mcp(self.automatic_mcp.clone())
+            .mcp_trust(self.mcp_trust)
             .call();
         spawn_local_forwarder(local_rx, tx);
         rx
@@ -304,6 +278,10 @@ impl AgentRuntimeSession for CodexSession {
         self.interrupt_session().await
     }
 
+    async fn terminate_unresponsive_stop(&self, reason: String) -> bool {
+        self.terminate_unresponsive_stop_session(reason).await
+    }
+
     async fn compact(&self) -> Result<(), RuntimeError> {
         self.start_compaction().await
     }
@@ -365,11 +343,14 @@ impl AgentRuntimeSession for CodexSession {
     }
 
     async fn dismiss_nonblocking_request(&self, request_id: &str) -> Result<bool, RuntimeError> {
-        if !super::async_questions::is_async_question(request_id) {
-            return Ok(false);
+        match unanswered_close(request_id) {
+            UnansweredClose::DropPlan => Ok(true),
+            UnansweredClose::WithdrawQuestion => {
+                self.dismiss_async_question(request_id).await?;
+                Ok(true)
+            }
+            UnansweredClose::Blocking => Ok(false),
         }
-        self.dismiss_async_question(request_id).await?;
-        Ok(true)
     }
 
     fn pid(&self) -> Option<u32> {

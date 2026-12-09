@@ -133,7 +133,7 @@ pub async fn get_agent_profiles(
     let catalog = adapter
         .profile_catalog(query.cwd.as_deref())
         .await
-        .map_err(|error| AppError::BadRequest(error.to_string()))?
+        .map_err(|error| error.into_profile_error())?
         .ok_or_else(|| {
             AppError::NotFound(format!(
                 "provider '{}' does not expose profiles",
@@ -176,7 +176,8 @@ fn agent_types_for_scope(feature_id: Option<i64>) -> Vec<String> {
     ),
     responses(
         (status = 200, body = AgentSelectionResponse),
-        (status = 400, description = "No model is available for the resolved provider")
+        (status = 400, description = "No model is available for the resolved provider"),
+        (status = 422, description = "A settings level could not be read (code SETTINGS_READ_FAILED)")
     )
 )]
 pub async fn get_agent_selection(
@@ -192,8 +193,7 @@ pub async fn get_agent_selection(
             query.feature_id,
             query.profile.as_deref(),
         )
-        .await
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
+        .await?;
         selections.insert(agent_type, selection);
     }
     Ok(Json(AgentSelectionResponse { selections }))
@@ -249,6 +249,7 @@ pub fn build_api_routes() -> Router<AppState> {
         .merge(prompt_queue_router())
         .merge(subagents_router())
         .merge(side_question_router())
+        .merge(crate::domain::ui_asks::routes::ui_asks_router())
         .merge(sessions_router())
         .merge(schedules_router())
         .merge(terminal_router())
@@ -271,6 +272,7 @@ pub fn build_api_routes() -> Router<AppState> {
         .merge(crate::domain::maintenance::routes::routes())
         .merge(themes_router())
         .merge(crate::domain::marketplace::trust::router())
+        .merge(crate::domain::marketplace::media::routes::router())
         .merge(crate::domain::plugin_tabs::plugin_tabs_router())
         .merge(crate::domain::plugin_tabs::managed::routes::router())
         .merge(prompt_commands_router())
@@ -287,14 +289,6 @@ pub fn build_api_routes() -> Router<AppState> {
         .route("/api/agent-profiles", get(get_agent_profiles))
         .merge(codex_router())
         .route("/api/agent-runtime/selection", get(get_agent_selection))
-}
-
-fn compression_layer() -> tower_http::compression::CompressionLayer {
-    // Compression sits OUTSIDE auth so 401 bodies also compress.
-    // Tower's CompressionLayer automatically skips `Upgrade` (WebSocket) requests.
-    tower_http::compression::CompressionLayer::new()
-        .gzip(true)
-        .br(true)
 }
 
 /// Loopback router for the local Electron renderer. Also hosts the loopback-only
@@ -334,7 +328,6 @@ pub fn build_router(state: AppState) -> Router {
             middleware::loopback_rate_limit_middleware,
         ))
         .layer(axum::Extension(limiter))
-        .layer(compression_layer())
         .with_state(state)
 }
 
@@ -378,7 +371,7 @@ pub fn build_remote_router(
         .layer(axum::middleware::from_fn(
             middleware::cache_control_middleware,
         ))
-        .layer(compression_layer())
+        .layer(crate::remote::remote_compression_layer())
         // Outermost: stamp CSP + hardening headers on every remote response,
         // including auth/rate-limit short-circuits and static SPA assets.
         .layer(axum::middleware::from_fn(
@@ -493,5 +486,50 @@ mod tests {
 
         let unrelated = router.oneshot(request("/api/projects")).await.unwrap();
         assert_eq!(unrelated.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// The desktop's loopback responses go out as they are; the remote
+    /// listener's are compressed, Brotli first.
+    #[tokio::test]
+    async fn only_remote_responses_are_compressed() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let state = crate::app_state::AppState::with_pool(pool);
+        let host = format!("127.0.0.1:{}", state.port);
+        let request = || {
+            Request::get(crate::domain::visual_frame::VISUAL_FRAME_PATH)
+                .header("host", &host)
+                .header("accept-encoding", "br, gzip")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    50_000,
+                ))))
+                .body(Body::empty())
+                .unwrap()
+        };
+        // The visual sandbox shell: public on loopback, and a page large
+        // enough to be worth compressing.
+        let loopback = super::build_router(state).oneshot(request()).await.unwrap();
+        assert!(loopback.headers().get("content-encoding").is_none());
+        let body = axum::body::to_bytes(loopback.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(body.len() > 1024, "{body:?}");
+
+        // A static SPA asset without a build-time copy on the remote
+        // listener: compressed as it is served.
+        let renderer = crate::remote::spa_test_support::renderer(false);
+        let compressed =
+            crate::remote::spa_test_support::get(renderer.path(), "/assets/app.js", "br, gzip")
+                .await;
+        assert!(
+            compressed.status().is_success(),
+            "{:?}",
+            compressed.status()
+        );
+        assert_eq!(compressed.headers()["content-encoding"], "br");
     }
 }

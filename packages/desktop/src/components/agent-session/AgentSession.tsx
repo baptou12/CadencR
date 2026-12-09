@@ -1,3 +1,4 @@
+import type { HistoryGapFillDirection } from "@/stores/ws-history-gaps";
 import {
   useState,
   useEffect,
@@ -35,15 +36,18 @@ import {
 } from "@/lib/agent-verbosity";
 import { AgentSessionComposer } from "./AgentSessionComposer";
 import { AgentSessionPersistenceNotice } from "./AgentSessionPersistenceNotice";
+import { ContentCompactedNotice } from "./ContentCompactedNotice";
+import { AgentSessionHistoryFailure } from "./AgentSessionHistoryFailure";
 import { AgentSessionStreamNotice } from "./AgentSessionStreamNotice";
 import { AgentSessionFrame } from "./AgentSessionFrame";
 import { AgentSessionStreamContent } from "./AgentSessionStreamContent";
-import { AgentSessionProvider } from "./agent-session-context";
+import { AgentSessionScope } from "./AgentSessionScope";
+import { UiAskGate } from "@/components/generative-ui/UiAskGate";
 import { BranchConfirmDialog } from "./BranchConfirmDialog";
 import { useAgentSessionBranchEffects } from "./useAgentSessionBranchEffects";
 import { useAgentSessionImperativeHandle } from "./useAgentSessionImperativeHandle";
 import { SubagentCards } from "./subagent-cards";
-import { SubagentLinkContext, type SubagentLink } from "./subagent-reveal";
+import type { SubagentLink } from "./subagent-reveal";
 
 function useAgentSessionCollapsible(props: AgentSessionProps, ref: Ref<AgentSessionHandle>) {
   const { status, open: controlledOpen, onToggle, wsSessionId } = props;
@@ -97,8 +101,8 @@ function useAgentSessionScrollAndCatalog(props: AgentSessionProps) {
     projectId,
     wsSessionId,
     agentCatalog: providedAgentCatalog,
-    hasMore,
-    onLoadOlder,
+    historyGaps,
+    onFillHistoryGap,
     agentTabActive = true,
     disableShortcuts,
   } = props;
@@ -117,34 +121,56 @@ function useAgentSessionScrollAndCatalog(props: AgentSessionProps) {
   const messageNavigatorEnabled = parseAgentMessageNavigator(
     useSetting(AGENT_MESSAGE_NAVIGATOR_SETTING_KEY).value,
   );
-  const loadOlder = onLoadOlder
-    ? (): Promise<number | void> =>
-        onLoadOlder({ summaryMode, compactMode: verbosityMode === "compact" })
+  const fillGap = onFillHistoryGap
+    ? (
+        gapId: string,
+        direction: HistoryGapFillDirection,
+        shouldContinue: () => boolean,
+      ): Promise<void> =>
+        onFillHistoryGap(gapId, direction, {
+          displayMode: { summaryMode, compactMode: verbosityMode === "compact" },
+          shouldContinue,
+        })
     : undefined;
   const scroll = useAgentSessionScroll({
     blocks,
     conversationKey: wsSessionId ?? null,
-    hasMore,
-    onLoadOlder: loadOlder,
+    liveOutput: props.status === "agent",
+    historyGaps,
+    onFillGap: fillGap,
   });
   useAutoScrollShortcut({
     enabled: agentTabActive && !disableShortcuts,
     onEnableAutoScroll: scroll.scrollToBottom,
   });
 
-  const { startJump } = scroll;
+  const { startJump, holdHistoryFills } = scroll;
   const { onLoadPromptTurn } = props;
   const compactMode = verbosityMode === "compact";
   const messageNavigator = useMemo(() => {
     // A hidden agent tab keeps streaming: skip the rail's per-delta work there.
     if (!messageNavigatorEnabled || !agentTabActive || !onLoadPromptTurn) return null;
-    const loadPromptTurn = (messageDbId: number): Promise<boolean> =>
-      onLoadPromptTurn(messageDbId, { summaryMode, compactMode });
+    const loadPromptTurn = (messageDbId: number): Promise<boolean> => {
+      // No gap fill may move the prompt's gap while its turn loads. Once it
+      // has, the jump it leads to (a render later) takes over the hold.
+      const release = holdHistoryFills();
+      return onLoadPromptTurn(messageDbId, { summaryMode, compactMode }).then(
+        (found) => {
+          requestAnimationFrame(() => requestAnimationFrame(release));
+          return found;
+        },
+        (error: unknown) => {
+          release();
+          throw error;
+        },
+      );
+    };
     return { startJump, loadPromptTurn };
   }, [
     messageNavigatorEnabled,
     agentTabActive,
     startJump,
+    holdHistoryFills,
     onLoadPromptTurn,
     summaryMode,
     compactMode,
@@ -226,6 +252,7 @@ function useAgentSessionState(props: AgentSessionProps, ref: Ref<AgentSessionHan
     isClaudeProvider,
     profile,
     handleSend,
+    sendUiSubmission,
     visibleProviders,
     isFastModePending,
     handleFastModeChange,
@@ -266,6 +293,7 @@ function useAgentSessionState(props: AgentSessionProps, ref: Ref<AgentSessionHan
     isClaudeProvider,
     profile,
     handleSend,
+    sendUiSubmission,
     isFastModePending,
     handleFastModeChange,
     showWorktreeChip,
@@ -293,26 +321,25 @@ export const AgentSession = memo(
         workingLabel={s.workingLabel}
         workingClock={s.workingClock}
         projectPath={s.projectPath}
-        scrollContainerRef={s.scroll.scrollContainerRef}
-        virtuosoRef={s.scroll.virtuosoRef}
-        itemSize={s.scroll.itemSize}
-        followOutput={s.scroll.followOutput}
-        onAtBottomStateChange={s.scroll.onAtBottomStateChange}
-        onTotalListHeightChanged={s.scroll.onTotalListHeightChanged}
-        onStartReached={s.scroll.onStartReached}
-        isLoadingOlder={s.scroll.isLoadingOlder}
+        scroll={s.scroll}
         historyPrependDisplayOffset={props.historyPrependDisplayOffset}
+        historyGaps={props.historyGaps}
         verbosityMode={s.verbosityMode}
         summaryMode={s.summaryMode}
         searchEnabled={(props.agentTabActive ?? true) && !props.disableShortcuts}
         messageNavigator={s.messageNavigator}
+        openingPreview={props.openingPreview}
       />
     );
 
     const bottomSection = (
       <>
+        {s.isIdle ? null : (
+          <AgentSessionHistoryFailure sessionId={props.wsSessionId} variant="notice" />
+        )}
         <AgentSessionPersistenceNotice sessionId={props.wsSessionId} />
         <AgentSessionStreamNotice sessionId={props.wsSessionId} />
+        <UiAskGate featureId={props.featureId} />
         <AgentSessionComposer
           sessionProps={props}
           promptBarRef={s.promptBarRef}
@@ -349,37 +376,37 @@ export const AgentSession = memo(
     );
 
     return (
-      <AgentSessionProvider value={s.agentSessionContextValue}>
-        <SubagentLinkContext.Provider value={s.subagentLink}>
-          {props.wsSessionId && <BranchConfirmDialog wsSessionId={props.wsSessionId} />}
-          <AgentSessionFrame
-            containerRef={s.containerRef}
-            headerRef={s.headerRef}
-            collapsible={props.collapsible ?? false}
-            className={props.className}
-            navAgentIndex={props.navAgentIndex}
-            maximized={props.maximized}
-            isOpen={s.isOpen}
-            isIdle={s.isIdle}
-            status={props.status}
-            blocks={props.blocks}
-            streamContent={
-              <AgentImageScope featureId={props.featureId}>{streamContent}</AgentImageScope>
-            }
-            bottomContent={bottomSection}
-            onToggle={s.handleToggle}
-            IconComponent={s.IconComponent}
-            badge={s.badge}
-            displayLabel={s.displayLabel}
-            onMarkDone={props.onMarkDone}
-            resumable={props.resumable}
-            onResume={props.onResume}
-            canDelete={props.canDelete}
-            onDelete={props.onDelete}
-            onToggleMaximize={props.onToggleMaximize}
-          />
-        </SubagentLinkContext.Provider>
-      </AgentSessionProvider>
+      <AgentSessionScope state={s} blocks={props.blocks}>
+        {props.wsSessionId && <BranchConfirmDialog wsSessionId={props.wsSessionId} />}
+        <AgentSessionFrame
+          containerRef={s.containerRef}
+          headerRef={s.headerRef}
+          collapsible={props.collapsible ?? false}
+          className={props.className}
+          navAgentIndex={props.navAgentIndex}
+          maximized={props.maximized}
+          isOpen={s.isOpen}
+          isIdle={s.isIdle}
+          status={props.status}
+          blocks={props.blocks}
+          streamContent={
+            <AgentImageScope featureId={props.featureId}>{streamContent}</AgentImageScope>
+          }
+          topContent={<ContentCompactedNotice composerRef={s.promptBarRef} />}
+          bottomContent={bottomSection}
+          onToggle={s.handleToggle}
+          IconComponent={s.IconComponent}
+          badge={s.badge}
+          displayLabel={s.displayLabel}
+          onMarkDone={props.onMarkDone}
+          resumable={props.resumable}
+          onResume={props.onResume}
+          canDelete={props.canDelete}
+          onDelete={props.onDelete}
+          onToggleMaximize={props.onToggleMaximize}
+          wsSessionId={props.wsSessionId}
+        />
+      </AgentSessionScope>
     );
   }),
   shallowEqualSkipFunctions,

@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { toast } from "sonner";
 import { parseErrorPayload } from "./ws-envelope-payload";
 import { buildClearedGatePatch, isGateClosingErrorCode } from "./ws-gate-state";
@@ -12,6 +13,7 @@ import { makeErrorBlock } from "./ws-session-store-helpers";
 import { markPendingPromptsFailed, markPromptsReceived } from "./ws-pending-prompts";
 import type { StoreAccessors } from "./ws-envelope-types";
 import { notifyRateLimited, WS_RATE_LIMIT_RETRY_MS } from "@/lib/ws-reconnect";
+import { isSettingsRepairError } from "@/lib/api-errors";
 
 /**
  * Uncorrelated errors only: a failed session command (stop, model, mode, …)
@@ -27,10 +29,13 @@ import { notifyRateLimited, WS_RATE_LIMIT_RETRY_MS } from "@/lib/ws-reconnect";
 // remembering its model for the next new conversation failed.
 // SESSION_STATE_NOT_SAVED: the change or turn carries on; only recording it in
 // the database failed, so the running turn must not read as failed.
+// SESSION_STATE_UNREADABLE: reading the conversation's saved state failed; the
+// work carries on its safe branch (no queued prompt sent, nothing cleared).
 const TOAST_ERROR_CODES = new Set([
   "MODE_NOT_SUPPORTED",
   "LAST_USED_MODEL_SAVE_FAILED",
   "SESSION_STATE_NOT_SAVED",
+  "SESSION_STATE_UNREADABLE",
 ]);
 // RUNTIME_CHANGE_DEFERRED: not a failure — the prompt went through, but a
 // setting that needs a fresh runtime waits for the agent's background work.
@@ -49,7 +54,13 @@ function handleTransportError(
 ): boolean {
   if (p?.code === "RATE_LIMITED") {
     notifyRateLimited(p.retryAfterMs ?? WS_RATE_LIMIT_RETRY_MS);
-    toast.error(p.message ?? "WebSocket message rate exceeded. Reconnecting shortly.");
+    toast.error(
+      p.message ??
+        translateUi(
+          "conversation.connection.rateLimit",
+          "WebSocket message rate exceeded. Reconnecting shortly.",
+        ),
+    );
     return true;
   }
   // CLI refused a specific permission mode (e.g. Claude Code `auto` on a
@@ -79,7 +90,11 @@ export function handleCommandError(
     ? buildClearedGatePatch(ctx.getSession(sessionId))
     : null;
   if (gatePatch) ctx.set(updateSession(ctx.get(), sessionId, gatePatch));
-  toast.error(failure, { description: p?.message ?? "The backend rejected the request." });
+  toast.error(failure, {
+    description:
+      p?.message ??
+      translateUi("conversation.commands.rejected", "The backend rejected the request."),
+  });
 }
 
 export function handleError(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
@@ -99,6 +114,13 @@ export function handleError(ctx: StoreAccessors, sessionId: string, payload: unk
   }
 
   const session = ctx.getSession(sessionId);
+  if (isSettingsRepairError(p?.code ?? null) && p?.message) {
+    const blocks = [...session.blocks, makeErrorBlock(session, p.message, { code: p.code })];
+    ctx.set(
+      updateSession(ctx.get(), sessionId, blocksPatchWithDerived(session.streamingState, blocks)),
+    );
+    return;
+  }
   const gatePatch = isGateClosingErrorCode(p?.code) ? buildClearedGatePatch(session) : null;
   const compactWasRejectedBeforeStart =
     session.compactRequestPending &&

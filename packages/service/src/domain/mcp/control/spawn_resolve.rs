@@ -11,6 +11,7 @@ use crate::domain::agents::providers::{
     canonical_provider_or_error, default_provider_id, provider_model_catalog_entry,
     resolve_model_or_error_for_profile, runtime_adapter,
 };
+use crate::domain::settings_store::{self, file, Scope};
 use crate::error::AppError;
 
 /// A resolved target project the spawned session will be created in. Also the
@@ -169,7 +170,8 @@ pub(super) async fn resolve_spawn_runtime(
     let effective_provider = match &provider {
         Some(provider) => provider.clone(),
         None => {
-            let raw_provider = effective_spawn_provider(state, source, target_project, body).await;
+            let raw_provider =
+                effective_spawn_provider(state, source, target_project, body).await?;
             canonical_provider_or_error(&raw_provider)
                 .map_err(|error| AppError::BadRequest(error.to_string()))?
         }
@@ -197,7 +199,7 @@ pub(super) async fn resolve_spawn_runtime(
             std::path::Path::new(&target_project.path),
         )
         .await
-        .map_err(|error| AppError::BadRequest(error.to_string()))?
+        .map_err(|error| error.into_profile_error())?
         .map(|resolved| resolved.identity);
     let (model, model_entry) = match trimmed_optional(body.model.as_deref()) {
         Some(model) => {
@@ -208,8 +210,7 @@ pub(super) async fn resolve_spawn_runtime(
                 &model,
                 profile.as_deref(),
             )
-            .await
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
+            .await?;
             (Some(model), Some(catalog_entry))
         }
         None => {
@@ -220,7 +221,7 @@ pub(super) async fn resolve_spawn_runtime(
                 None,
                 profile.as_deref(),
             )
-            .await;
+            .await?;
             (None, entry)
         }
     };
@@ -251,8 +252,32 @@ pub(super) async fn codex_permission_mode_for_spawn(
         return canonical_codex_permission_mode(&raw_mode).map(Some);
     }
 
-    let configured = configured_codex_access_mode(&state.read_pool).await;
+    let configured = configured_codex_access_mode(&state.read_pool).await?;
     canonical_codex_permission_mode(&configured).map(Some)
+}
+
+/// Preflight the settings that the initial dispatch can already resolve
+/// without a conversation or worktree. Launch errors after creation still
+/// belong to the new conversation so it can be retried in place.
+pub(super) fn preflight_spawn_worktree(
+    target_project: &TargetProject,
+    worktree_mode: &str,
+) -> Result<(), AppError> {
+    // Reuse may already have a prepared worktree; new always needs provisioning.
+    if worktree_mode != "new" {
+        return Ok(());
+    }
+    let path = settings_store::paths::project_file_for_name(
+        &settings_store::global_dir(),
+        &target_project.name,
+    );
+    settings_store::cache::inspect_document(&path, |doc| {
+        if let Some(doc) = doc {
+            file::read_scalar(doc, Scope::Project, "branch_prefix")?;
+            file::read_scalar(doc, Scope::Project, "setup_worktree")?;
+        }
+        Ok(())
+    })
 }
 
 async fn effective_spawn_provider(
@@ -260,9 +285,9 @@ async fn effective_spawn_provider(
     source: &super::scope::SessionScope,
     target_project: &TargetProject,
     body: &SpawnSessionRequest,
-) -> String {
+) -> Result<String, AppError> {
     if let Some(provider) = trimmed_optional(body.provider.as_deref()) {
-        return provider;
+        return Ok(provider);
     }
     // Only inherit the caller's feature-level override when spawning inside the
     // same project; otherwise the workspace's last-used provider applies.
@@ -276,8 +301,8 @@ async fn effective_spawn_provider(
     )
     .await
     {
-        Ok(selection) => selection.provider_id,
-        Err(error) => {
+        Ok(selection) => Ok(selection.provider_id),
+        Err(error @ crate::domain::agents::SelectionError::NoModelAvailable { .. }) => {
             // The provider may have resolved fine while its catalog is empty;
             // keep the user's configured provider only when the whole
             // resolution failed, and never hide the reason.
@@ -286,8 +311,9 @@ async fn effective_spawn_provider(
                 %error,
                 "selection resolution failed for spawn; falling back to the default provider"
             );
-            default_provider_id().to_string()
+            Ok(default_provider_id().to_string())
         }
+        Err(error) => Err(error.into()),
     }
 }
 

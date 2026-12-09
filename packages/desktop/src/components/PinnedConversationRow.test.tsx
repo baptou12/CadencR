@@ -8,6 +8,7 @@ import { useSidebarPointedFeatureStore } from "@/stores/sidebar-pointed-feature-
 import { PinnedConversationRow } from "./PinnedConversationRow";
 
 const mocks = vi.hoisted(() => ({
+  prefetch: Object.assign(vi.fn(), { cancel: vi.fn() }),
   title: { title: null as string | null, isAutoNaming: false },
   actions: null as null | {
     togglePin: ReturnType<typeof vi.fn>;
@@ -17,18 +18,20 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 beforeEach(() => {
+  mocks.prefetch.mockClear();
+  mocks.prefetch.cancel.mockClear();
   mocks.title = { title: null, isAutoNaming: false };
   mocks.actions = null;
 });
 
 vi.mock("@/components/ProjectBadge", () => ({ ProjectBadge: () => <span>Project</span> }));
-vi.mock("@/hooks/useFeaturePrefetch", () => ({ useFeaturePrefetch: () => vi.fn() }));
+vi.mock("@/hooks/useFeaturePrefetch", () => ({ useFeaturePrefetch: () => mocks.prefetch }));
 vi.mock("@/hooks/useFeatureTitle", () => ({
   useFeatureTitle: () => mocks.title,
 }));
 vi.mock("@/api/generated", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/api/generated")>()),
-  useListFeatures: () => ({ data: [{ id: 7, label: "design" }] }),
+  useListFeatureLabels: () => ({ data: ["design"], isLoading: false, error: null }),
 }));
 vi.mock("@/components/SidebarRowActionsProvider", () => ({
   useSidebarRowActions: () => mocks.actions,
@@ -51,7 +54,7 @@ describe("pinned sidebar identity", () => {
       <ShortcutHintsProvider enabled>
         <PinnedConversationRow
           feature={feature}
-          activeFeatureId={null}
+          isActive={false}
           onNavigate={onNavigate}
           showUnpin
         />
@@ -73,7 +76,7 @@ describe("pointed conversation", () => {
   afterEach(() => useSidebarPointedFeatureStore.getState().setPointedFeature(null));
 
   it("lights the row up while its conversation is pointed at elsewhere", () => {
-    render(<PinnedConversationRow feature={feature} activeFeatureId={null} onNavigate={vi.fn()} />);
+    render(<PinnedConversationRow feature={feature} isActive={false} onNavigate={vi.fn()} />);
     const row = screen.getByRole("button", { name: /Pinned conversation/ });
     expect(row).not.toHaveAttribute("data-sidebar-pointed");
 
@@ -90,7 +93,7 @@ function renderRow(activeFeatureId: number | null = null) {
   const view = render(
     <PinnedConversationRow
       feature={feature}
-      activeFeatureId={activeFeatureId}
+      isActive={activeFeatureId === feature.id}
       onNavigate={onNavigate}
       showUnpin
     />,
@@ -130,6 +133,18 @@ describe("PinnedConversationRow", () => {
     await user.click(screen.getByText("Pinned conversation"));
     expect(onNavigate).toHaveBeenCalledTimes(1);
   });
+  it("holds season-mode snow only while its conversation is the active one", () => {
+    const { unmount } = renderRow(feature.id);
+    const active = screen.getByText("Pinned conversation").closest("[data-season-surface]");
+    expect(active).toHaveAttribute("data-season-surface", `feature-${feature.id}`);
+    expect(active).not.toHaveAttribute("data-season-inert");
+    unmount();
+
+    renderRow();
+    const inactive = screen.getByText("Pinned conversation").closest("[data-season-surface]");
+    expect(inactive).toHaveAttribute("data-season-surface", `feature-${feature.id}`);
+    expect(inactive).toHaveAttribute("data-season-inert");
+  });
   it("does not navigate when the row is already active", async () => {
     const { user, onNavigate } = renderRow(feature.id);
     await user.click(screen.getByText("Pinned conversation"));
@@ -145,6 +160,23 @@ describe("PinnedConversationRow", () => {
   it("offers no unpin button outside the sidebar", () => {
     renderRow();
     expect(screen.queryByRole("button", { name: "Unpin" })).not.toBeInTheDocument();
+  });
+});
+
+describe("PinnedConversationRow prefetch", () => {
+  it("starts on hover and focus, and is dropped when the pointer or focus leaves", () => {
+    render(<PinnedConversationRow feature={feature} isActive={false} onNavigate={vi.fn()} />);
+    const row = screen.getByRole("button", { name: /Pinned conversation/ });
+
+    fireEvent.mouseEnter(row);
+    fireEvent.mouseLeave(row);
+    expect(mocks.prefetch).toHaveBeenCalledTimes(1);
+    expect(mocks.prefetch.cancel).toHaveBeenCalledTimes(1);
+
+    fireEvent.focus(row);
+    fireEvent.blur(row);
+    expect(mocks.prefetch).toHaveBeenCalledTimes(2);
+    expect(mocks.prefetch.cancel).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -184,6 +216,7 @@ describe("PinnedConversationRow context menu", () => {
     expect(actions.archiveOrDelete).toHaveBeenCalledWith(feature);
     expect(dispatch("label")).toBe(true);
     expect(screen.getByText("Set label")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "design" })).toBeInTheDocument();
   });
 
   it("can't act from a shortcut outside the sidebar", () => {

@@ -1,7 +1,9 @@
 use sqlx::{AssertSqlSafe, SqlitePool};
 
 use super::super::models::{Feature, FeatureStatus};
-use super::super::title::{GeneratedTitlePolicy, MANUAL_TITLE_SETTING_KEY};
+use super::super::title::{
+    GeneratedTitlePolicy, MANUAL_TITLE_REVISION_SETTING_KEY, MANUAL_TITLE_SETTING_KEY,
+};
 use crate::error::AppError;
 
 const FEATURE_COLUMNS: &str = r#"f.id, f.project_id, f.title, f.status,
@@ -14,6 +16,7 @@ const FEATURE_COLUMNS: &str = r#"f.id, f.project_id, f.title, f.status,
            ls.profile AS profile,
            COALESCE(f.created_at, datetime('now')) as created_at,
            f.is_pinned,
+           f.content_compacted_at,
            (SELECT source_session.feature_id FROM agent_session_links link
             JOIN agent_sessions target_session ON target_session.id = link.target_session_id
             JOIN agent_sessions source_session ON source_session.id = link.source_session_id
@@ -24,18 +27,29 @@ const FEATURE_COLUMNS: &str = r#"f.id, f.project_id, f.title, f.status,
             WHERE target_session.feature_id = f.id AND link.link_type IN ('spawned', 'handoff')
             ORDER BY link.created_at ASC, link.id ASC LIMIT 1) AS spawn_link_type"#;
 
-/// Latest user message per feature (`ua.last_user_at`): the list endpoints'
-/// sort key, exposed as `last_activity_at`.
-pub(crate) const LAST_USER_MESSAGE_JOIN: &str = r#"
-LEFT JOIN (
-  SELECT s.feature_id AS feature_id, MAX(m.created_at) AS last_user_at
-  FROM agent_sessions s
-  JOIN agent_messages m ON m.session_id = s.id AND m.role = 'user'
-  GROUP BY s.feature_id
-) ua ON ua.feature_id = f.id"#;
-
-pub(crate) const LAST_ACTIVITY_COLUMN: &str =
-    "COALESCE(ua.last_user_at, f.created_at) AS last_activity_at";
+/// `activity(feature_id, last_activity_at)` for the features matching `filter`
+/// (a `WHERE` body over `features f`): the latest user message in any of their
+/// sessions, else the creation time. One correlated lookup per feature through
+/// `idx_agent_sessions_feature_id` and `idx_agent_messages_session_role_created`,
+/// never a `GROUP BY` over every message.
+///
+/// `MATERIALIZED` computes it once per feature: as a plain column, the
+/// `ORDER BY datetime(last_activity_at)` key would re-run the subquery.
+pub(crate) fn last_activity_cte(filter: &str) -> String {
+    format!(
+        "WITH activity AS MATERIALIZED ( \
+           SELECT f.id AS feature_id, COALESCE( \
+             (SELECT MAX( \
+                (SELECT MAX(m.created_at) \
+                 FROM agent_messages m \
+                 WHERE m.session_id = s.id AND m.role = 'user')) \
+              FROM agent_sessions s \
+              WHERE s.feature_id = f.id), \
+             f.created_at) AS last_activity_at \
+           FROM features f \
+           WHERE {filter})"
+    )
+}
 
 /// Join the latest agent session once so model/provider/thinking come from the same row.
 pub(crate) const LATEST_SESSION_JOIN: &str = r#"
@@ -48,12 +62,13 @@ LEFT JOIN agent_sessions ls ON ls.id = (
 /// time. One ordering for the project lists, Pinned and Recent.
 fn by_activity_sql(filter: &str) -> String {
     format!(
-        "SELECT {FEATURE_COLUMNS}, {LAST_ACTIVITY_COLUMN} \
-         FROM features f \
+        "{} \
+         SELECT {FEATURE_COLUMNS}, activity.last_activity_at AS last_activity_at \
+         FROM activity \
+         JOIN features f ON f.id = activity.feature_id \
          {LATEST_SESSION_JOIN} \
-         {LAST_USER_MESSAGE_JOIN} \
-         WHERE {filter} \
-         ORDER BY datetime(last_activity_at) DESC, f.id DESC"
+         ORDER BY datetime(activity.last_activity_at) DESC, f.id DESC",
+        last_activity_cte(filter)
     )
 }
 
@@ -72,6 +87,70 @@ pub async fn list_by_project(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// Only archived conversations of `project_id`, loaded lazily when the
+/// sidebar's Archived section opens.
+pub async fn list_archived_by_project(
+    pool: &SqlitePool,
+    project_id: i64,
+) -> Result<Vec<Feature>, AppError> {
+    let rows = sqlx::query_as::<_, Feature>(AssertSqlSafe(by_activity_sql(
+        "f.project_id = ? AND f.status = 'archived'",
+    )))
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Count of archived conversations in `project_id`, backed by
+/// `idx_features_project_status` so collapsed sidebar sections never fetch
+/// hundreds of archived feature rows just to show the counter.
+pub async fn count_archived_by_project(
+    pool: &SqlitePool,
+    project_id: i64,
+) -> Result<i64, AppError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM features WHERE project_id = ? AND status = 'archived'",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+/// Filter `candidate_ids` down to features belonging to `project_id` (and
+/// active-only when `!include_archived`). Used by `GET /api/features/activity`
+/// so idle projects with thousands of archived rows never scan or return
+/// zero-count entries.
+pub async fn filter_ids_by_project(
+    pool: &SqlitePool,
+    project_id: i64,
+    include_archived: bool,
+    candidate_ids: &[i64],
+) -> Result<Vec<i64>, AppError> {
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matched = Vec::new();
+    for chunk in candidate_ids.chunks(500) {
+        let mut builder =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM features WHERE project_id = ");
+        builder.push_bind(project_id);
+        if !include_archived {
+            builder.push(" AND status = 'active'");
+        }
+        builder.push(" AND id IN (");
+        let mut separated = builder.separated(", ");
+        for id in chunk {
+            separated.push_bind(*id);
+        }
+        separated.push_unseparated(")");
+        let rows = builder.build_query_scalar::<i64>().fetch_all(pool).await?;
+        matched.extend(rows);
+    }
+    Ok(matched)
 }
 
 /// Every pinned conversation across all projects, for the global sidebar
@@ -155,25 +234,40 @@ pub async fn update_title_manually(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    super::settings_repository::upsert_feature_setting(
-        &mut *tx,
-        id,
-        MANUAL_TITLE_SETTING_KEY,
-        "true",
-    )
-    .await?;
+    // Each edit invalidates an in-flight result, even when it restores the
+    // same title. Keep the revision, marker and title in one transaction.
+    let revision = uuid::Uuid::new_v4().to_string();
+    for (key, value) in [
+        (MANUAL_TITLE_SETTING_KEY, "true"),
+        (MANUAL_TITLE_REVISION_SETTING_KEY, revision.as_str()),
+    ] {
+        super::settings_repository::upsert_feature_setting(&mut *tx, id, key, value).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
 
+pub(crate) async fn manual_title_revision(
+    pool: &SqlitePool,
+    id: i64,
+) -> Result<Option<String>, AppError> {
+    Ok(
+        sqlx::query_scalar("SELECT value FROM feature_settings WHERE feature_id = ? AND key = ?")
+            .bind(id)
+            .bind(MANUAL_TITLE_REVISION_SETTING_KEY)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
 /// Persist a generated title. Initial automatic naming preserves a manual
-/// rename that raced the provider; an explicit user-requested auto-name may
-/// intentionally replace it.
+/// rename. An explicit request can replace the manual title that existed at
+/// admission, as long as another manual edit has not committed since.
 pub async fn update_generated_title(
     pool: &SqlitePool,
     id: i64,
     title: &str,
-    policy: GeneratedTitlePolicy,
+    policy: GeneratedTitlePolicy<'_>,
 ) -> Result<bool, AppError> {
     let result = match policy {
         GeneratedTitlePolicy::PreserveManualTitle => {
@@ -190,12 +284,19 @@ pub async fn update_generated_title(
             .execute(pool)
             .await?
         }
-        GeneratedTitlePolicy::ReplaceManualTitle => {
-            sqlx::query("UPDATE features SET title = ? WHERE id = ?")
-                .bind(title)
-                .bind(id)
-                .execute(pool)
-                .await?
+        GeneratedTitlePolicy::ReplaceIfManualTitleUnchanged { revision } => {
+            // IS also matches an absent revision on a legacy or untouched row.
+            sqlx::query(
+                "UPDATE features SET title = ? WHERE id = ?
+                 AND (SELECT value FROM feature_settings
+                      WHERE feature_id = features.id AND key = ?) IS ?",
+            )
+            .bind(title)
+            .bind(id)
+            .bind(MANUAL_TITLE_REVISION_SETTING_KEY)
+            .bind(revision)
+            .execute(pool)
+            .await?
         }
     };
     Ok(result.rows_affected() > 0)
@@ -205,6 +306,8 @@ pub async fn update_generated_title(
 /// so un-archiving a feature restarts its retention clock instead of leaving it
 /// eligible for compaction the moment it is archived again. `compacted_at` is
 /// cleared alongside: a revived feature has no stale sweep record.
+/// `content_compacted_at` is kept: content already removed stays removed, and
+/// the desktop keeps warning about it.
 ///
 /// Archiving pauses the feature's schedules in the same transaction; their ids
 /// are returned for the caller to announce. Unarchiving leaves them paused.
@@ -284,38 +387,6 @@ pub async fn is_empty(pool: &SqlitePool, id: i64) -> Result<bool, AppError> {
     Ok(message_exists.is_none())
 }
 
-pub async fn delete_feature(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
-    let mut tx = pool.begin().await?;
-    delete_feature_rows(&mut tx, id).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Delete one feature and every row that references it without
-/// `ON DELETE CASCADE`, children first, inside the caller's transaction.
-/// [`delete_feature`] and project deletion share it, so a new non-cascading
-/// child table only needs adding here.
-pub(crate) async fn delete_feature_rows(
-    conn: &mut sqlx::SqliteConnection,
-    id: i64,
-) -> Result<(), sqlx::Error> {
-    // Session children, then sessions; tables declared with
-    // `ON DELETE CASCADE` follow on their own.
-    const STATEMENTS: [&str; 7] = [
-        "DELETE FROM session_runtime_ids WHERE session_id IN (SELECT id FROM agent_sessions WHERE feature_id = ?)",
-        "DELETE FROM agent_messages WHERE session_id IN (SELECT id FROM agent_sessions WHERE feature_id = ?)",
-        "DELETE FROM agent_sessions WHERE feature_id = ?",
-        "DELETE FROM feature_settings WHERE feature_id = ?",
-        "DELETE FROM diff_comments WHERE feature_id = ?",
-        "DELETE FROM diff_viewed_files WHERE feature_id = ?",
-        "DELETE FROM features WHERE id = ?",
-    ];
-    for statement in STATEMENTS {
-        sqlx::query(statement).bind(id).execute(&mut *conn).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::super::models::FeatureStatus;
@@ -334,7 +405,8 @@ mod tests {
                 model_session TEXT,
                 agent_runtime_session TEXT,
                 created_at TEXT,
-                is_pinned INTEGER NOT NULL DEFAULT 0
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                content_compacted_at TEXT
             )"#,
         )
         .execute(&pool)
@@ -476,7 +548,9 @@ mod tests {
             &pool,
             1,
             "Requested Name",
-            GeneratedTitlePolicy::ReplaceManualTitle,
+            GeneratedTitlePolicy::ReplaceIfManualTitleUnchanged {
+                revision: manual_title_revision(&pool, 1).await.unwrap().as_deref(),
+            },
         )
         .await
         .unwrap());
@@ -786,5 +860,160 @@ mod tests {
             .unwrap();
 
         assert!(!is_empty(&pool, 1).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn filter_ids_by_project_filters_project_and_archive_status() {
+        let pool = setup_pool().await;
+        sqlx::query(
+            "INSERT INTO features (id, project_id, title, status, type) VALUES \
+             (1, 1, 'p1-active', 'active', 'ws-session'), \
+             (2, 1, 'p1-archived', 'archived', 'ws-session'), \
+             (3, 2, 'p2-active', 'active', 'ws-session')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(filter_ids_by_project(&pool, 1, true, &[])
+            .await
+            .unwrap()
+            .is_empty());
+
+        let active_ids = filter_ids_by_project(&pool, 1, false, &[1, 2, 3])
+            .await
+            .unwrap();
+        assert_eq!(active_ids, vec![1]);
+
+        let mut all_p1_ids = filter_ids_by_project(&pool, 1, true, &[1, 2, 3])
+            .await
+            .unwrap();
+        all_p1_ids.sort_unstable();
+        assert_eq!(all_p1_ids, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn archived_list_and_count_return_only_project_archived_rows() {
+        let pool = setup_pool().await;
+        sqlx::query(
+            "INSERT INTO features (id, project_id, title, status, type) VALUES \
+             (1, 1, 'p1-active', 'active', 'ws-session'), \
+             (2, 1, 'p1-archived-a', 'archived', 'ws-session'), \
+             (3, 1, 'p1-archived-b', 'archived', 'ws-session'), \
+             (4, 2, 'p2-archived', 'archived', 'ws-session')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(count_archived_by_project(&pool, 1).await.unwrap(), 2);
+        assert_eq!(count_archived_by_project(&pool, 2).await.unwrap(), 1);
+        let archived = list_archived_by_project(&pool, 1).await.unwrap();
+        let mut ids: Vec<i64> = archived.into_iter().map(|f| f.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn by_activity_uses_covering_indexes_without_full_message_scan() {
+        use crate::shared::test_query_plan::{assert_no_full_scan, migrated_pool, plan_details};
+        let pool = migrated_pool().await;
+
+        for (filter, bind_project) in [
+            ("f.project_id = ? AND f.status = 'active'", true),
+            ("f.project_id = ? AND f.status = 'archived'", true),
+            ("f.project_id = ?", true),
+            ("f.is_pinned != 0 AND f.status = 'active'", false),
+            ("f.status = 'active'", false),
+        ] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", by_activity_sql(filter));
+            let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(AssertSqlSafe(sql));
+            if bind_project {
+                query = query.bind(1_i64);
+            }
+            let joined = plan_details(&query.fetch_all(&pool).await.unwrap());
+
+            assert!(
+                joined.contains("idx_agent_sessions_feature_id"),
+                "expected per-feature session lookups to use idx_agent_sessions_feature_id:\n{joined}"
+            );
+            assert!(
+                joined.contains("idx_agent_messages_session_role_created"),
+                "expected user message lookup to use idx_agent_messages_session_role_created:\n{joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE FOR GROUP BY"),
+                "must not build a global GROUP BY:\n{joined}"
+            );
+            assert_eq!(
+                joined.matches("idx_agent_messages_session_role_created").count(),
+                1,
+                "the activity subquery must run once per feature, not again for ORDER BY:\n{joined}"
+            );
+            assert_no_full_scan(&joined, &["activity"]);
+        }
+        let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            by_activity_sql("f.project_id = ? AND f.status = 'active'")
+        )))
+        .bind(1_i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            plan_details(&plan).contains("idx_features_project_status"),
+            "expected features lookup to use idx_features_project_status"
+        );
+
+        // Functional ordering check across multiple projects, multiple sessions, and archived rows.
+        sqlx::query(
+            "INSERT INTO projects (id, name, path) VALUES (1, 'p1', '/tmp/p1'), (2, 'p2', '/tmp/p2')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO features (id, project_id, title, status, type, created_at) VALUES \
+             (1, 1, 'f1', 'active', 'ws-session', '2026-01-01T00:00:00Z'), \
+             (2, 1, 'f2', 'active', 'ws-session', '2026-01-05T00:00:00Z'), \
+             (3, 1, 'f3-archived', 'archived', 'ws-session', '2026-01-06T00:00:00Z'), \
+             (4, 2, 'f4-other-project', 'active', 'ws-session', '2026-01-07T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_sessions (id, feature_id, agent_type, status) VALUES \
+             (10, 1, 'session', 'paused'), \
+             (11, 1, 'session', 'paused'), \
+             (20, 2, 'session', 'paused'), \
+             (30, 3, 'session', 'paused')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_messages (session_id, role, content, message_type, created_at) VALUES \
+             (10, 'user', 'early', 'user_message', '2026-02-01T00:00:00Z'), \
+             (11, 'user', 'latest on f1 second session', 'user_message', '2026-04-01T00:00:00Z'), \
+             (20, 'user', 'mid on f2', 'user_message', '2026-03-01T00:00:00Z'), \
+             (20, 'assistant', 'ignored assistant', 'text', '2026-05-01T00:00:00Z'), \
+             (30, 'user', 'archived newest', 'user_message', '2026-06-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let active = list_by_project(&pool, 1, false).await.unwrap();
+        let active_ids: Vec<i64> = active.iter().map(|f| f.id).collect();
+        assert_eq!(active_ids, vec![1, 2]);
+        assert_eq!(
+            active[0].last_activity_at.as_deref(),
+            Some("2026-04-01T00:00:00Z")
+        );
+
+        let with_archived = list_by_project(&pool, 1, true).await.unwrap();
+        let with_archived_ids: Vec<i64> = with_archived.iter().map(|f| f.id).collect();
+        assert_eq!(with_archived_ids, vec![3, 1, 2]);
     }
 }

@@ -5,7 +5,7 @@ use rmcp::{
     handler::server::ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, ErrorData, ListToolsResult,
-        PaginatedRequestParams, ServerInfo,
+        PaginatedRequestParams, ServerConfig,
     },
     service::{RequestContext, RoleServer},
 };
@@ -27,7 +27,7 @@ impl ProjectServer {
 }
 
 impl ServerHandler for ProjectServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         server_info("cadencr-project")
     }
 
@@ -42,7 +42,7 @@ impl ServerHandler for ProjectServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(super::tool_list_result(tools())))
+        std::future::ready(Ok(super::tool_list_result(&self.ctx, tools())))
     }
 
     async fn call_tool(
@@ -50,11 +50,7 @@ impl ServerHandler for ProjectServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let args = request
-            .arguments
-            .as_ref()
-            .map(|m| serde_json::Value::Object(m.clone()))
-            .unwrap_or(serde_json::Value::Null);
+        let args = super::normalize_tool_args(request.arguments);
         Ok(
             run_project_tool(request.name.as_ref(), args, self.ctx.clone())
                 .await

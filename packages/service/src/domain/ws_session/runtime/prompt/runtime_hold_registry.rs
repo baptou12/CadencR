@@ -28,12 +28,25 @@ impl SharedRuntimeHold {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(in crate::domain::ws_session) fn observe(&self, event: &RuntimeEvent) {
-        self.lock().observe(event);
+    pub(in crate::domain::ws_session) fn observe(
+        &self,
+        event: &RuntimeEvent,
+        turn_in_progress: bool,
+    ) -> bool {
+        self.lock().observe(event, turn_in_progress)
     }
 
     pub(in crate::domain::ws_session) fn holds_runtime(&self) -> bool {
         self.lock().holds_runtime()
+    }
+
+    pub(in crate::domain::ws_session) fn owes_resume(&self) -> bool {
+        self.lock().owes_resume()
+    }
+
+    pub(super) fn background_work_owed(&self) -> Option<bool> {
+        let hold = self.lock();
+        (!hold.stop_pending()).then(|| hold.owes_resume())
     }
 }
 
@@ -94,11 +107,54 @@ pub(in crate::domain::ws_session) fn runtime_is_held(
     db_session_id: i64,
     runtime: &RuntimeSessionHandle,
 ) -> bool {
-    let hold = holds()
+    hold_of(db_session_id, runtime).is_some_and(|hold| hold.holds_runtime())
+}
+
+/// The hold registered for exactly this runtime instance.
+fn hold_of(db_session_id: i64, runtime: &RuntimeSessionHandle) -> Option<SharedRuntimeHold> {
+    holds()
         .get(&db_session_id)
         .filter(|entry| std::ptr::eq(entry.runtime.as_ptr(), Arc::as_ptr(runtime)))
-        .map(|entry| entry.hold.clone());
-    hold.is_some_and(|hold| hold.holds_runtime())
+        .map(|entry| entry.hold.clone())
+}
+
+/// The user stopped `runtime`'s agent: whatever the runtime still runs, a
+/// restart must not resume it. Its reader forgets the conversation's record
+/// on its next event or idle tick.
+pub(in crate::domain::ws_session) fn stop_by_user(
+    db_session_id: i64,
+    runtime: &RuntimeSessionHandle,
+) {
+    if let Some(hold) = hold_of(db_session_id, runtime) {
+        hold.lock().stop_by_user();
+    }
+}
+
+/// A Stop only forbids new writes until the provider accepts or refuses it.
+/// A refusal leaves the original hold and its row intact.
+pub(in crate::domain::ws_session) fn hold_pending_stop(
+    db_session_id: i64,
+    runtime: &RuntimeSessionHandle,
+) -> Option<PendingStopHold> {
+    let hold = hold_of(db_session_id, runtime)?;
+    hold.lock().set_stop_pending(true);
+    Some(PendingStopHold(hold))
+}
+
+pub(in crate::domain::ws_session) struct PendingStopHold(SharedRuntimeHold);
+
+impl Drop for PendingStopHold {
+    fn drop(&mut self) {
+        self.0.lock().set_stop_pending(false);
+    }
+}
+
+/// Work can still be physically running even after Stop cancelled its resume.
+pub(crate) fn sessions_holding_background_work() -> Vec<i64> {
+    holds()
+        .iter()
+        .filter_map(|(&id, entry)| entry.hold.holds_runtime().then_some(id))
+        .collect()
 }
 
 #[cfg(test)]
@@ -120,6 +176,7 @@ mod tests {
         hold.observe(
             &RuntimeEvent::new(RuntimeEventMetadata::default(), RuntimeEventKind::Other)
                 .with_background_task_count(Some(1)),
+            false,
         );
         hold
     }

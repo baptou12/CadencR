@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
  * Plan approval / change requests, answered like every other gate: the click
  * marks the decision in flight (`submittingPermissionRequestId`, the same
@@ -9,6 +10,7 @@
  * agent process ended is answered the same way: the backend tells the agent
  * the decision itself, so the client never writes a prompt for it.
  */
+import { toast } from "sonner";
 import { createPermissionRespond } from "@/lib/ws-envelope";
 import { parseErrorPayload } from "./ws-envelope-payload";
 import type { StoreAccessors } from "./ws-envelope-types";
@@ -67,13 +69,22 @@ function handlePlanResponse(
     return;
   }
   if (!waiting) return;
-  const message = error?.message ?? "The plan response timed out.";
+  const message =
+    error?.message ?? translateUi("conversation.plan.timeout", "The plan response timed out.");
   const closesGate = isGateClosingErrorCode(error?.code);
-  if (closesGate) permissionResponseMessageUuids.delete(requestId);
+  if (!closesGate) {
+    // The plan still waits for a decision: the response failed, not the turn.
+    toast.error(translateUi("conversation.plan.sendFailed", "Couldn't send your plan decision"), {
+      description: message,
+    });
+    ctx.set(updateSession(ctx.get(), sessionId, { submittingPermissionRequestId: null }));
+    return;
+  }
+  permissionResponseMessageUuids.delete(requestId);
   ctx.set(
     updateSession(ctx.get(), sessionId, {
       ...appendErrorBlockPatch(session, message, { idPrefix: "ws-plan-error" }),
-      ...(closesGate ? buildClearedGatePatch(session) : {}),
+      ...buildClearedGatePatch(session),
       submittingPermissionRequestId: null,
       permissionResponseMessageUuids,
     }),

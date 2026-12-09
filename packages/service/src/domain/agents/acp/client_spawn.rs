@@ -1,5 +1,6 @@
 //! Official ACP SDK connection setup for [`AcpClient`].
 
+use crate::shared::discard::{cleanup, IgnoreClosed, SendIgnoreClosed};
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,12 +14,14 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::domain::agents::acp::client::{AcpClient, AcpSpawnOptions};
+use crate::domain::agents::acp::client::{AcpClient, AcpSpawnOptions, AcpStderrPolicy};
 use crate::domain::agents::acp::client_dispatch::{EventDispatchHandler, ServerResponders};
 use crate::domain::agents::acp::error::AcpError;
 use crate::domain::agents::acp::event_hub::AcpEventHub;
 use crate::domain::agents::acp::process_tree::ProcessTreeControl;
 use crate::domain::agents::acp::types::{AcpClientInfo, AcpEvent};
+use crate::domain::agents::acp::wire_transform::interpose;
+use crate::domain::ports::provider_processes::{ProviderProcess, ProviderProcessScope};
 
 mod stderr;
 
@@ -61,7 +64,10 @@ impl Inner {
         for slot in [&self.connection_task, &self.stderr_task, &self.reaper_task] {
             let task = slot.lock().ok().and_then(|mut task| task.take());
             if let Some(task) = task {
-                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                cleanup(
+                    tokio::time::timeout(Duration::from_secs(2), task).await,
+                    "wait for an ACP client task to stop",
+                );
             }
         }
     }
@@ -76,35 +82,59 @@ impl Drop for Inner {
     }
 }
 
-pub(super) async fn spawn_acp_subprocess(
-    mut options: AcpSpawnOptions,
-) -> Result<AcpClient, AcpError> {
-    options
-        .command
+struct SpawnedProcess {
+    child: Child,
+    control: ProcessTreeControl,
+    port_exclusion: Option<ProviderProcess>,
+}
+
+struct ConnectionOptions {
+    client_info: AcpClientInfo,
+    max_line_bytes: Option<usize>,
+    stderr_policy: AcpStderrPolicy,
+}
+
+pub(super) async fn spawn_acp_subprocess(options: AcpSpawnOptions) -> Result<AcpClient, AcpError> {
+    let AcpSpawnOptions {
+        mut command,
+        client_info,
+        max_line_bytes,
+        stderr_policy,
+        process_tree_policy,
+        child_session,
+        exclude_launcher_ports,
+        spawn_guard,
+        wire_transform,
+    } = options;
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    drop(options.spawn_guard.take());
+    drop(spawn_guard);
 
     let process_tree =
-        ProcessTreeControl::prepare(&mut options.command, options.process_tree_policy).map_err(
-            |error| AcpError::Spawn(format!("process containment unavailable: {error}")),
-        )?;
+        ProcessTreeControl::prepare_with_session(&mut command, process_tree_policy, child_session)
+            .map_err(|error| {
+                AcpError::Spawn(format!("process containment unavailable: {error}"))
+            })?;
 
-    let mut child = options
-        .command
-        .spawn()
+    let mut child = process_tree
+        .spawn(command)
+        .await
         .map_err(|error| AcpError::Spawn(error.to_string()))?;
+    let port_exclusion = child
+        .id()
+        .filter(|_| exclude_launcher_ports)
+        .and_then(|pid| ProviderProcess::register(pid, ProviderProcessScope::Launcher));
     if let Err(error) = process_tree.attach(&child) {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+        cleanup(child.start_kill(), "kill the uncontained ACP agent");
+        cleanup(child.wait().await, "reap the uncontained ACP agent");
         return Err(AcpError::Spawn(format!(
             "process containment unavailable: {error}"
         )));
     }
-    let pid = child.id();
     let stdin = child
         .stdin
         .take()
@@ -118,16 +148,23 @@ pub(super) async fn spawn_acp_subprocess(
         .take()
         .ok_or_else(|| AcpError::Protocol("missing ACP stderr".to_string()))?;
 
-    assemble(
-        stdin,
-        stdout,
-        stderr,
-        Some(child),
-        pid,
-        options,
-        Some(process_tree),
-    )
-    .await
+    let process = Some(SpawnedProcess {
+        child,
+        control: process_tree,
+        port_exclusion,
+    });
+    let connection = ConnectionOptions {
+        client_info,
+        max_line_bytes,
+        stderr_policy,
+    };
+    match wire_transform {
+        Some(transform) => {
+            let wire = interpose(stdin, stdout, transform);
+            assemble(wire.stdin, wire.stdout, stderr, process, connection).await
+        }
+        None => assemble(stdin, stdout, stderr, process, connection).await,
+    }
 }
 
 #[cfg(test)]
@@ -141,21 +178,20 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     E: AsyncRead + Send + Unpin + 'static,
 {
-    let options = AcpSpawnOptions::builder()
-        .command(tokio::process::Command::new("/bin/false"))
-        .client_info(client_info)
-        .build();
-    assemble(stdin, stdout, stderr, None, None, options, None).await
+    let options = ConnectionOptions {
+        client_info,
+        max_line_bytes: None,
+        stderr_policy: AcpStderrPolicy::default(),
+    };
+    assemble(stdin, stdout, stderr, None, options).await
 }
 
 async fn assemble<W, R, E>(
     stdin: W,
     stdout: R,
     stderr: E,
-    child: Option<Child>,
-    pid: Option<u32>,
-    options: AcpSpawnOptions,
-    process_tree: Option<ProcessTreeControl>,
+    process: Option<SpawnedProcess>,
+    options: ConnectionOptions,
 ) -> Result<AcpClient, AcpError>
 where
     W: AsyncWrite + Send + Unpin + 'static,
@@ -171,6 +207,22 @@ where
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (kill_tx, kill_rx) = oneshot::channel();
 
+    // Install the reaper before any fallible await: a failed or cancelled
+    // connection still closes the launcher and verifies its children.
+    let pid = process.as_ref().and_then(|process| process.child.id());
+    let reaper_task = if let Some(process) = process {
+        Some(spawn_reaper(
+            process,
+            kill_rx,
+            events.clone(),
+            Arc::clone(&exit_sent),
+            Arc::clone(&server_responders),
+            Arc::clone(&closed),
+        ))
+    } else {
+        drop(kill_rx);
+        None
+    };
     let (connection, connection_task) = spawn_connection(
         stdin,
         stdout,
@@ -180,28 +232,11 @@ where
         Arc::clone(&stopping),
     )
     .await?;
-
     let stderr_task = spawn_stderr_reader(
         stderr,
         max_line_bytes,
         options.stderr_policy.exposes_contents(),
     );
-    let reaper_task = if let Some(child) = child {
-        let process_tree = process_tree
-            .ok_or_else(|| AcpError::Protocol("missing ACP process-tree control".to_string()))?;
-        Some(spawn_reaper(
-            child,
-            kill_rx,
-            events.clone(),
-            Arc::clone(&exit_sent),
-            Arc::clone(&server_responders),
-            Arc::clone(&closed),
-            process_tree,
-        ))
-    } else {
-        drop(kill_rx);
-        None
-    };
 
     let inner = Arc::new(Inner {
         connection,
@@ -246,8 +281,8 @@ where
             .name("cadencr")
             .with_handler(EventDispatchHandler::new(events, server_responders))
             .connect_with(transport, async move |connection| {
-                let _ = connection_tx.send(connection.clone());
-                let _ = shutdown_rx.await;
+                connection_tx.send_ignore_closed(connection.clone());
+                shutdown_rx.await.ignore_closed();
                 Ok(())
             })
             .await;
@@ -270,27 +305,30 @@ where
 }
 
 fn spawn_reaper(
-    mut child: Child,
+    process: SpawnedProcess,
     mut kill_rx: oneshot::Receiver<()>,
     events: AcpEventHub,
     exit_sent: Arc<AtomicBool>,
     server_responders: ServerResponders,
     closed: Arc<watch::Sender<bool>>,
-    process_tree: ProcessTreeControl,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let SpawnedProcess {
+            mut child,
+            control: process_tree,
+            port_exclusion,
+        } = process;
         let pid = child.id();
         let status = tokio::select! {
-            status = child.wait() => {
-                if let Err(error) = process_tree.cleanup_after_exit(pid).await {
-                    tracing::warn!(%error, "failed to clean up ACP descendant processes");
-                }
-                status
+            result = process_tree.observe(&mut child) => match result {
+                Ok(observed) => process_tree.reap(&mut child, pid, observed).await,
+                Err(error) => Err(error),
             },
             _ = &mut kill_rx => process_tree
                 .terminate(&mut child, Duration::from_secs(1))
                 .await,
         };
+        drop(port_exclusion);
         match status {
             Ok(status) => send_process_exited(
                 &events,
@@ -300,7 +338,7 @@ fn spawn_reaper(
                 exit_signal(&status),
             ),
             Err(error) => {
-                tracing::warn!(%error, "failed to reap ACP process");
+                tracing::warn!(%error, "failed to finish ACP process cleanup");
                 send_process_exited(&events, &exit_sent, &server_responders, None, None);
             }
         }
@@ -352,7 +390,7 @@ fn send_process_exited(
 fn send_once(slot: &StdMutex<Option<oneshot::Sender<()>>>) {
     if let Ok(mut slot) = slot.lock() {
         if let Some(tx) = slot.take() {
-            let _ = tx.send(());
+            tx.send_ignore_closed(());
         }
     }
 }

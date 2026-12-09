@@ -2,10 +2,10 @@
 name = "cadencr-tab-backend"
 # Own semver, independent of the Cadencr app version. Released by hand with
 # .github/workflows/crates-release.yml.
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license.workspace = true
-description = "Helper for writing native backends of Cadencr custom tabs (stdio protocol v1)"
+description = "Helper for writing native backends of Cadencr custom tabs (stdio protocols v1/v2)"
 repository = "https://github.com/merkr-software/CadencR"
 homepage = "https://cadencr.com/docs/tab-backend/"
 documentation = "https://docs.rs/cadencr-tab-backend"

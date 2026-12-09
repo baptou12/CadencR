@@ -1,10 +1,11 @@
+import { translateUi } from "./i18n/ui";
 /**
  * Per-provider permission-mode catalog. Single source of truth for what
  * appears in the prompt-bar mode chip & the Shift+Tab cycle.
  *
  * Built-ins keep their hand-styled tables (mirroring the backend
  * `provider_supports_mode` matrix); every other provider gets its modes from
- * the runtime catalog, styled by the host mode id alone.
+ * the runtime catalog, with host defaults and optional theme accents.
  */
 import {
   ClipboardList,
@@ -17,6 +18,7 @@ import {
 
 import { PROVIDER_IDS, type ProviderId } from "./providers";
 import type { RuntimeProviderModeOption } from "@/api/agentRuntime";
+import { MODE_ACCENTS } from "./provider-mode-accents";
 import { catalogProviderMode, UNKNOWN_MODE_STYLE } from "./provider-catalog-modes";
 import { getCatalogProviderMetadata } from "./provider-catalog-registry";
 import { OPENCODE_AGENT_MODE_PREFIX, type PermissionMode } from "@/types/permission-mode";
@@ -27,15 +29,6 @@ import { OPENCODE_AGENT_MODE_PREFIX, type PermissionMode } from "@/types/permiss
  * color stays the provider's own (`tone`).
  */
 export type ModeRisk = "read" | "ask" | "edits" | "auto" | "bypass";
-
-/** Short, provider-neutral gloss shown under the mode label. */
-export const MODE_RISK_LABEL: Record<ModeRisk, string> = {
-  read: "Read-only",
-  ask: "Asks before acting",
-  edits: "Edits without asking",
-  auto: "Acts on its own",
-  bypass: "No guardrails",
-};
 
 export interface ProviderMode {
   /** Wire value sent to the backend. */
@@ -78,54 +71,83 @@ export interface ProviderMode {
 const CLAUDE_CODE_MODES: ProviderMode[] = [
   {
     id: "auto",
-    label: "Auto",
+    get label() {
+      return translateUi("agents.modes.claude.auto.label", "Auto");
+    },
     icon: Sparkles,
     risk: "auto",
-    tone: "var(--acc-yellow)",
-    chipClass: "bg-[var(--acc-yellow)]/15 text-[var(--acc-yellow)] hover:bg-[var(--acc-yellow)]/25",
-    description:
-      "Classifier-backed: safe actions auto-run, risky ones blocked. Requires Sonnet 4.6 / Opus 4.6+.",
+    ...MODE_ACCENTS.yellow,
+    get description() {
+      return translateUi(
+        "agents.modes.claude.auto.description",
+        "Classifier-backed: safe actions auto-run, risky ones blocked. Requires Sonnet 4.6 / Opus 4.6+.",
+      );
+    },
   },
   {
     id: "acceptEdits",
-    label: "Auto-Accept Edits",
+    get label() {
+      return translateUi("agents.modes.claude.acceptEdits.label", "Auto-Accept Edits");
+    },
     icon: FileEditIcon,
     risk: "edits",
-    tone: "var(--chip-violet-fg)",
-    chipClass:
-      "bg-[var(--chip-violet-bg)]/15 text-[var(--chip-violet-fg)] hover:bg-[var(--chip-violet-bg)]/25",
-    description: "Auto-approve file edits in the working directory.",
+    ...MODE_ACCENTS.violet,
+    get description() {
+      return translateUi(
+        "agents.modes.claude.acceptEdits.description",
+        "Auto-approve file edits in the working directory.",
+      );
+    },
   },
   {
     id: "plan",
-    label: "Plan",
+    get label() {
+      return translateUi("agents.modes.claude.plan.label", "Plan");
+    },
     icon: ClipboardList,
     risk: "read",
-    tone: "var(--acc-green)",
-    chipClass: "bg-[var(--acc-green)]/15 text-[var(--acc-green)] hover:bg-[var(--acc-green)]/25",
-    description: "Research and propose changes without editing source.",
+    ...MODE_ACCENTS.green,
+    get description() {
+      return translateUi(
+        "agents.modes.claude.plan.description",
+        "Research and propose changes without editing source.",
+      );
+    },
   },
   {
     id: "bypassPermissions",
-    label: "Bypass",
+    get label() {
+      return translateUi("agents.modes.claude.bypassPermissions.label", "Bypass");
+    },
     icon: ShieldOff,
     risk: "bypass",
     tone: "var(--acc-red)",
     chipClass: "bg-[var(--acc-red)]/15 text-[var(--acc-red)] hover:bg-[var(--acc-red)]/25",
-    description: "Dangerous: skip Claude Code permission prompts and checks.",
+    get description() {
+      return translateUi(
+        "agents.modes.claude.bypassPermissions.description",
+        "Dangerous: skip Claude Code permission prompts and checks.",
+      );
+    },
     optIn: true,
   },
   {
     // The CLI's manual mode. Cadencr never starts a session in it, but the
     // backend accepts it and the CLI runs it, so the chip must be able to say so.
     id: "default",
-    label: "Default",
+    get label() {
+      return translateUi("agents.modes.claude.default.label", "Default");
+    },
     icon: Hammer,
     risk: "ask",
     tone: "var(--muted-foreground)",
-    chipClass:
-      "bg-[var(--chip-blue-bg)]/15 text-[var(--chip-blue-fg)] hover:bg-[var(--chip-blue-bg)]/25",
-    description: "Ask before each edit or command, as Claude Code's default mode.",
+    chipClass: MODE_ACCENTS.blue.chipClass,
+    get description() {
+      return translateUi(
+        "agents.modes.claude.default.description",
+        "Ask before each edit or command, as Claude Code's default mode.",
+      );
+    },
     heldOnly: true,
   },
 ];
@@ -133,47 +155,73 @@ const CLAUDE_CODE_MODES: ProviderMode[] = [
 const OPENCODE_MODES: ProviderMode[] = [
   {
     id: "acceptEdits",
-    label: "Build",
+    get label() {
+      return translateUi("agents.modes.opencode.acceptEdits.label", "Build");
+    },
     icon: Hammer,
     risk: "edits",
     tone: "var(--chip-fuchsia-fg)",
     chipClass:
       "bg-[var(--chip-fuchsia-bg)]/15 text-[var(--chip-fuchsia-fg)] hover:bg-[var(--chip-fuchsia-bg)]/25",
-    description: "Default OpenCode agent with all tools enabled.",
+    get description() {
+      return translateUi(
+        "agents.modes.opencode.acceptEdits.description",
+        "Default OpenCode agent with all tools enabled.",
+      );
+    },
   },
   {
     id: "plan",
-    label: "Plan",
+    get label() {
+      return translateUi("agents.modes.opencode.plan.label", "Plan");
+    },
     icon: ClipboardList,
     risk: "read",
-    tone: "var(--acc-yellow)",
-    chipClass: "bg-[var(--acc-yellow)]/15 text-[var(--acc-yellow)] hover:bg-[var(--acc-yellow)]/25",
-    description: "Restricted OpenCode agent for analysis without changes.",
+    ...MODE_ACCENTS.yellow,
+    get description() {
+      return translateUi(
+        "agents.modes.opencode.plan.description",
+        "Restricted OpenCode agent for analysis without changes.",
+      );
+    },
   },
 ];
 
 const CODEX_MODES: ProviderMode[] = [
   {
     id: "default",
-    label: "Default",
+    get label() {
+      return translateUi("agents.modes.codex.default.label", "Default");
+    },
     icon: Hammer,
     risk: "ask",
     // Grey in the composer: on Codex only Plan is a "mode". The compact chip
     // (other surfaces) keeps its historical blue.
     tone: "var(--muted-foreground)",
-    chipClass:
-      "bg-[var(--chip-blue-bg)]/15 text-[var(--chip-blue-fg)] hover:bg-[var(--chip-blue-bg)]/25",
-    description: "Workspace-write sandbox with on-request approvals.",
+    chipClass: MODE_ACCENTS.blue.chipClass,
+    get description() {
+      return translateUi(
+        "agents.modes.codex.default.description",
+        "Workspace-write sandbox with on-request approvals.",
+      );
+    },
   },
   {
     id: "plan",
-    label: "Plan",
+    get label() {
+      return translateUi("agents.modes.codex.plan.label", "Plan");
+    },
     icon: ClipboardList,
     risk: "read",
     tone: "var(--chip-fuchsia-fg)",
     chipClass:
       "bg-[var(--chip-fuchsia-bg)]/15 text-[var(--chip-fuchsia-fg)] hover:bg-[var(--chip-fuchsia-bg)]/25",
-    description: "Plan first; sandbox/approvals match Default.",
+    get description() {
+      return translateUi(
+        "agents.modes.codex.plan.description",
+        "Plan first; sandbox/approvals match Default.",
+      );
+    },
   },
 ];
 
@@ -200,9 +248,7 @@ export function getProviderModes(
     if (providerId !== PROVIDER_IDS.OPENCODE || !catalogModes?.length) return modes;
     return [...modes, ...catalogModes.map(opencodeCatalogMode)];
   }
-  const declared = catalogModes?.length
-    ? catalogModes
-    : (getCatalogProviderMetadata(providerId)?.modes ?? []);
+  const declared = catalogModes ?? getCatalogProviderMetadata(providerId)?.modes ?? [];
   return declared.map(catalogProviderMode);
 }
 
@@ -211,7 +257,16 @@ function opencodeCatalogMode(mode: RuntimeProviderModeOption): ProviderMode {
     ...UNKNOWN_MODE_STYLE,
     id: mode.id,
     label: mode.label,
-    description: mode.description ?? `Use the OpenCode ${mode.label} agent.`,
+    get description() {
+      return (
+        mode.description ??
+        translateUi(
+          "agents.modes.opencode.catalogDescription",
+          "Use the OpenCode {{name}} agent.",
+          { name: mode.label },
+        )
+      );
+    },
   };
 }
 

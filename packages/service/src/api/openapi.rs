@@ -31,6 +31,7 @@ use crate::domain::features::settings_routes as features_settings_routes;
 use crate::domain::imports::models as imports_models;
 use crate::domain::imports::routes as imports_routes;
 use crate::domain::lsp::routes as lsp_routes;
+use crate::domain::neovim::migration as neovim_migration;
 use crate::domain::neovim::protocol as neovim_protocol;
 use crate::domain::neovim::routes as neovim_routes;
 use crate::domain::ports::models as ports_models;
@@ -44,6 +45,7 @@ use crate::domain::push::models as push_models;
 use crate::domain::push::routes as push_routes;
 use crate::domain::remote::models as remote_models;
 use crate::domain::remote::routes as remote_routes;
+use crate::domain::restart_continuations::routes as restart_routes;
 use crate::domain::schedules::models as schedules_models;
 use crate::domain::schedules::recurrence as schedules_recurrence;
 use crate::domain::schedules::routes as schedules_routes;
@@ -76,6 +78,8 @@ use crate::domain::ws_session::routes as ws_routes;
         crate::domain::telemetry::routes::ingest_diagnostic,
         crate::domain::telemetry::routes::activity,
         openapi_spec,
+        restart_routes::get_active_close_work,
+        restart_routes::stop_live_work,
         editor_routes::read_file_handler,
         // `read-image` and `diff-image` are intentionally NOT exposed to orval: their responses
         // is a binary blob that the OpenAPI spec can't usefully describe,
@@ -125,6 +129,8 @@ use crate::domain::ws_session::routes as ws_routes;
         projects_icon::scan_project_icons_handler,
         features_routes::list_features_handler,
         features_routes::list_feature_activity_handler,
+        features_routes::get_archived_feature_count_handler,
+        features_routes::list_feature_labels_handler,
         ports_routes::list_feature_ports_handler,
         features_routes::list_pinned_features_handler,
         features_recent_routes::list_recent_features_handler,
@@ -183,6 +189,8 @@ use crate::domain::ws_session::routes as ws_routes;
         feature_layouts_routes::delete_layout_handler,
         feature_layouts_routes::set_default_layout_handler,
         crate::domain::mcp::control::side_question::ask_session_side_question,
+        crate::domain::ui_asks::routes::list_feature_ui_asks,
+        crate::domain::ui_asks::routes::answer_feature_ui_ask,
         prompt_queue_routes::list_session_prompt_queue,
         prompt_queue_routes::enqueue_session_prompt,
         prompt_queue_routes::update_session_queued_prompt,
@@ -261,10 +269,10 @@ use crate::domain::ws_session::routes as ws_routes;
         claude_code_routes::delete_custom_model_handler,
         lsp_routes::open_session_handler,
         lsp_routes::list_servers_handler,
-        crate::domain::lsp::marketplace_routes::catalog_handler,
-        crate::domain::lsp::marketplace_routes::install_handler,
-        crate::domain::lsp::marketplace_routes::update_handler,
-        crate::domain::lsp::marketplace_routes::remove_handler,
+        crate::domain::lsp::marketplace_routes::lsp_catalog_handler,
+        crate::domain::lsp::marketplace_routes::install_lsp_handler,
+        crate::domain::lsp::marketplace_routes::update_lsp_handler,
+        crate::domain::lsp::marketplace_routes::remove_lsp_handler,
         crate::domain::lsp::selection::resolve_handler,
         usage_stats_routes::get_usage_stats_handler,
         usage_stats_routes::dismiss_usage_recording_issue_handler,
@@ -285,6 +293,7 @@ use crate::domain::ws_session::routes as ws_routes;
         remote_routes::pair_handler,
         crate::domain::marketplace::trust::get_marketplace_trust,
         crate::domain::marketplace::trust::set_aside_marketplace_trust,
+        crate::domain::marketplace::media::routes::get_marketplace_listing_media,
         crate::domain::themes::managed::routes::get_managed_themes,
         crate::domain::themes::managed::routes::get_managed_theme_catalog,
         crate::domain::themes::managed::routes::refresh_managed_theme_catalog,
@@ -337,11 +346,15 @@ use crate::domain::ws_session::routes as ws_routes;
         neovim_routes::stop_route,
         neovim_routes::detect_route,
         neovim_routes::open_file_route,
+        neovim_migration::migration_status_route,
+        neovim_migration::migrate_to_plugin_route,
     ),
     components(schemas(
         crate::domain::telemetry::models::TelemetryConsent,
         crate::domain::telemetry::models::TelemetryPreferences,
         crate::domain::telemetry::models::DeliveryStatus,
+        crate::shared::service_log::ServiceLogStatus,
+        crate::shared::service_log::ServiceLogOffReason,
         crate::domain::telemetry::models::DiagnosticReport,
         crate::domain::telemetry::models::DiagnosticCategory,
         crate::domain::telemetry::models::DiagnosticFrame,
@@ -351,6 +364,9 @@ use crate::domain::ws_session::routes as ws_routes;
         crate::domain::subagents::SubagentRunStatus,
         crate::domain::mcp::control::side_question::SideQuestionRequest,
         crate::domain::mcp::control::side_question::SideQuestionResponse,
+        crate::domain::ui_asks::UiAskDto,
+        crate::domain::ui_asks::UiAskAnswerRequest,
+        crate::domain::ui_asks::UiAskOutcome,
         prompt_queue_routes::QueuePromptRequest,
         prompt_queue_routes::PromptQueueOkResponse,
         HealthResponse,
@@ -413,6 +429,7 @@ use crate::domain::ws_session::routes as ws_routes;
         crate::domain::plugin_tabs::models::TabAccessLevel,
         crate::domain::plugin_tabs::models::TabCommand,
         crate::domain::plugin_tabs::models::TabBackend,
+        crate::domain::plugin_tabs::models::TabEditorContribution,
         crate::domain::plugin_tabs::models::PluginTabBackendAvailability,
         crate::domain::plugin_tabs::models::PluginTabPendingUpdate,
         crate::domain::plugin_tabs::models::PluginTabBackendBinary,
@@ -485,6 +502,8 @@ use crate::domain::ws_session::routes as ws_routes;
         crate::domain::agents::updates::ProviderUpdateOutcome,
         crate::domain::agents::updates::ProviderUpdateRequest,
         crate::domain::restart_continuations::RestartContinuationReport,
+        restart_routes::ActiveCloseWork,
+        restart_routes::DesktopQuitRequest,
         crate::domain::restart_continuations::RestartContinuationEntry,
         crate::domain::restart_continuations::RestartContinuationOutcome,
         crate::domain::agents::providers::development::CreateProviderWorkspaceRequest,
@@ -618,6 +637,7 @@ use crate::domain::ws_session::routes as ws_routes;
         features_models::UpdateLabelRequest,
         features_models::UpdatePinnedRequest,
         features_models::IsEmptyResponse,
+        features_models::ArchivedFeatureCount,
         features_models::WorkingDirResponse,
         features_models::FeatureSetting,
         features_models::SetFeatureSettingRequest,
@@ -770,6 +790,9 @@ use crate::domain::ws_session::routes as ws_routes;
         neovim_protocol::NeovimStartResponse,
         neovim_protocol::NeovimDetectResponse,
         neovim_protocol::OpenFileRequest,
+        neovim_migration::NeovimMigrationStatus,
+        neovim_migration::NeovimMigrationResponse,
+        neovim_migration::NeovimMigrationPluginState,
         ws_protocol::WsEnvelope,
         ws_protocol::SessionInitializedPayload,
         ws_protocol::SessionMessagePayload,
@@ -791,6 +814,7 @@ use crate::domain::ws_session::routes as ws_routes;
         ws_protocol::SessionDeletedPayload,
         ws_protocol::SessionClearedPayload,
         ws_protocol::SessionMcpServersPayload,
+        ws_protocol::SessionPromptSteeringPayload,
         ws_protocol::McpServerStatusPayload,
         ws_protocol::HistoryResultPayload,
         ws_protocol::HistoryAddedPayload,
@@ -809,6 +833,7 @@ use crate::domain::ws_session::routes as ws_routes;
         ws_protocol::PermissionDecision,
         ws_protocol::SessionInitPayload,
         ws_protocol::PromptSendPayload,
+        ws_protocol::PromptSource,
         ws_protocol::PermissionRespondPayload,
         ws_protocol::GateClosePayload,
         ws_protocol::SessionActionPayload,
@@ -948,6 +973,7 @@ mod tests {
                     "attachments",
                     "message_uuid",
                     "track_prompt_receipt",
+                    "source",
                 ][..],
             ),
             ("BranchPayload", &["confirm_discard"][..]),

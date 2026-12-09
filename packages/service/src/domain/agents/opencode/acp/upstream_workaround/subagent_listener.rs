@@ -29,7 +29,7 @@ use crate::domain::agents::adapter::{
     RuntimeSubagentUpdate,
 };
 use crate::domain::agents::opencode::stream_synthesizer::StreamSynthesizer;
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 
 /// Pending-permissions map; the adapter's `respond_permission_fallback`
 /// reads it to route a reply to `POST /permission/{id}/reply`.
@@ -91,6 +91,7 @@ async fn poll_child_messages(
         .flat_map(|message| state.handle_message(message))
         .collect();
     events.extend(state.report_child(child_id, &messages, pending_tasks, Instant::now()));
+    events.extend(background_work_change(pending_tasks));
     for event in events {
         if runtime_tx.send(Ok(event)).await.is_err() {
             return Err(());
@@ -145,11 +146,11 @@ pub(super) struct ListenerState {
     /// still ends on the previous run until the new prompt lands.
     resumed_at: HashMap<String, usize>,
     /// Whether Cadencr's browser tools skip the permission prompt.
-    browser_trust: CadencrBrowserTrust,
+    browser_trust: CadencrMcpTrust,
 }
 
 impl ListenerState {
-    pub(super) fn new(root_session_id: String, browser_trust: CadencrBrowserTrust) -> Self {
+    pub(super) fn new(root_session_id: String, browser_trust: CadencrMcpTrust) -> Self {
         Self {
             root_session_id,
             browser_trust,
@@ -339,6 +340,15 @@ impl ListenerState {
         event.set_parent_tool_use_id(Some(parent_tool_use_id));
         Some(event)
     }
+}
+
+/// The runtime hold's view of the background sub-agents, when it changed.
+pub(in crate::domain::agents::opencode) fn background_work_change(
+    pending_tasks: &PendingSubagentTasks,
+) -> Option<RuntimeEvent> {
+    with_pending(pending_tasks, PendingSubagentState::take_background_change)
+        .flatten()
+        .map(RuntimeEvent::background_work_signal)
 }
 
 fn with_pending<R>(

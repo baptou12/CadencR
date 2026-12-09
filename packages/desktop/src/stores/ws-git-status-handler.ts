@@ -1,15 +1,15 @@
-/**
- * WS dispatcher for `domain="git"` envelopes (action: `status` and
- * `status_error`). Lives next to `session-status-store.ts` because the same
- * app-level WebSocket carries both — but extracted to keep the store under
- * the 400-line cap.
- *
- * Per `no-optimistic-updates.md`, the `useGitStatusStore` mutates only on
- * these envelopes. Per `error-handling.md`, `status_error` surfaces a toast
- * and never silently no-ops.
- */
+/** Feature-scoped Git status, action output and pull request events. */
 import { toast } from "sonner";
-import { scopedToastDescription } from "@/components/ToastScope";
+import {
+  clearGitCheckoutQueries,
+  GIT_CONTENT_INVALIDATION_PREFIXES,
+  GIT_HISTORY_INVALIDATION_PREFIXES,
+  GIT_STATUS_INVALIDATION_PREFIXES,
+  gitQueryFilter,
+  notifyGitStatusHealth,
+  queryParamsMatchFeature,
+  statusHealthSchema,
+} from "./git-status-health";
 import {
   CiState,
   PrState,
@@ -21,42 +21,14 @@ import {
   type PrSummary,
 } from "@/api/generated";
 import { queryClient } from "@/lib/queryClient";
+import { WORKTREE_UNAVAILABLE } from "@/lib/api-errors";
+import { translateUi } from "@/lib/i18n/ui";
 import { gitStatusSnapshotsEqual, useGitStatusStore } from "@/stores/useGitStatusStore";
 import { useCommitOutputStore } from "@/stores/useCommitOutputStore";
 import { usePushOutputStore } from "@/stores/usePushOutputStore";
+import { mergeOutput, updateOutput } from "@/stores/gitRunOutputStores";
+import type { GitOutputStoreBundle } from "@/stores/createGitOutputStore";
 import { usePrStatusStore } from "@/stores/usePrStatusStore";
-
-/** URL prefixes for every cached query that may need refreshing when a
- *  worktree's git state changes. Orval keys all start with the URL string.
- *
- *  `/api/git/status` is intentionally absent: the WS push has already updated
- *  `useGitStatusStore` (the source of truth for live status), and re-fetching
- *  the HTTP one-shot would race the WS push and cause the branch chip to
- *  flicker — the HTTP response computed at T can land after a WS push
- *  computed at T+Δ. The HTTP query is only used for first-paint hydration. */
-const GIT_CONTENT_INVALIDATION_PREFIXES = [
-  "/api/git/changed-files",
-  "/api/git/diff",
-  "/api/git/file-diff",
-  "/api/git/file-blob-shas",
-  "/api/git/stats",
-  "/api/git/stashes",
-  "/api/git/uncommitted-files",
-  "/api/git/has-uncommitted-changes",
-] as const;
-
-/** History queries: what a commit, push, fetch or reset changes. The graph
- *  paints each commit's pushed state and the remote-tracking refs, so a push —
- *  which moves `origin/<branch>` and `ahead_of_remote` but not one file — must
- *  refetch it too. It re-runs `git log --shortstat` over every loaded page, so
- *  it is refetched only when a history-bearing field moves, never for the
- *  working-tree churn of an agent writing files. */
-const GIT_HISTORY_INVALIDATION_PREFIXES = ["/api/git/commit-log", "/api/git/commit-graph"] as const;
-
-const GIT_STATUS_INVALIDATION_PREFIXES = [
-  ...GIT_CONTENT_INVALIDATION_PREFIXES,
-  ...GIT_HISTORY_INVALIDATION_PREFIXES,
-] as const;
 
 /** Fields a commit, amend, reset, push, pull or checkout moves. `staged_count`
  *  is here because a commit consumes the index: an amend that leaves every
@@ -78,106 +50,133 @@ export function handleGitEnvelope(action: string, payload: Record<string, unknow
     handlePrStatusEnvelope(payload);
     return;
   }
-  if (action === "status") {
+  if (action === "status" || action === "status_error") {
+    handleStatusEnvelope(action, payload);
+    return;
+  }
+  const run = GIT_RUN_ACTIONS.get(action);
+  if (run) handleGitRunEnvelope(run, payload);
+}
+
+type GitRunStore = GitOutputStoreBundle["useStore"];
+type GitRunPhase = "start" | "output" | "complete";
+
+interface GitRunAction {
+  store: GitRunStore;
+  phase: GitRunPhase;
+  isPush: boolean;
+}
+
+/**
+ * Output lifecycle of a Git action the user can send to the background:
+ * `<op>.start` resets the feature's buffer, each `<op>.output` appends one
+ * raw chunk (a PTY read for commit and push: partial lines, `\r` progress),
+ * `<op>.complete` ends the run. One store per action, so a commit and a push
+ * running together never trample each other. Keyed by the full action, so a
+ * chunk (hundreds a second from a chatty hook) is routed without parsing.
+ */
+const GIT_RUN_ACTIONS: ReadonlyMap<string, GitRunAction> = new Map(
+  (
+    [
+      ["commit", useCommitOutputStore],
+      ["push", usePushOutputStore],
+      ["merge", mergeOutput.useStore],
+      ["update", updateOutput.useStore],
+    ] as const
+  ).flatMap(([op, store]) =>
+    (["start", "output", "complete"] as const).map((phase): [string, GitRunAction] => [
+      `${op}.${phase}`,
+      { store, phase, isPush: op === "push" },
+    ]),
+  ),
+);
+
+function handleGitRunEnvelope(
+  { store, phase, isPush }: GitRunAction,
+  payload: Record<string, unknown>,
+): void {
+  const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
+  if (featureId == null) return;
+  if (phase === "start") {
+    store.getState().start(featureId);
+    return;
+  }
+  if (phase === "output") {
+    // Backend ships chunks under `text`; older senders may emit a single
+    // `line` field — handle both for forward-compatibility.
+    const text =
+      typeof payload.text === "string"
+        ? payload.text
+        : typeof payload.line === "string"
+          ? `${payload.line}\n`
+          : null;
+    if (text != null) store.getState().append(featureId, text);
+    return;
+  }
+  const success = typeof payload.success === "boolean" ? payload.success : null;
+  if (success == null) return;
+  store.getState().complete(featureId, success);
+  // The backend broadcasts the post-push status first, so a push that moved
+  // `ahead_of_remote` is already refetching history; join that fetch rather
+  // than restarting it. This call matters when the counts stay put — a first
+  // `-u` push, a force-push — and only the remote-tracking ref moved.
+  if (isPush && success) {
+    void invalidateGitQueriesForFeature(featureId, GIT_HISTORY_INVALIDATION_PREFIXES, {
+      cancelRefetch: false,
+    });
+  }
+}
+
+function handleStatusEnvelope(
+  action: "status" | "status_error",
+  payload: Record<string, unknown>,
+): void {
+  const parsed = statusHealthSchema.safeParse(payload);
+  if (!parsed.success) return;
+  const { feature_id: featureId, error, code, watcher_error: watcherError } = parsed.data;
+  const previous = useGitStatusStore.getState();
+  if (action === "status_error") {
+    if (!error) return;
+    previous.setStatusError({ feature_id: featureId, error, code }, watcherError);
+    if (
+      code === WORKTREE_UNAVAILABLE &&
+      previous.healthByFeature[featureId]?.statusErrorCode !== code
+    ) {
+      clearGitCheckoutQueries(queryClient, featureId);
+    }
+  } else {
     const snapshot = parseGitStatusSnapshot(payload);
     if (!snapshot) return;
-    const existing = useGitStatusStore.getState().byFeature[snapshot.feature_id];
-    const prefixes = getGitInvalidationPrefixes(existing, snapshot);
-    // Live status (branch chip, counts) updates immediately — it's cheap.
-    useGitStatusStore.getState().setStatus(snapshot);
-    // The heavy git *content* queries (diff, changed-files, …) are coalesced:
-    // during a terminal rebase/merge the watcher pushes a snapshot per second
-    // for the whole operation, and refetching + re-rendering an unbounded diff
-    // on every push freezes the UI. See `scheduleGitInvalidation`.
-    if (prefixes.length > 0) scheduleGitInvalidation(snapshot.feature_id, prefixes);
-    return;
-  }
-  if (action === "status_error") {
-    const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
-    const error = typeof payload.error === "string" ? payload.error : null;
-    if (featureId == null || !error) return;
-    useGitStatusStore.getState().setStatusError({ feature_id: featureId, error });
-    // Pushed for any watched worktree, not just the one on screen, and again
-    // on every watcher tick while it fails: one toast per feature.
-    toast.error("Git status error", {
-      id: `git-status-error-${featureId}`,
-      description: scopedToastDescription({ featureId }, error),
-    });
-    return;
-  }
-  // Streaming commit lifecycle: drives the commit dialog's terminal pane
-  // (see `useCommitOutputStore`). Each line is broadcast verbatim so the
-  // dialog can render pre-commit-hook output as it happens.
-  if (action === "commit.start") {
-    const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
-    if (featureId == null) return;
-    useCommitOutputStore.getState().start(featureId);
-    return;
-  }
-  if (action === "commit.output") {
-    const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
-    // Backend ships raw PTY chunks under `text`; older senders may emit
-    // a single `line` field — handle both for forward-compatibility.
-    const text =
-      typeof payload.text === "string"
-        ? payload.text
-        : typeof payload.line === "string"
-          ? `${payload.line}\n`
-          : null;
-    if (featureId == null || text == null) return;
-    useCommitOutputStore.getState().append(featureId, text);
-    return;
-  }
-  if (action === "commit.complete") {
-    const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
-    const success = typeof payload.success === "boolean" ? payload.success : null;
-    if (featureId == null || success == null) return;
-    useCommitOutputStore.getState().complete(featureId, success);
-    return;
-  }
-  // Push lifecycle: identical shape to commit, but routed to its own store
-  // so concurrent commit + push (across features) don't trample each other.
-  // Prompt detection happens in the dialog from the streamed buffer; the
-  // backend just forwards raw PTY chunks here.
-  if (action === "push.start") {
-    const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
-    if (featureId == null) return;
-    usePushOutputStore.getState().start(featureId);
-    return;
-  }
-  if (action === "push.output") {
-    const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
-    const text =
-      typeof payload.text === "string"
-        ? payload.text
-        : typeof payload.line === "string"
-          ? `${payload.line}\n`
-          : null;
-    if (featureId == null || text == null) return;
-    usePushOutputStore.getState().append(featureId, text);
-    return;
-  }
-  if (action === "push.complete") {
-    const featureId = typeof payload.feature_id === "number" ? payload.feature_id : null;
-    const success = typeof payload.success === "boolean" ? payload.success : null;
-    if (featureId == null || success == null) return;
-    usePushOutputStore.getState().complete(featureId, success);
-    // The backend broadcasts the post-push status first, so a push that moved
-    // `ahead_of_remote` is already refetching history; join that fetch rather
-    // than restarting it. This call matters when the counts stay put — a first
-    // `-u` push, a force-push — and only the remote-tracking ref moved.
-    if (success) {
-      void invalidateGitQueriesForFeature(featureId, GIT_HISTORY_INVALIDATION_PREFIXES, {
-        cancelRefetch: false,
-      });
+    if (!previous.byFeature[featureId] && previous.hydrationEpoch[featureId] != null) {
+      clearGitCheckoutQueries(queryClient, featureId);
     }
+    previous.setStatus(snapshot, watcherError);
   }
+  const next = useGitStatusStore.getState();
+  const before = previous.healthByFeature[featureId];
+  const after = next.healthByFeature[featureId];
+  notifyGitStatusHealth(featureId, before, after);
+
+  const snapshot = next.byFeature[featureId];
+  const existing = previous.byFeature[featureId];
+  if (action !== "status" || !snapshot || next === previous) return;
+  const recovered =
+    (before?.statusError && !after?.statusError) || (before?.watcherError && !after?.watcherError);
+  const prefixes = recovered
+    ? GIT_STATUS_INVALIDATION_PREFIXES
+    : getGitInvalidationPrefixes(existing, snapshot);
+  if (prefixes.length > 0) scheduleGitInvalidation(featureId, prefixes);
 }
 
 function handlePrStatusEnvelope(payload: Record<string, unknown>): void {
   const snapshot = parsePrStatusSnapshot(payload);
   if (!snapshot) {
-    toast.error("Invalid pull request status update received.");
+    toast.error(
+      translateUi(
+        "workspace.git.wsGitStatusHandler.invalidPullRequestStatusUpdateReceived",
+        "Invalid pull request status update received.",
+      ),
+    );
     return;
   }
   const existing = usePrStatusStore.getState().byFeature[snapshot.feature_id];
@@ -201,7 +200,6 @@ function getGitInvalidationPrefixes(
   snapshot: GitStatusSnapshot,
 ): readonly string[] {
   if (!existing) return [];
-  if (existing.computed_at > snapshot.computed_at) return [];
   if (!gitStatusSnapshotsEqual(existing, snapshot)) {
     return historyMoved(existing, snapshot)
       ? GIT_STATUS_INVALIDATION_PREFIXES
@@ -292,23 +290,7 @@ function invalidateGitQueriesForFeature(
   prefixes: readonly string[],
   options?: { cancelRefetch: boolean },
 ): Promise<void> {
-  return queryClient.invalidateQueries(
-    {
-      predicate: (query) => {
-        const head = query.queryKey[0];
-        if (typeof head !== "string") return false;
-        if (!prefixes.some((prefix) => head.startsWith(prefix))) return false;
-        return queryParamsMatchFeature(query.queryKey[1], featureId);
-      },
-    },
-    options,
-  );
-}
-
-function queryParamsMatchFeature(params: unknown, featureId: number): boolean {
-  if (params == null || typeof params !== "object") return false;
-  if (!("feature_id" in params)) return false;
-  return params.feature_id === featureId;
+  return queryClient.invalidateQueries(gitQueryFilter(featureId, prefixes), options);
 }
 
 export function parseGitStatusSnapshot(payload: Record<string, unknown>): GitStatusSnapshot | null {

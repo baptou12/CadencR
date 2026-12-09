@@ -25,6 +25,11 @@ vi.mock("@/hooks/useIsMobile", () => ({
   useIsMobile: () => isMobileMock(),
 }));
 
+const showsKeyboardHintsMock = vi.fn(() => true);
+vi.mock("@/hooks/useShowsKeyboardHints", () => ({
+  useShowsKeyboardHints: () => showsKeyboardHintsMock(),
+}));
+
 interface HotkeyEntry {
   handler: (e: Partial<KeyboardEvent>) => void;
   options?: { enabled?: boolean };
@@ -193,6 +198,7 @@ describe("AgentPromptBar", () => {
     onSend.mockClear();
     onStop.mockClear();
     isMobileMock.mockReturnValue(false);
+    showsKeyboardHintsMock.mockReturnValue(true);
     hotkeyHandlers.clear();
   });
 
@@ -336,6 +342,18 @@ describe("AgentPromptBar", () => {
     );
     // One verb per key: no dash for the reader to parse.
     expect(screen.getByRole("textbox").getAttribute("placeholder")).not.toMatch(/[—–]/);
+  });
+
+  it("cites no keys under a finger but keeps the typed triggers (an iPad in landscape)", () => {
+    showsKeyboardHintsMock.mockReturnValue(false);
+    const { rerender } = render(<AgentPromptBar onSend={onSend} onStop={onStop} status="agent" />);
+    expect(screen.getByRole("textbox")).toHaveAttribute("placeholder", "Steer the agent…");
+
+    rerender(<AgentPromptBar onSend={onSend} onStop={onStop} status="idle" />);
+    expect(screen.getByRole("textbox")).toHaveAttribute(
+      "placeholder",
+      "Message the agent — @ files, @@ conversations, / commands",
+    );
   });
 
   it("keeps steer available beside stop while running on mobile", async () => {
@@ -605,6 +623,36 @@ describe("AgentPromptBar", () => {
     expect(onOpenModelPicker).toHaveBeenCalledTimes(1); // still 1, not 2
     expect(onPermissionModeToggle).not.toHaveBeenCalled();
     expect(onToggleMaximize).not.toHaveBeenCalled();
+  });
+
+  it("Shift+Tab cycles the mode, but walks back from a control reached with Tab", () => {
+    const onPermissionModeToggle = vi.fn();
+    const preventDefault = vi.fn();
+    render(
+      <AgentPromptBar
+        onSend={onSend}
+        onStop={onStop}
+        status="idle"
+        onPermissionModeToggle={onPermissionModeToggle}
+      />,
+    );
+
+    callHotkey("Shift+Tab", { preventDefault });
+    expect(onPermissionModeToggle).toHaveBeenCalledTimes(1);
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+
+    const control = screen.getByRole("button", { name: "More composer actions" });
+    fireEvent.pointerDown(control);
+    control.focus();
+    callHotkey("Shift+Tab", { preventDefault });
+    expect(onPermissionModeToggle).toHaveBeenCalledTimes(2);
+
+    control.blur();
+    fireEvent.keyDown(window, { key: "Tab" });
+    control.focus();
+    callHotkey("Shift+Tab", { preventDefault });
+    expect(onPermissionModeToggle).toHaveBeenCalledTimes(2);
+    expect(preventDefault).toHaveBeenCalledTimes(2);
   });
 
   it("escape still works when agentTabActive is false (focus-gated, not tab-gated)", () => {

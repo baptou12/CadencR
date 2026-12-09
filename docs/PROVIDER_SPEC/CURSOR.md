@@ -73,8 +73,10 @@ behavior lives in the connector:
 - **Auto Review preflight.** Cursor's ACP bootstrap does not yet honor
   `--auto-review`, so the connector answers `allow_once` for a plain shell
   allowlist miss. A request that carries a stronger reason (parser, sandbox,
-  blocklist, delete protection, hook, or team policy) stays interactive. MCP and
-  other non-shell gates also stay interactive.
+  blocklist, delete protection, hook, or team policy) stays interactive. The connector checks Cursor’s native MCP inventory when
+  opening or restoring a session. After Cursor confirms setup, Cadencr can
+  approve an eligible tool once. An unavailable inventory or a conflicting
+  server name leaves the request with Cursor’s normal permission flow.
 - **`cursor/*` extensions mapped to standard ACP:**
 
   | Cursor method           | What Cadencr receives                                                                                                                                      |
@@ -141,7 +143,7 @@ behavior lives in the connector:
 | 8   | Thinking level changes                   | 🟡     | Thought-level companions become standard ACP config options when Cursor exposes them for the selected model.                                                                                                        |
 | 9   | Model selection changes                  | ✅     | Pre-session discovery from `agent models`; live changes use the advertised config option values after companion folding.                                                                                            |
 | 10  | Permissions: yes / no / always / session | ✅     | Standard `session/request_permission`. The access chip and the remembered workspace default drive the connector's `access_mode` option, applied by restarting and restoring with `session/load`.                    |
-| 11  | MCP                                      | 🟡     | Runtime MCP servers pass through standard ACP session requests. Status stays `unknown`.                                                                                                                             |
+| 11  | MCP                                      | 🟡     | Runtime MCP servers pass through standard ACP session requests. The host reports connection status for its own attached servers.                                                                                    |
 | 12  | Plan approval                            | ✅     | `cursor/create_plan` becomes an `ExitPlanMode` permission request. The execution follow-up runs inside the same turn.                                                                                               |
 | 13  | Context usage                            | ❌     | Cursor ACP exposes no authoritative context occupancy. Nothing is guessed.                                                                                                                                          |
 | 14  | Compaction                               | ❌     | Cursor's ACP server has no compaction command, so the connector declares no `compactCommand` and the host offers no `/compact` action. Typing `/compress` sends it to Cursor as an ordinary prompt.                 |

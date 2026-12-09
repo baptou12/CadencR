@@ -108,7 +108,7 @@ Or [download the latest DMG / ZIP from GitHub Releases](https://github.com/merkr
 
 From a terminal, the [`cadencr` command](https://cadencr.com/docs/cli/) opens projects and files, adds projects, starts updates, and runs CadencR headless on a server for paired devices (`cadencr serve`). Install it from **Settings → General → Command line**.
 
-Linux x86-64 packages (AppImage, DEB, RPM) are an alpha, attached by hand to selected releases ([porting status](./docs/LINUX_PORTING_PLAN.md)); native Windows packages are planned. For source builds, follow the [Linux setup](./docs/LINUX_SETUP.md) or [Windows / WSL setup](./docs/WINDOWS_WSL_SETUP.md).
+Linux x86-64 packages (AppImage, DEB, RPM) are an alpha, published by hand as `vX.Y.Z-linux-alpha` prereleases ([porting status](./docs/LINUX_PORTING_PLAN.md)); native Windows packages are planned. For source builds, follow the [Linux setup](./docs/LINUX_SETUP.md) or [Windows / WSL setup](./docs/WINDOWS_WSL_SETUP.md).
 
 > CadencR is early `0.x` software, with fast iteration and frequent updates. [Report a bug](https://github.com/merkr-software/CadencR/issues/new/choose) or [join the discussion](https://github.com/merkr-software/CadencR/discussions).
 
@@ -120,14 +120,14 @@ Use the latest code or contribute to the product.
 
 | Dependency          | Setup                                                                                                        |
 | ------------------- | ------------------------------------------------------------------------------------------------------------ |
-| **Node.js 22.19.0** | Pinned in `.nvmrc`; supported range `>=22.19.0 <23.0.0`. Run `nvm use`, or configure fnm to use the file.    |
+| **Node.js 22.23.5** | Pinned in `.nvmrc`; supported range `>=22.23.5 <23.0.0`. Run `nvm use`, or configure fnm to use the file.    |
 | **pnpm**            | Run `corepack enable`; `package.json` pins the version.                                                      |
 | **Rust**            | Install with [rustup](https://rustup.rs/). `rust-toolchain.toml` selects the toolchain, rustfmt, and clippy. |
 | **watchexec**       | `pnpm dev` uses it to restart the service: `brew install watchexec`. `cargo-watch` is a fallback.            |
-| **Python 3.11+**    | The root script tests (run by the pre-commit hook) need it as `python3`; macOS's `/usr/bin/python3` is 3.9.  |
+| **Python 3.11+**    | The root script tests need it. The hooks find it on PATH or in Homebrew, pyenv, uv or `/usr` themselves.     |
 | **An agent CLI**    | Install and authenticate at least one supported agent.                                                       |
 
-Using Nix? `nix develop` supplies Node 22, Python 3, rustup, watchexec, and native libraries; Corepack supplies pnpm.
+Using Nix? `nix develop` supplies the Node.js version pinned in `.nvmrc`, Python 3, rustup, watchexec, and native libraries. Corepack supplies pnpm.
 
 #### Setup
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactElement, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type ReactElement, type RefObject } from "react";
 import { EditorFuzzyShortcut } from "@/components/editor/EditorFuzzyShortcut";
 import {
   OpenDiffInEditorProvider,
@@ -6,6 +6,7 @@ import {
 } from "@/components/diff/OpenDiffInEditorContext";
 import { LinkRoutingProvider } from "@/components/links/LinkRoutingProvider";
 import { FeatureContentSearchShortcut } from "@/components/FeatureContentSearchShortcut";
+import { FeatureGitStatusSync } from "@/components/FeatureGitStatusSync";
 import { FeatureTopBar } from "@/components/FeatureTopBar";
 import { FeatureLayoutProvider } from "@/components/feature-layout/FeatureLayoutContext";
 import { FeatureLayoutShell } from "@/components/feature-layout/FeatureLayoutShell";
@@ -105,6 +106,7 @@ function useRequestedTabFocus({
 interface SessionFeatureViewProps {
   props: WebSocketSessionFeatureBlockProps & { layoutFeatureId: number };
   data: ReturnType<typeof useSessionFeatureData>;
+  gitMetadataEnabled: boolean;
   refs: ReturnType<typeof useSessionRefs>;
   tabs: ReturnType<typeof useFeatureBlockTabs>;
   sectionRef: RefObject<HTMLElement | null>;
@@ -117,6 +119,7 @@ interface SessionFeatureViewProps {
 function SessionFeatureView({
   props,
   data,
+  gitMetadataEnabled,
   refs,
   tabs,
   sectionRef,
@@ -133,6 +136,16 @@ function SessionFeatureView({
     hotkeysEnabled = true,
     onActivate,
   } = props;
+  const { terminal, editor } = refs;
+  // Stable, so the memo'd tab strip and phone tab bar skip stream re-renders.
+  const activateTerminal = useCallback(
+    () => requestAnimationFrame(() => terminal.current?.activate()),
+    [terminal],
+  );
+  const activateEditor = useCallback(
+    () => requestAnimationFrame(() => editor.current?.focusActiveEditor()),
+    [editor],
+  );
   return (
     <LinkRoutingProvider scopeId={featureId}>
       <OpenDiffInEditorProvider onOpenFileInEditor={openDiffFileInEditor}>
@@ -149,6 +162,7 @@ function SessionFeatureView({
           onDrop={agentDropZone.onDrop}
           className="group/agent-section flex h-full min-h-0 flex-col outline-none"
         >
+          <FeatureGitStatusSync featureId={featureId} enabled={gitMetadataEnabled} />
           {!embedded && (
             <FeatureContentSearchShortcut
               featureId={featureId}
@@ -182,17 +196,16 @@ function SessionFeatureView({
             splitsEnabled={splitsEnabled}
             hotkeysEnabled={hotkeysEnabled}
             mountInactiveTabs={false}
+            // Splits are off only in the phone layout and in embedded cards:
+            // the phone's conversation tabs sit in a bottom bar.
+            tabPlacement={!embedded && !splitsEnabled ? "bottom" : "top"}
             rootStripActions={
               splitsEnabled && pluginTabsAvailable() ? (
                 <PluginTabAddMenu featureId={layoutFeatureId} projectId={projectId} />
               ) : undefined
             }
-            onTerminalActivate={() =>
-              requestAnimationFrame(() => refs.terminal.current?.activate())
-            }
-            onEditorActivate={() =>
-              requestAnimationFrame(() => refs.editor.current?.focusActiveEditor())
-            }
+            onTerminalActivate={activateTerminal}
+            onEditorActivate={activateEditor}
           />
         </section>
       </OpenDiffInEditorProvider>
@@ -217,16 +230,8 @@ export function WebSocketSessionFeatureBlock(
 function WebSocketSessionFeatureBody(
   props: WebSocketSessionFeatureBlockProps & { layoutFeatureId: number },
 ): ReactElement {
-  const {
-    sessionId,
-    cwd,
-    featureId,
-    projectId,
-    layoutFeatureId,
-    embedded = false,
-    hotkeysEnabled = true,
-    requestedFocusTab,
-  } = props;
+  const { sessionId, cwd, featureId, projectId, layoutFeatureId } = props;
+  const { embedded = false, hotkeysEnabled = true, requestedFocusTab } = props;
   const isMobile = useIsMobile();
   const splitsEnabled = !embedded && !isMobile;
   // Primitive slices only: the whole layout state changes on every pane focus
@@ -238,13 +243,16 @@ function WebSocketSessionFeatureBody(
   const requestedFocusPending = useRequestedFeatureFocus(layoutFeatureId, requestedFocusTab);
   const readiness = useNonAgentTabReadiness({
     embedded,
+    featureId,
     focusedTabId,
     requestedFocusTab,
+    requestedFocusPending,
     sessionId,
   });
 
+  const gitMetadataEnabled = readiness.workEnabled && (!embedded || gitVisible);
   const data = useSessionFeatureData(sessionId, cwd, featureId, projectId, {
-    gitMetadataEnabled: readiness.workEnabled && (!embedded || gitVisible),
+    gitMetadataEnabled,
     projectLookupEnabled: readiness.workEnabled,
   });
   const controls = useSessionControls(sessionId, featureId, projectId, data.effectiveCwd, {
@@ -299,16 +307,19 @@ function WebSocketSessionFeatureBody(
     refs,
     agentVisible,
     tabReady: readiness.tabReady,
+    pluginTabsReady: readiness.workEnabled,
     hotkeysEnabled,
     sendFromGitTab,
     openAgentFileInEditor,
     pluginTabsEnabled: !embedded,
+    openingPreview: !embedded,
   });
 
   return (
     <SessionFeatureView
       props={props}
       data={data}
+      gitMetadataEnabled={gitMetadataEnabled}
       refs={refs}
       tabs={tabs}
       sectionRef={sectionRef}

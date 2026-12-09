@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useMemo,
   useState,
@@ -32,7 +33,7 @@ export interface SidebarRowActions extends Pick<FeatureRowMutations, "togglePin"
 
 const SidebarRowActionsContext = createContext<SidebarRowActions | null>(null);
 
-/** Null outside the sidebar: such rows offer no context menu. */
+/** Null outside a provider (the sidebar, the phone inbox): such rows offer no menu or swipe actions. */
 export function useSidebarRowActions(): SidebarRowActions | null {
   return useContext(SidebarRowActionsContext);
 }
@@ -42,8 +43,9 @@ const NO_WORKTREES: FeatureWorktreeInfo[] = [];
 
 /**
  * The actions of the rows above the project list and of the cross-project
- * lists (Pinned, For me, In progress, Recent, lenses, views), with the one
- * archive dialog they share. A project's own rows keep theirs in its section.
+ * lists (Pinned, For me, In progress, Recent, lenses, views), and of the
+ * phone inbox's cards, with the one archive dialog they share. A project's own
+ * rows keep theirs in its section.
  */
 export function SidebarRowActionsProvider({ children }: { children: ReactNode }): ReactElement {
   const [confirmFeature, setConfirmFeature] = useState<Feature | null>(null);
@@ -54,6 +56,7 @@ export function SidebarRowActionsProvider({ children }: { children: ReactNode })
     () => ({ togglePin, archiveOrDelete: setConfirmFeature, unarchive, closeActivity }),
     [closeActivity, togglePin, unarchive],
   );
+  const closeConfirmation = useCallback(() => setConfirmFeature(null), []);
   return (
     <SidebarRowActionsContext.Provider value={actions}>
       {children}
@@ -61,7 +64,7 @@ export function SidebarRowActionsProvider({ children }: { children: ReactNode })
         projectId={confirmFeature?.project_id ?? 0}
         confirmFeatureId={confirmFeature?.id ?? null}
         confirmation={confirmation}
-        onClose={() => setConfirmFeature(null)}
+        onClose={closeConfirmation}
         onArchive={archiveFeature}
         onDelete={mutations.deleteFeature}
       />
@@ -79,7 +82,7 @@ function useCrossProjectFeatureActions(feature: Feature | null) {
   const projectId = feature?.project_id ?? 0;
   const enabled = feature !== null;
   const { data: projectFeatures = NO_FEATURES } = useListFeatures(
-    { project_id: projectId, include_archived: true },
+    { project_id: projectId, include_archived: false },
     { query: { enabled } },
   );
   const { data: worktrees = NO_WORKTREES } = useListFeatureWorktrees(
@@ -105,6 +108,10 @@ function useCrossProjectFeatureActions(feature: Feature | null) {
     activeFeatures,
     projectId: feature?.project_id ?? null,
   });
-  const mutations = useFeatureRowMutations({ activeFeatureId, activeFeatures, projectId });
+  const mutations = useFeatureRowMutations({
+    activeFeatureId,
+    activeFeatures,
+    projectId: feature?.project_id ?? null,
+  });
   return { confirmation, archiveFeature, mutations };
 }

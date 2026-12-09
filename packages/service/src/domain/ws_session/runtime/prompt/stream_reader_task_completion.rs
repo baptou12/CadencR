@@ -3,9 +3,7 @@ use crate::domain::telemetry::{
     turn_completed,
 };
 use crate::domain::ws_session::protocol::WsSessionEvent;
-use std::path::PathBuf;
 
-use anyhow::Result;
 use axum::extract::ws::Message;
 use tracing::{error, info};
 
@@ -14,14 +12,17 @@ use crate::domain::session_status::AgentStatus;
 use crate::domain::ws_session::persistence::{
     raw_event_with_agent_message_id, PersistedEventRef, WsSessionPersistence,
 };
-use crate::domain::ws_session::protocol::{
-    SessionEndedPayload, SessionErrorPayload, SessionMessagePayload, WsEnvelope,
-};
+use crate::domain::ws_session::protocol::{SessionEndedPayload, SessionErrorPayload, WsEnvelope};
 
+use super::stream_diagnostics::append_diagnostics_note;
 use super::stream_reader_task::{StreamReaderState, StreamReaderTask};
 
 impl StreamReaderTask {
-    async fn record_turn_outcome(&self, state: &StreamReaderState, outcome: TurnOutcome) {
+    pub(super) async fn record_turn_outcome(
+        &self,
+        state: &StreamReaderState,
+        outcome: TurnOutcome,
+    ) {
         let stopped = matches!(outcome, TurnOutcome::Interrupted);
         self.settle_followups(stopped, false).await;
         turn_completed(TurnSummary::new(
@@ -41,9 +42,8 @@ impl StreamReaderTask {
         interrupted_generation: Option<u64>,
     ) -> Option<WsEnvelope> {
         if runtime_event.is_result() {
-            let failed = runtime_event.result_error().is_some();
             return self
-                .result_envelope(state, interrupted_generation, failed)
+                .result_envelope(state, interrupted_generation, runtime_event)
                 .await;
         }
         // Phase 3 migration seam: v1 index-based events are assigned stable
@@ -77,21 +77,14 @@ impl StreamReaderTask {
                 serde_json::Value::String(model.to_string()),
             );
         }
-        state.message_seq += 1;
-        Some(
-            WsEnvelope::session_event(&WsSessionEvent::Message(SessionMessagePayload {
-                blocks: vec![block],
-                seq: Some(state.message_seq),
-            }))
-            .expect("session event payload should serialize"),
-        )
+        Some(state.next_message_envelope(block))
     }
 
     async fn result_envelope(
         &self,
         state: &mut StreamReaderState,
         interrupted_generation: Option<u64>,
-        failed: bool,
+        event: &RuntimeEvent,
     ) -> Option<WsEnvelope> {
         state.canonical_projection.finish_turn();
         state.turn_state.mark_result();
@@ -111,14 +104,52 @@ impl StreamReaderTask {
         // resetting elapsed time to 0s. The resume turn's final `Result` arrives
         // with the set empty and ends the turn normally below.
         if interrupted_generation.is_none() && !state.live_background_agents.is_empty() {
-            self.record_running().await;
+            // A provider can explicitly acknowledge this prompt while reporting
+            // outstanding work. Its later autonomous completion owns no receipts.
+            if !event.is_detached_reply_end() && event.background_agent_signal().is_some() {
+                self.settle_prompt_result(state, event.result_error().is_some())
+                    .await;
+            }
+            self.record_turn_ended_with_background_work().await;
             return None;
         }
         if let Some(generation) = interrupted_generation {
-            return self.interrupted_result_envelope(state, generation).await;
+            return self
+                .interrupted_result_envelope(state, generation, event.is_detached_reply_end())
+                .await;
         }
 
         self.record_completed().await;
+        let failed = event.result_error().is_some();
+        if !event.is_detached_reply_end() {
+            self.settle_prompt_result(state, failed).await;
+        }
+        if let Some(gate) = self.gate_left_pending().await {
+            self.show_gate_left_pending(gate);
+        } else {
+            // A result reporting failure ends the turn as failed. A surfaced
+            // error alone does not: an unrecognized message or a retried
+            // provider error still lets the turn complete.
+            let status_tx = &self.session_status_tx;
+            if failed {
+                status_tx.broadcast_turn_failed(self.db_session_id, self.feature_id);
+                self.plan_provider_resume(state).await;
+            } else {
+                status_tx.broadcast(self.db_session_id, self.feature_id, AgentStatus::Idle, None);
+            }
+        }
+        Some(
+            WsEnvelope::session_event(&WsSessionEvent::Ended(SessionEndedPayload {
+                reason: "turn_complete".into(),
+                received_prompt_message_uuids: std::mem::take(
+                    &mut state.received_prompt_message_uuids,
+                ),
+            }))
+            .expect("session event payload should serialize"),
+        )
+    }
+
+    async fn settle_prompt_result(&self, state: &StreamReaderState, failed: bool) {
         self.record_turn_outcome(
             state,
             if failed {
@@ -137,42 +168,34 @@ impl StreamReaderTask {
         {
             error!(self.db_session_id, error = %error, "failed to resolve pending prompt receipts at turn end");
         }
-        if let Some(gate) = self.gate_left_pending().await {
-            self.show_gate_left_pending(gate);
-        } else {
-            // A result reporting failure ends the turn as failed. A surfaced
-            // error alone does not: an unrecognized message or a retried
-            // provider error still lets the turn complete.
-            let status_tx = &self.session_status_tx;
-            if failed {
-                status_tx.broadcast_turn_failed(self.db_session_id, self.feature_id);
-            } else {
-                status_tx.broadcast(self.db_session_id, self.feature_id, AgentStatus::Idle, None);
-            }
-        }
-        Some(
-            WsEnvelope::session_event(&WsSessionEvent::Ended(SessionEndedPayload {
-                reason: "turn_complete".into(),
-                received_prompt_message_uuids: std::mem::take(
-                    &mut state.received_prompt_message_uuids,
-                ),
-            }))
-            .expect("session event payload should serialize"),
-        )
     }
 
     async fn interrupted_result_envelope(
         &self,
         state: &mut StreamReaderState,
         interrupted_generation: u64,
+        detached_reply: bool,
     ) -> Option<WsEnvelope> {
+        // Detached results already hold this lock across their dispatch.
+        let _generation_guard = if detached_reply {
+            None
+        } else {
+            Some(
+                self.app_state
+                    .active_turns
+                    .lock_turn_generation(self.db_session_id)
+                    .await,
+            )
+        };
         if !self
             .app_state
             .active_turns
             .is_current_generation(self.db_session_id, interrupted_generation)
             .await
         {
-            self.settle_followups(true, true).await;
+            if !detached_reply {
+                self.settle_followups(true, true).await;
+            }
             info!(
                 self.db_session_id,
                 interrupted_generation,
@@ -181,12 +204,21 @@ impl StreamReaderTask {
             return None;
         }
         self.record_completed().await;
-        self.record_turn_outcome(state, TurnOutcome::Interrupted)
-            .await;
+        if !detached_reply {
+            self.record_turn_outcome(state, TurnOutcome::Interrupted)
+                .await;
+        }
         // Both ways a stopped turn ends (its runtime's interrupted result, or
         // the runtime closing mid-interrupt) pass here exactly once.
-        WsSessionPersistence::persist_turn_interrupted_static(&self.write_pool, self.db_session_id)
-            .await;
+        self.check_write(
+            crate::domain::restart_continuations::write_stop_marker(
+                &self.write_pool,
+                self.db_session_id,
+            )
+            .await,
+            "the interruption marker",
+        )
+        .await;
         if let Some(gate) = self.gate_left_pending().await {
             self.show_gate_left_pending(gate);
         } else {
@@ -295,8 +327,7 @@ impl StreamReaderTask {
             ..Default::default()
         }))
         .expect("session event payload should serialize");
-        let _ = self
-            .send_and_mirror(Message::Text(String::from(err_env).into()))
+        self.publish(Message::Text(String::from(err_env).into()))
             .await;
     }
 
@@ -339,13 +370,13 @@ impl StreamReaderTask {
             interrupted_generation, "agent turn stopped intentionally"
         );
         if let Some(end_env) = self
-            .interrupted_result_envelope(state, interrupted_generation)
+            .interrupted_result_envelope(state, interrupted_generation, false)
             .await
         {
-            let _ = self
-                .send_and_mirror(Message::Text(String::from(end_env).into()))
+            self.publish(Message::Text(String::from(end_env).into()))
                 .await;
         }
+        self.after_stopped_turn(interrupted_generation).await;
     }
 
     pub(in crate::domain::ws_session) async fn send_stream_closed(
@@ -358,21 +389,7 @@ impl StreamReaderTask {
             received_prompt_message_uuids: std::mem::take(&mut state.received_prompt_message_uuids),
         }))
         .expect("session event payload should serialize");
-        let _ = self
-            .send_and_mirror(Message::Text(String::from(end_env).into()))
+        self.publish(Message::Text(String::from(end_env).into()))
             .await;
-    }
-}
-
-/// Append a pointer to the saved diagnostics dump — or a note that saving it
-/// failed — to a session error `message`. A failed dump must never hide the
-/// underlying agent error, but it is still surfaced (never swallowed).
-fn append_diagnostics_note(message: &mut String, db_session_id: i64, dump: Result<PathBuf>) {
-    match dump {
-        Ok(path) => message.push_str(&format!("\n\nDiagnostics saved to: {}", path.display())),
-        Err(err) => {
-            error!(db_session_id, error = %err, "failed to save diagnostics dump");
-            message.push_str("\n\n(Failed to save stream diagnostics to disk.)");
-        }
     }
 }

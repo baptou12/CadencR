@@ -1,4 +1,13 @@
-import { memo, useMemo, useState, type ReactElement } from "react";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import {
+  createContext,
+  memo,
+  useContext,
+  useMemo,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { SearchIcon } from "lucide-react";
 import { Virtuoso } from "react-virtuoso";
 import { Badge } from "@/components/ui/badge";
@@ -8,12 +17,40 @@ import type { McpServerStatus } from "@/stores/ws-session-types";
 
 interface McpServersRowProps {
   servers: McpServerStatus[] | null;
+  /** Why the runtime could not report its servers; the list is then unknown. */
+  error?: string | null;
+}
+
+interface McpServersReport {
+  servers: McpServerStatus[] | null;
+  error: string | null;
+}
+const McpServersContext = createContext<McpServersReport>({ servers: null, error: null });
+
+/** The session's MCP servers, for the session info panel rendered deep below. */
+export function SessionInfoMcpServersProvider({
+  mcpServers,
+  error = null,
+  children,
+}: {
+  mcpServers: McpServerStatus[] | null;
+  /** Why the runtime could not report its MCP servers. */
+  error?: string | null;
+  children: ReactNode;
+}): ReactElement {
+  const report = useMemo(() => ({ servers: mcpServers, error }), [mcpServers, error]);
+  return <McpServersContext.Provider value={report}>{children}</McpServersContext.Provider>;
+}
+
+export function useMcpServersReport(): McpServersReport {
+  return useContext(McpServersContext);
 }
 
 const MCP_SERVER_ROW_HEIGHT = 32;
 const MCP_SERVER_LIST_MAX_HEIGHT = 160;
 
-export function McpServersRow({ servers }: McpServersRowProps): ReactElement {
+export function McpServersRow({ servers, error = null }: McpServersRowProps): ReactElement {
+  const { t } = useUiTranslation();
   const [query, setQuery] = useState("");
   const filteredServers = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -24,12 +61,23 @@ export function McpServersRow({ servers }: McpServersRowProps): ReactElement {
 
   return (
     <div className="flex min-h-0 flex-col gap-1.5 overflow-hidden">
-      <div className="shrink-0 text-[11px] font-medium text-muted-foreground">MCP servers</div>
-      {servers === null && (
-        <p className="text-[11px] text-muted-foreground">MCPs not reported yet</p>
+      <div className="shrink-0 text-[11px] font-medium text-muted-foreground">
+        {t("conversation.stream.mcpServersRow.mcpServers", "MCP servers")}
+      </div>
+      {error !== null && (
+        <p role="alert" className="text-[11px] text-destructive">
+          {error}
+        </p>
       )}
-      {servers !== null && servers.length === 0 && (
-        <p className="text-[11px] text-muted-foreground">No MCP servers reported</p>
+      {error === null && servers === null && (
+        <p className="text-[11px] text-muted-foreground">
+          {t("conversation.stream.mcpServersRow.mcPsNotReportedYet", "MCPs not reported yet")}
+        </p>
+      )}
+      {error === null && servers !== null && servers.length === 0 && (
+        <p className="text-[11px] text-muted-foreground">
+          {t("conversation.stream.mcpServersRow.noMcpServersReported", "No MCP servers reported")}
+        </p>
       )}
       {servers !== null && servers.length > 0 && (
         <>
@@ -38,8 +86,14 @@ export function McpServersRow({ servers }: McpServersRowProps): ReactElement {
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search MCP servers…"
-              aria-label="Search MCP servers"
+              placeholder={t(
+                "conversation.stream.mcpServersRow.searchMcpServersPlaceholder",
+                "Search MCP servers…",
+              )}
+              aria-label={t(
+                "conversation.stream.mcpServersRow.searchMcpServers",
+                "Search MCP servers",
+              )}
               className="h-8 pl-8 text-xs"
             />
           </div>
@@ -47,7 +101,11 @@ export function McpServersRow({ servers }: McpServersRowProps): ReactElement {
             <McpServerList servers={filteredServers} />
           ) : (
             <p className="text-[11px] text-muted-foreground">
-              No MCP servers match “{query.trim()}”.
+              {t(
+                "conversation.stream.mcpServersRow.noMatches",
+                "No MCP servers match “{{query}}”.",
+                { query: query.trim() },
+              )}
             </p>
           )}
         </>
@@ -57,11 +115,12 @@ export function McpServersRow({ servers }: McpServersRowProps): ReactElement {
 }
 
 function McpServerList({ servers }: { servers: McpServerStatus[] }): ReactElement {
+  const { t } = useUiTranslation();
   const height = Math.min(servers.length * MCP_SERVER_ROW_HEIGHT, MCP_SERVER_LIST_MAX_HEIGHT);
   return (
     <div
       role="list"
-      aria-label="MCP servers"
+      aria-label={t("conversation.stream.mcpServersRow.mcpServers", "MCP servers")}
       className="min-h-0 max-h-40 shrink overflow-hidden"
       style={{ height }}
     >

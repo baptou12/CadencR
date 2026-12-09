@@ -3,6 +3,7 @@
 
 mod audience;
 mod configuration;
+mod git_subcommand;
 pub mod models;
 mod payload;
 mod preferences;
@@ -17,6 +18,8 @@ use models::{
     TelemetryPreferences, TurnOutcome, TurnSummary,
 };
 use runtime::{Event, Telemetry};
+
+pub use git_subcommand::GitSubcommand;
 
 static TELEMETRY: OnceLock<Arc<Telemetry>> = OnceLock::new();
 static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -56,8 +59,8 @@ pub fn source_frame(location: &std::panic::Location<'_>) -> Option<DiagnosticFra
 pub fn snapshot() -> Result<TelemetryPreferences, AppError> {
     TELEMETRY
         .get()
-        .map(|runtime| runtime.snapshot())
-        .ok_or_else(|| AppError::ServiceUnavailable("Telemetry is not initialized".into()))
+        .ok_or_else(|| AppError::ServiceUnavailable("Telemetry is not initialized".into()))?
+        .snapshot()
 }
 
 pub async fn update(
@@ -76,7 +79,7 @@ pub async fn update(
     runtime.clear();
     result?;
     runtime.session_started();
-    Ok(runtime.snapshot())
+    runtime.snapshot()
 }
 
 /// Called only after local desktop authentication; service/MCP startup is not activity.
@@ -98,6 +101,7 @@ pub fn diagnostic(category: DiagnosticCategory, frames: Vec<DiagnosticFrame>) {
         category,
         frames,
         build_id: None,
+        tag: None,
     });
 }
 
@@ -125,7 +129,10 @@ pub async fn turn_completed(summary: TurnSummary) {
     let Some(runtime) = TELEMETRY.get() else {
         return;
     };
-    let snapshot = runtime.snapshot();
+    let Ok(snapshot) = runtime.snapshot() else {
+        // An unreadable preference cannot authorize telemetry delivery.
+        return;
+    };
     if snapshot.decision_version.is_none_or(|version| version < 1)
         || !snapshot.usage_enabled
         || !snapshot.usage_configured

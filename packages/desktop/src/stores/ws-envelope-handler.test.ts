@@ -1,8 +1,11 @@
 import { SessionTransportRegistry } from "./ws-session-transport";
 import { describe, expect, it, vi } from "vitest";
+import { AxiosError } from "axios";
 import { toast } from "sonner";
+import * as api from "@/api/generated";
 
 import type { AgentBlockData } from "@/types/agent-block";
+import { handleMessageBatch } from "./ws-message-envelope-handler";
 import { handleEnvelope, type StoreAccessors } from "./ws-envelope-handler";
 import { createSessionEntry, type SessionEntry, type WsSessionStore } from "./ws-session-types";
 import { transitionTurn } from "./ws-turn-lifecycle";
@@ -110,6 +113,63 @@ describe("handleEnvelope turn_complete", () => {
     );
     warnSpy.mockRestore();
   });
+
+  it.each([
+    {
+      name: "reports a network error on the open socket",
+      socketOpen: true,
+      failure: new AxiosError("Network Error", "ERR_NETWORK"),
+      reported: "Network Error",
+    },
+    {
+      name: "reports a service error once the socket is gone",
+      socketOpen: false,
+      failure: new AxiosError("Request failed with status code 500", "ERR_BAD_RESPONSE"),
+      reported: "Request failed with status code 500",
+    },
+    {
+      name: "leaves a network error once the socket is gone to the next turn end",
+      socketOpen: false,
+      failure: new AxiosError("Network Error", "ERR_NETWORK"),
+      reported: null,
+    },
+  ])(
+    "$name when the post-turn repair fails, and keeps the repair armed",
+    async ({ socketOpen, failure, reported }) => {
+      vi.mocked(toast.error).mockClear();
+      const read = vi.spyOn(api, "getFeatureAgentState").mockRejectedValue(failure);
+      try {
+        const session = { ...createSessionEntry(), featureId: 42, sessionDbId: 7 };
+        session.lifecycle = transitionTurn(session.lifecycle, { type: "prompt_sent" });
+        session.streamingState.tailRepairNeeded = true;
+        const ctx = createTestContext(session);
+        ctx.transport.ensure("s1").conn = {
+          isOpen: () => socketOpen,
+          isConnecting: () => false,
+          send: vi.fn(() => true),
+          sendJson: vi.fn(() => true),
+          close: vi.fn(),
+        };
+
+        handleEnvelope(ctx, "s1", { domain: "session", action: "turn_complete", payload: {} });
+        await vi.waitFor(() =>
+          expect(ctx.getSession("s1").streamingState.tailRepairNeeded).toBe(true),
+        );
+
+        expect(read).toHaveBeenCalledWith(42, { session: 7 });
+        if (reported === null) {
+          expect(toast.error).not.toHaveBeenCalled();
+        } else {
+          expect(toast.error).toHaveBeenCalledWith("Could not refresh this conversation", {
+            id: "tail-repair:s1",
+            description: reported,
+          });
+        }
+      } finally {
+        read.mockRestore();
+      }
+    },
+  );
 });
 
 describe("handleEnvelope RATE_LIMITED", () => {
@@ -163,6 +223,129 @@ describe("handleEnvelope canonical user_message", () => {
     expect(last?.content).toBe("hello from another device");
     expect(last?.id).toBe("msg-42");
     expect(last?.messageUuid).toBe("a48cc11a-8a72-47f7-8577-d5c533d7909c");
+  });
+
+  it.each([false, true])(
+    "keeps concurrent prompts in database order with late initialization %s",
+    (lateInit) => {
+      const ctx = createTestContext(createSessionEntry());
+      const initialized = {
+        domain: "session",
+        action: "initialized",
+        payload: { supports_prompt_receipts: true, prompt_receipts_at_submission: true },
+      };
+      const uuid = crypto.randomUUID();
+      if (!lateInit) handleEnvelope(ctx, "s1", initialized);
+      handleEnvelope(ctx, "s1", {
+        domain: "session",
+        action: "user_message",
+        payload: {
+          message_id: 12,
+          message_uuid: uuid,
+          text: "steer now",
+          created_at: "2026-11-22T21:00:00Z",
+          prompt_delivery_state: "pending_agent",
+        },
+      });
+      handleMessageBatch(ctx, "s1", [
+        {
+          blocks: [
+            {
+              type: "stream_event",
+              agent_message_id: 13,
+              session_id: "s1",
+              event: {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "text", text: "steered reply" },
+              },
+            },
+          ],
+        },
+      ]);
+      if (lateInit) {
+        expect(ctx.getSession("s1").rootBlocks.map((block) => block.id)).toEqual([
+          "msg-13",
+          "msg-12",
+        ]);
+        handleEnvelope(ctx, "s1", initialized);
+      }
+      expect(ctx.getSession("s1").rootBlocks.map((block) => block.id)).toEqual([
+        "msg-12",
+        "msg-13",
+      ]);
+      expect(ctx.getSession("s1").rootBlocks[0].promptDeliveryState).toBe("pending_agent");
+      handleEnvelope(ctx, "s1", {
+        domain: "session",
+        action: "prompt_received",
+        payload: { message_uuid: uuid, delivery_state: "received_agent" },
+      });
+      expect(ctx.getSession("s1").rootBlocks.map((block) => block.id)).toEqual([
+        "msg-12",
+        "msg-13",
+      ]);
+      expect(ctx.getSession("s1").rootBlocks[0].promptDeliveryState).toBe("received_agent");
+    },
+  );
+
+  it("applies negotiated prompt steering only to its bound session", () => {
+    const session = createSessionEntry();
+    session.sessionDbId = 42;
+    const ctx = createTestContext(session);
+    const announce = (id: string, value: unknown) =>
+      handleEnvelope(ctx, "s1", {
+        domain: "session",
+        action: "prompt_steering",
+        payload: { session_id: id, supported: value },
+      });
+    announce("43", true);
+    announce("42", "true");
+    expect(ctx.getSession("s1").supportsPromptReceipts).toBe(false);
+    announce("42", true);
+    expect(ctx.getSession("s1")).toMatchObject({
+      supportsPromptReceipts: true,
+      promptReceiptsAtSubmission: true,
+    });
+    const negotiated = ctx.getSession("s1");
+    announce("42", true);
+    expect(ctx.getSession("s1")).toBe(negotiated);
+    announce("42", false);
+    expect(ctx.getSession("s1")).toMatchObject({
+      supportsPromptReceipts: false,
+      promptReceiptsAtSubmission: false,
+    });
+  });
+
+  it("moves only pending messages when the live handshake changes their placement", () => {
+    const session = createSessionEntry();
+    session.sessionDbId = 42;
+    session.promptReceiptsAtSubmission = true;
+    const pending: AgentBlockData = {
+      id: "msg-2",
+      type: "user_message",
+      content: "pending",
+      promptDeliveryState: "pending_agent",
+    };
+    const received: AgentBlockData = {
+      id: "msg-3",
+      type: "user_message",
+      content: "received",
+      promptDeliveryState: "received_agent",
+    };
+    const answer: AgentBlockData = { id: "msg-4", type: "text", content: "answer" };
+    session.blocks = [pending, received, answer];
+    session.rootBlocks = session.blocks;
+    const ctx = createTestContext(session);
+    for (const supported of [false, true]) {
+      handleEnvelope(ctx, "s1", {
+        domain: "session",
+        action: "prompt_steering",
+        payload: { session_id: "42", supported },
+      });
+      const expected = supported ? [pending, received, answer] : [received, answer, pending];
+      expect(ctx.getSession("s1").blocks).toEqual(expected);
+      expect(ctx.getSession("s1").rootBlocks).toEqual(expected);
+    }
   });
 
   it("surfaces a malformed payload instead of silently losing the message", () => {
@@ -231,7 +414,7 @@ describe("handleEnvelope canonical user_message", () => {
 });
 
 describe("handleEnvelope cleared", () => {
-  it("resets prepend anchoring state when a clear divider starts a new turn history", () => {
+  it("keeps the prepend offset: the rows above the clear divider stay", () => {
     const session = createSessionEntry();
     session.blocks = [{ id: "old", type: "text", content: "old content" }];
     session.rootBlocks = session.blocks;
@@ -245,7 +428,7 @@ describe("handleEnvelope cleared", () => {
     });
 
     const updated = ctx.getSession("s1");
-    expect(updated.historyPrependDisplayOffset).toBe(0);
+    expect(updated.historyPrependDisplayOffset).toBe(42);
     expect(updated.blocks.map((block) => block.type)).toEqual(["text", "clear_divider"]);
     expect(updated.rootBlocks.map((block) => block.type)).toEqual(["text", "clear_divider"]);
   });
@@ -534,7 +717,7 @@ describe("handleEnvelope workflow worktree events", () => {
     // The git-status subscription hook listens to this counter so it can
     // re-issue subscribe and force the backend to re-resolve `worktree_path`
     // once the worktree exists. Drives both feature-view and ws-session.
-    useGitStatusStore.setState({ byFeature: {}, errorByFeature: {}, watcherEpoch: {} });
+    useGitStatusStore.setState(useGitStatusStore.getInitialState());
     const ctx = createTestContext(createSessionEntry());
 
     handleEnvelope(ctx, "s1", {
@@ -547,7 +730,7 @@ describe("handleEnvelope workflow worktree events", () => {
   });
 
   it("also bumps on worktree.ready (re-emit path on a fresh frontend session)", () => {
-    useGitStatusStore.setState({ byFeature: {}, errorByFeature: {}, watcherEpoch: { 42: 5 } });
+    useGitStatusStore.setState({ ...useGitStatusStore.getInitialState(), watcherEpoch: { 42: 5 } });
     const ctx = createTestContext(createSessionEntry());
 
     handleEnvelope(ctx, "s1", {
@@ -560,7 +743,7 @@ describe("handleEnvelope workflow worktree events", () => {
   });
 
   it("does not bump for unrelated workflow envelopes", () => {
-    useGitStatusStore.setState({ byFeature: {}, errorByFeature: {}, watcherEpoch: {} });
+    useGitStatusStore.setState(useGitStatusStore.getInitialState());
     const ctx = createTestContext(createSessionEntry());
 
     handleEnvelope(ctx, "s1", {
@@ -574,6 +757,34 @@ describe("handleEnvelope workflow worktree events", () => {
 });
 
 describe("handleEnvelope error handling", () => {
+  it.each(["SETTINGS_INVALID", "SETTINGS_READ_FAILED"])(
+    "reports %s for a new prompt without ending the earlier turn or failing its receipts",
+    (code) => {
+      const session = createSessionEntry();
+      session.lifecycle = transitionTurn(session.lifecycle, { type: "prompt_sent" });
+      session.blocks = [
+        {
+          id: "earlier-prompt",
+          type: "user_message",
+          content: "Already sent",
+          messageUuid: "a48cc11a-8a72-47f7-8577-d5c533d7909c",
+          promptDeliveryState: "pending_agent",
+        },
+      ];
+      const ctx = createTestContext(session);
+      handleEnvelope(ctx, "s1", {
+        domain: "session",
+        action: "error",
+        ref: "refused-prompt",
+        payload: { code, message: "Could not read settings.json" },
+      });
+
+      expect(ctx.getSession("s1").lifecycle).toEqual(session.lifecycle);
+      expect(ctx.getSession("s1").blocks[0].promptDeliveryState).toBe("pending_agent");
+      expect(ctx.getSession("s1").blocks.at(-1)?.content).toBe("Could not read settings.json");
+    },
+  );
+
   it("fails pending prompts even when the terminal error has no message text", () => {
     const session = createSessionEntry();
     session.blocks = [
@@ -691,6 +902,25 @@ describe("handleEnvelope error handling", () => {
       domain: "session",
       action: "error",
       payload: { code: "SESSION_STATE_NOT_SAVED", message },
+    });
+
+    expect(toast.error).toHaveBeenCalledWith(message);
+    const updated = ctx.getSession("s1");
+    expect(updated.lifecycle).toEqual({ phase: "active" });
+    expect(updated.blocks).toHaveLength(0);
+  });
+
+  it("routes SESSION_STATE_UNREADABLE to a toast without failing the running turn", () => {
+    vi.mocked(toast.error).mockClear();
+    const session = createSessionEntry();
+    session.lifecycle = { phase: "active" } as SessionEntry["lifecycle"];
+    const ctx = createTestContext(session);
+    const message = "Cadencr could not read this conversation's saved state (disk I/O error).";
+
+    handleEnvelope(ctx, "s1", {
+      domain: "session",
+      action: "error",
+      payload: { code: "SESSION_STATE_UNREADABLE", message },
     });
 
     expect(toast.error).toHaveBeenCalledWith(message);

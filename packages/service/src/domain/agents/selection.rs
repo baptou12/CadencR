@@ -1,9 +1,7 @@
 //! Single source of truth for a session's runtime `(provider, model)` pair.
 //!
 //! Both the HTTP settings surface and the WebSocket session lifecycle resolve
-//! through here, so the pair can never be assembled from two independently
-//! resolved halves. The returned model is always a member of the returned
-//! provider's catalog.
+//! here. The returned model belongs to the resolved provider's catalog.
 
 use std::path::Path;
 
@@ -11,12 +9,18 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use utoipa::ToSchema;
 
-use super::providers::{canonical_provider_or_error, provider_model_catalog_entry};
-use super::runtime::{model_setting_key, runtime_setting_key};
+use super::providers::{
+    canonical_provider_or_error, provider_catalog_entry_live_for_settings,
+    provider_model_catalog_entry, provider_registry, runtime_adapter,
+};
+use super::runtime::{model_setting_key, runtime_setting_key, ProviderCatalogEntry};
 use crate::domain::settings::{self, SettingOrigin};
 
+mod error;
+pub use error::SelectionError;
 mod last_used;
-pub use last_used::remember_session_selection;
+pub(crate) use last_used::PromptedSelection;
+pub use last_used::{remember_session_selection, resolve_selection};
 
 /// Where each half of the selection came from. `ProviderDefault` means no level
 /// set it and the provider's own default applies — the frontend renders that as
@@ -48,19 +52,7 @@ pub struct ResolvedSelection {
     pub model_origin: SelectionOrigin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SelectionError {
-    /// The provider resolved fine but exposes no usable model. Surfaced to the
-    /// user instead of inventing a plausible model id that would fail later at
-    /// session start with an opaque runtime error.
-    #[error("provider '{provider_id}' exposes no models; check that its CLI is installed and authenticated")]
-    NoModelAvailable { provider_id: String },
-}
-
-/// Cascade: feature override → workspace (the pair the user last prompted
-/// with, see [`remember_session_selection`]) → provider default. There is no
-/// project level: the last-used pair follows the user across projects.
-pub async fn resolve_selection(
+pub(crate) async fn resolve_configured_selection(
     read_pool: &SqlitePool,
     cwd: Option<&Path>,
     agent_type: &str,
@@ -68,7 +60,7 @@ pub async fn resolve_selection(
     profile: Option<&str>,
 ) -> Result<ResolvedSelection, SelectionError> {
     let (provider_id, provider_origin) =
-        resolve_provider(read_pool, agent_type, feature_id, cwd, profile).await;
+        resolve_provider(read_pool, agent_type, feature_id, cwd, profile).await?;
     let (model_id, model_origin) = resolve_model(
         read_pool,
         cwd,
@@ -95,14 +87,14 @@ async fn resolve_provider(
     feature_id: Option<i64>,
     cwd: Option<&Path>,
     profile: Option<&str>,
-) -> (String, SelectionOrigin) {
+) -> Result<(String, SelectionOrigin), SelectionError> {
     let key = runtime_setting_key(agent_type);
-    let stored = settings::resolve_setting_with_origin(read_pool, &key, feature_id, None).await;
+    let stored = settings::resolve_setting_with_origin(read_pool, &key, feature_id, None).await?;
 
-    match stored {
+    Ok(match stored {
         Some((raw, origin)) => match canonical_provider_or_error(&raw) {
             Ok(provider_id) => {
-                if provider_is_available(read_pool, cwd, profile, &provider_id).await {
+                if provider_is_available(read_pool, cwd, profile, &provider_id).await? {
                     (provider_id, origin.into())
                 } else {
                     // A stored provider whose CLI is missing would start a
@@ -113,7 +105,7 @@ async fn resolve_provider(
                         "stored provider is not available on this machine; falling back to the catalog default"
                     );
                     (
-                        available_default_provider(read_pool, cwd, profile).await,
+                        available_default_provider(read_pool, cwd, profile).await?,
                         SelectionOrigin::ProviderDefault,
                     )
                 }
@@ -125,16 +117,16 @@ async fn resolve_provider(
                     "stored provider is not a known provider; falling back to the default"
                 );
                 (
-                    available_default_provider(read_pool, cwd, profile).await,
+                    available_default_provider(read_pool, cwd, profile).await?,
                     SelectionOrigin::ProviderDefault,
                 )
             }
         },
         None => (
-            available_default_provider(read_pool, cwd, profile).await,
+            available_default_provider(read_pool, cwd, profile).await?,
             SelectionOrigin::ProviderDefault,
         ),
-    }
+    })
 }
 
 /// The default provider as the frontend sees it: the live catalog's default,
@@ -148,10 +140,16 @@ async fn available_default_provider(
     read_pool: &SqlitePool,
     cwd: Option<&Path>,
     profile: Option<&str>,
-) -> String {
-    crate::domain::agents::providers::provider_catalog_live_for_cwd(read_pool, cwd, profile)
-        .await
-        .default_provider
+) -> Result<String, SelectionError> {
+    let default = crate::domain::agents::providers::default_provider_id();
+    if provider_is_available(read_pool, cwd, profile, default).await? {
+        return Ok(default.to_string());
+    }
+    Ok(
+        crate::domain::agents::providers::provider_catalog_live_for_cwd(read_pool, cwd, profile)
+            .await
+            .default_provider,
+    )
 }
 
 /// Whether `provider_id`'s CLI is actually usable here. Probes that one
@@ -161,9 +159,9 @@ async fn provider_is_available(
     cwd: Option<&Path>,
     profile: Option<&str>,
     provider_id: &str,
-) -> bool {
+) -> Result<bool, SelectionError> {
     let Some(adapter) = super::providers::runtime_adapter(provider_id) else {
-        return false;
+        return Ok(false);
     };
     let entry = super::providers::provider_catalog_entry_live_for_settings(
         read_pool,
@@ -171,8 +169,9 @@ async fn provider_is_available(
         profile,
         adapter.as_adapter(),
     )
-    .await;
-    entry.status == crate::domain::agents::runtime::ProviderStatus::Available
+    .await
+    .map_err(|error| error.into_profile_error())?;
+    Ok(entry.status == crate::domain::agents::runtime::ProviderStatus::Available)
 }
 
 /// The invariant lives here: a stored model is only kept when it belongs to the
@@ -187,11 +186,11 @@ async fn resolve_model(
     profile: Option<&str>,
 ) -> Result<(String, SelectionOrigin), SelectionError> {
     let key = model_setting_key(agent_type);
-    let stored = settings::resolve_setting_with_origin(read_pool, &key, feature_id, None).await;
+    let stored = settings::resolve_setting_with_origin(read_pool, &key, feature_id, None).await?;
 
     if let Some((model_id, origin)) = stored {
         if provider_model_catalog_entry(read_pool, cwd, provider_id, Some(&model_id), profile)
-            .await
+            .await?
             .is_some()
         {
             return Ok((model_id, origin.into()));
@@ -203,12 +202,51 @@ async fn resolve_model(
         );
     }
 
+    if let Some(model_id) = light_default(read_pool, cwd, agent_type, provider_id, profile).await? {
+        return Ok((model_id, SelectionOrigin::ProviderDefault));
+    }
     provider_model_catalog_entry(read_pool, cwd, provider_id, None, profile)
-        .await
+        .await?
         .map(|model| (model.id, SelectionOrigin::ProviderDefault))
         .ok_or_else(|| SelectionError::NoModelAvailable {
             provider_id: provider_id.to_string(),
         })
+}
+
+/// Naming a session takes a few words, not the provider's strongest model:
+/// unless the user picked one, it runs on the provider's light model when the
+/// live catalog of that profile lists it (a gateway profile may not serve it).
+async fn light_default(
+    read_pool: &SqlitePool,
+    cwd: Option<&Path>,
+    agent_type: &str,
+    provider_id: &str,
+    profile: Option<&str>,
+) -> Result<Option<String>, SelectionError> {
+    if agent_type != "auto_name" {
+        return Ok(None);
+    }
+    let light_model = provider_registry()
+        .iter()
+        .find(|provider| provider.id() == provider_id)
+        .and_then(|provider| provider.metadata().light_model().map(str::to_string));
+    let (Some(light_model), Some(adapter)) = (light_model, runtime_adapter(provider_id)) else {
+        return Ok(None);
+    };
+    let catalog =
+        provider_catalog_entry_live_for_settings(read_pool, cwd, profile, adapter.as_adapter())
+            .await
+            .map_err(|error| error.into_profile_error())?;
+    Ok(listed(light_model, &catalog))
+}
+
+/// `model` when `catalog` lists it.
+fn listed(model: String, catalog: &ProviderCatalogEntry) -> Option<String> {
+    catalog
+        .models
+        .iter()
+        .any(|entry| entry.id == model)
+        .then_some(model)
 }
 
 #[cfg(test)]
@@ -217,7 +255,10 @@ mod tests {
 
     use crate::domain::agents::runtime::DEFAULT_PROVIDER;
 
-    use super::{resolve_provider, resolve_selection, SelectionOrigin};
+    use super::{
+        listed, provider_model_catalog_entry, resolve_model, resolve_provider, resolve_selection,
+        SelectionOrigin,
+    };
 
     /// Pool with a feature-level SQLite surface (features + feature_settings)
     /// and a projects table for project-file name resolution.
@@ -305,7 +346,9 @@ mod tests {
     async fn stored_provider_is_honored_only_when_its_cli_is_available() {
         let pool = pool_with_feature(None, Some("claude_code")).await;
 
-        let (provider_id, origin) = resolve_provider(&pool, "session", Some(7), None, None).await;
+        let (provider_id, origin) = resolve_provider(&pool, "session", Some(7), None, None)
+            .await
+            .unwrap();
 
         let catalog =
             crate::domain::agents::providers::provider_catalog_live_for_cwd(&pool, None, None)
@@ -341,7 +384,9 @@ mod tests {
     async fn unset_provider_falls_back_to_an_available_provider() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
 
-        let (provider_id, origin) = resolve_provider(&pool, "session", None, None, None).await;
+        let (provider_id, origin) = resolve_provider(&pool, "session", None, None, None)
+            .await
+            .unwrap();
 
         let catalog =
             crate::domain::agents::providers::provider_catalog_live_for_cwd(&pool, None, None)
@@ -367,6 +412,59 @@ mod tests {
         assert_eq!(selection.model_origin, SelectionOrigin::ProviderDefault);
     }
 
+    /// Naming takes the light model only from a catalog that lists it.
+    #[test]
+    fn the_light_model_counts_only_when_the_catalog_lists_it() {
+        let mut catalog = crate::domain::agents::runtime::ProviderCatalogEntry::unavailable(
+            "claude_code",
+            "Claude",
+            "probe failed",
+        );
+        assert_eq!(listed("haiku".to_string(), &catalog), None);
+
+        catalog.models = vec![
+            crate::domain::agents::runtime::ModelCatalogEntry::alias("opus", "Opus"),
+            crate::domain::agents::runtime::ModelCatalogEntry::alias("haiku", "Haiku"),
+        ];
+        assert_eq!(
+            listed("haiku".to_string(), &catalog).as_deref(),
+            Some("haiku")
+        );
+    }
+
+    /// A naming model the user picked wins over the light model, and a
+    /// session keeps the provider default.
+    #[tokio::test]
+    async fn a_picked_naming_model_wins_over_the_light_model() {
+        let pool = pool_with_feature(None, None).await;
+        sqlx::query(
+            "INSERT INTO feature_settings (feature_id, key, value) VALUES (7, ?, 'sonnet')",
+        )
+        .bind(crate::domain::agents::runtime::model_setting_key(
+            "auto_name",
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let naming = resolve_model(&pool, None, "auto_name", "claude_code", Some(7), None)
+            .await
+            .unwrap();
+        let session = resolve_model(&pool, None, "session", "claude_code", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(naming, ("sonnet".to_string(), SelectionOrigin::Feature));
+        let provider_default = provider_model_catalog_entry(&pool, None, "claude_code", None, None)
+            .await
+            .unwrap()
+            .expect("Claude default model");
+        assert_eq!(
+            session,
+            (provider_default.id, SelectionOrigin::ProviderDefault)
+        );
+    }
+
     #[tokio::test]
     async fn unknown_provider_id_falls_back_to_the_default_provider() {
         let pool = pool_with_feature(None, Some("not_a_provider")).await;
@@ -376,5 +474,36 @@ mod tests {
             .expect("resolvable");
 
         assert_eq!(selection.provider_id, DEFAULT_PROVIDER);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_default_profile_cannot_choose_another_provider() {
+        let pool = pool_with_feature(None, None).await;
+        crate::domain::settings_store::global_write_content(r#"{"claude_code_active_profile":[]}"#)
+            .await
+            .unwrap();
+        let error = resolve_selection(&pool, None, "session", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            crate::domain::settings_store::file::SETTINGS_INVALID
+        );
+    }
+
+    #[test]
+    fn an_unreadable_selection_answers_422_with_the_cause() {
+        use axum::response::IntoResponse;
+        let source = crate::error::AppError::coded(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            crate::domain::settings_store::file::SETTINGS_READ_FAILED,
+            "boom",
+        );
+        let error = crate::error::AppError::from(super::SelectionError::from(source));
+        assert!(error.to_string().contains("boom"), "{error}");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 }

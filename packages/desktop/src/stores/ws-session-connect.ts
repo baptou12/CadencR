@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import type { WsConnection } from "@/lib/ws-connection";
 import { getWsProtocols, getWsUrl } from "@/lib/ws-url";
 import {
@@ -16,7 +17,7 @@ import {
   WS_RECONNECTING_CODE,
 } from "./ws-session-types";
 import { isTurnActive, transitionTurn } from "./ws-turn-lifecycle";
-import { abandonInFlight } from "./ws-session-commands";
+import { abandonInFlight, expireQueuedCommands } from "./ws-session-commands";
 import { resyncMessagesOnReconnect } from "./ws-session-resync";
 import { handleSocketMessage, type SocketHandlerDeps } from "./ws-session-socket-handler";
 
@@ -73,15 +74,23 @@ function handleConnectionDrop(context: SessionConnectionContext, drop: SocketDro
   const alreadyReportedReconnect = session?.blocks.at(-1)?.errorCode === WS_RECONNECTING_CODE;
   const closedDerived =
     wasRunning && !alreadyReportedReconnect
-      ? appendErrorBlockPatch(session, "Connection lost while streaming. Reconnecting…", {
-          code: WS_RECONNECTING_CODE,
-          idPrefix: "ws-err-close",
-        })
+      ? appendErrorBlockPatch(
+          session,
+          translateUi(
+            "conversation.connection.interrupted",
+            "Connection lost while streaming. Reconnecting…",
+          ),
+          {
+            code: WS_RECONNECTING_CODE,
+            idPrefix: "ws-err-close",
+          },
+        )
       : { blocks: session?.blocks ?? [] };
   set(
     updateSession(get(), context.sessionId, {
       isConnected: false,
       isConnecting: false,
+      runtimeConfigReady: false,
       initRequestId: initRequestIdAfterDrop(session, transport.outboundQueue),
       // Session IDs are stable across transport hiccups; the reopen replays init.
       lifecycle: transitionTurn(session?.lifecycle ?? createSessionEntry().lifecycle, {
@@ -106,7 +115,7 @@ function createSessionConnection(context: SessionConnectionContext): WsConnectio
     key: context.reconnectKey,
     url: getWsUrl(),
     protocols: getWsProtocols(),
-    statusLabel: "Session WebSocket",
+    statusChannel: "session",
     // A replaced mobile socket can remain registered while its close is in
     // flight, so every callback verifies it still owns the shared store entry.
     isCurrent: (connection) => ctx.transport.get(sessionId)?.conn === connection,
@@ -122,6 +131,7 @@ function createSessionConnection(context: SessionConnectionContext): WsConnectio
     onMessage: (data) => handleSocketMessage(socketDeps, sessionId, data),
     onDrop: (drop) => handleConnectionDrop(context, drop),
     reconnect: () => ctx.get().connect(sessionId),
+    onRetriesExhausted: () => expireQueuedCommands(ctx, sessionId),
   });
 }
 
@@ -136,7 +146,12 @@ export function connectSession(deps: ConnectSessionDeps, sessionId: string): voi
 
   const entry = existing ?? createSessionEntry();
   const reconnectKey = sourceKey(sessionId);
-  registerSocketRetry(reconnectKey, () => forceReconnectSession(sessionId));
+  transport.reconnectKey = reconnectKey;
+  registerSocketRetry(
+    reconnectKey,
+    () => forceReconnectSession(sessionId),
+    () => expireQueuedCommands(ctx, sessionId),
+  );
   const context: SessionConnectionContext = { deps, sessionId, reconnectKey };
   transport.conn = createSessionConnection(context);
 

@@ -11,6 +11,7 @@
   ],
   "globalPassThroughEnv": [
     "RUSTC_WRAPPER",
+    "RUST_TEST_THREADS",
     "TMPDIR",
     "CADENCR_MANAGED_*",
     "CADENCR_REGISTRY_*",
@@ -59,6 +60,11 @@
     },
     "@cadencr/desktop#dev": {
       "dependsOn": ["^build", "@cadencr/service#build:debug"],
+      "cache": false,
+      "persistent": true
+    },
+    "@cadencr/landing#dev": {
+      "dependsOn": ["^build"],
       "cache": false,
       "persistent": true
     },

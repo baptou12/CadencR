@@ -8,10 +8,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use agent_client_protocol::schema::v1::CancelNotification;
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::domain::agents::acp::AcpClient;
@@ -26,8 +25,8 @@ use super::super::config_options::set_config_option_thinking_effort;
 use super::super::events_config_option::mirror_config_snapshot;
 use super::super::events_stream_blocks::EventIndexer;
 use super::super::permissions::{
-    pending_permission_response_kind, pending_permission_response_payload, reject_all_pending,
-    take_pending, PendingPermissions,
+    pending_permission_response_kind, pending_permission_response_payload, take_pending,
+    PendingPermissions,
 };
 use super::super::prompt_receipts::PendingPromptReceipts;
 use super::super::provider_hooks::{AcpProviderHooks, PermissionFallbackOutcome};
@@ -49,10 +48,7 @@ pub struct AcpRuntimeSession {
     pub(in crate::domain::agents::acp::runtime) current_mode: Arc<RwLock<String>>,
     pub(in crate::domain::agents::acp::runtime) session_config: AcpSessionConfigState,
     pub(in crate::domain::agents::acp::runtime) supports_session_close: bool,
-    /// Tracks whether the agent supports `session/set_config_option`.
-    /// Defaults to `true`; flipped to `false` on the first `MethodNotFound`
-    /// response so we stop wasting round trips and let the legacy
-    /// "ride-along on the next prompt" fallback handle model/effort changes.
+    /// A method-not-found response lets subsequent prompts carry model and effort.
     pub(in crate::domain::agents::acp::runtime) supports_set_config_option: Arc<AtomicBool>,
     /// Tracks whether the agent supports `session/set_mode`.
     pub(in crate::domain::agents::acp::runtime) supports_set_mode: Arc<AtomicBool>,
@@ -66,6 +62,9 @@ pub struct AcpRuntimeSession {
     pub(in crate::domain::agents::acp::runtime) pid: Option<u32>,
     pub(in crate::domain::agents::acp::runtime) cwd: PathBuf,
     pub(in crate::domain::agents::acp::runtime) context_window: Option<u64>,
+    #[cfg(unix)]
+    pub(in crate::domain::agents::acp::runtime) mcp_connections:
+        crate::domain::mcp::connection::Connections,
     pub(in crate::domain::agents::acp::runtime) configured_mcp_servers: Vec<RuntimeMcpServerStatus>,
     pub(in crate::domain::agents::acp::runtime) mcp_servers:
         Arc<RwLock<Vec<RuntimeMcpServerStatus>>>,
@@ -74,8 +73,8 @@ pub struct AcpRuntimeSession {
     /// Optional provider-spawned listener (e.g. OpenCode subscribes to its
     /// HTTP polling channel so live sub-agent child-session events that the
     /// ACP transport silently drops can be injected into the runtime
-    /// channel). Aborted on `close()`.
-    pub(in crate::domain::agents::acp::runtime) side_channel_task: Option<JoinHandle<()>>,
+    /// channel). Aborted on `close()` and `terminate_unresponsive_stop()`.
+    pub(in crate::domain::agents::acp::runtime) side_channel_task: StdMutex<Option<JoinHandle<()>>>,
     /// The session's terminals (shared with the event loop that serves
     /// `terminal/*`). Their process groups are stopped on `close()`.
     pub(in crate::domain::agents::acp::runtime) terminals: Arc<TerminalRegistry>,
@@ -91,9 +90,8 @@ pub struct AcpRuntimeSession {
     pub(in crate::domain::agents::acp::runtime) replay_suppression: Arc<AtomicBool>,
     /// Client prompt ids waiting for provider-side receipt confirmation.
     pub(in crate::domain::agents::acp::runtime) pending_prompt_receipts: Arc<PendingPromptReceipts>,
-    /// Serialises prompt turns so a second `stream_input` waits for the
-    /// in-flight turn (request + post-response drain) to finish before
-    /// sending its own `session/prompt` (W4).
+    /// Orders prompt admission and keeps compaction and detached activity
+    /// outside the native prompt requests.
     pub(in crate::domain::agents::acp::runtime) prompt_turn_lock: PromptTurnLock,
     pub(in crate::domain::agents::acp::runtime) prompt_cancel: PromptCancel,
 }
@@ -105,14 +103,17 @@ impl AcpRuntimeSession {
             .expect("ACP runtime sender unavailable after close")
     }
 
-    pub async fn current_session_id(&self) -> Option<String> {
-        self.session_id.read().await.clone()
-    }
-
-    pub(super) async fn require_session_id(&self) -> Result<String, RuntimeError> {
-        self.current_session_id()
-            .await
-            .ok_or_else(|| RuntimeError::new("ACP session id not yet known"))
+    fn with_mcp_connection_statuses(
+        &self,
+        servers: Vec<RuntimeMcpServerStatus>,
+    ) -> Vec<RuntimeMcpServerStatus> {
+        #[cfg(unix)]
+        let servers = {
+            let mut servers = servers;
+            self.mcp_connections.apply(&mut servers);
+            servers
+        };
+        servers
     }
 }
 
@@ -122,6 +123,12 @@ impl AgentRuntimeSession for AcpRuntimeSession {
         self.message_rx
             .take()
             .expect("AcpRuntimeSession message_rx already taken")
+    }
+
+    fn negotiated_prompt_steering(&self) -> Option<bool> {
+        self.hooks
+            .uses_negotiated_prompt_receipts()
+            .then(|| self.prompt_turn_lock.supports_steering())
     }
 
     fn context_window(&self) -> Option<u64> {
@@ -137,7 +144,8 @@ impl AgentRuntimeSession for AcpRuntimeSession {
     }
 
     async fn available_mcp_servers(&self) -> Result<Vec<RuntimeMcpServerStatus>, RuntimeError> {
-        Ok(self.mcp_servers.read().await.clone())
+        let servers = self.mcp_servers.read().await.clone();
+        Ok(self.with_mcp_connection_statuses(servers))
     }
 
     async fn refresh_mcp_servers(&self) -> Result<Vec<RuntimeMcpServerStatus>, RuntimeError> {
@@ -146,7 +154,30 @@ impl AgentRuntimeSession for AcpRuntimeSession {
             .available_mcp_servers(&self.cwd, self.configured_mcp_servers.clone())
             .await;
         *self.mcp_servers.write().await = servers.clone();
-        Ok(servers)
+        Ok(self.with_mcp_connection_statuses(servers))
+    }
+
+    #[cfg(unix)]
+    async fn cached_mcp_servers(&self) -> Option<Vec<RuntimeMcpServerStatus>> {
+        if self.closing.load(Ordering::SeqCst)
+            || self.loop_task.as_ref().is_none_or(JoinHandle::is_finished)
+            || self.mcp_connections.is_empty()
+        {
+            return None;
+        }
+        let servers = self.mcp_servers.read().await.clone();
+        Some(self.with_mcp_connection_statuses(servers))
+    }
+
+    #[cfg(unix)]
+    async fn ended_mcp_servers(&self) -> Option<Vec<RuntimeMcpServerStatus>> {
+        if self.mcp_connections.is_empty() {
+            return None;
+        }
+        let mut servers = self.mcp_servers.read().await.clone();
+        self.mcp_connections
+            .apply_disconnected(&mut servers)
+            .then_some(servers)
     }
 
     async fn stream_input(&self, content: Value) -> Result<(), RuntimeError> {
@@ -154,25 +185,32 @@ impl AgentRuntimeSession for AcpRuntimeSession {
             .await
     }
 
+    fn requires_prompt_queue(&self) -> bool {
+        self.manual_compact_running.load(Ordering::SeqCst)
+    }
+
+    fn signals_prompt_submission(&self) -> bool {
+        true
+    }
+
     async fn stream_input_with_client_message_id(
         &self,
         content: Value,
         client_message_id: Option<String>,
     ) -> Result<(), RuntimeError> {
-        // ACP v1 has no portable steering request. A second `session/prompt`
-        // while the first is active is agent-defined: Pi queues it, while other
-        // agents may reject or merge it. Serialise turns at the host boundary so
-        // every accepted user message gets one authoritative turn result and the
-        // frontend cannot remain stuck in `agent` after a queued follow-up.
-        let cancels = self.prompt_cancel.cancels();
-        let _guard = self.prompt_turn_lock.lock().await;
-        // It waited for a turn a Stop then ended: it must not start its own.
-        if self.prompt_cancel.cancelled_since(cancels) {
-            return Err(RuntimeError::input_withdrawn(
-                "the turn was stopped before this follow-up reached the agent",
-            ));
-        }
-        self.prompt_input(content, client_message_id, true).await
+        self.prompt_input(content, client_message_id, &mut None, &mut None)
+            .await
+    }
+
+    async fn stream_input_with_delivery_order(
+        &self,
+        content: Value,
+        client_message_id: Option<String>,
+        order: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        submitted: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<(), RuntimeError> {
+        self.prompt_input(content, client_message_id, order, submitted)
+            .await
     }
 
     async fn run_user_shell_command(&self, command: &str) -> Result<(), RuntimeError> {
@@ -184,14 +222,11 @@ impl AgentRuntimeSession for AcpRuntimeSession {
     }
 
     async fn interrupt(&self) -> Result<(), RuntimeError> {
-        let session_id = self.require_session_id().await?;
-        reject_all_pending(&self.client, &self.pending_permissions).await;
-        let result = self
-            .client
-            .send_notification_typed(CancelNotification::new(session_id))
-            .await;
-        self.prompt_cancel.cancel_current_turn();
-        result.map_err(|e| RuntimeError::new(format!("session/cancel failed: {e}")))
+        super::interrupt::interrupt(self).await
+    }
+
+    async fn terminate_unresponsive_stop(&self, reason: String) -> bool {
+        super::interrupt::terminate_unresponsive_stop(self, reason).await
     }
 
     async fn compact(&self) -> Result<(), RuntimeError> {
@@ -200,39 +235,7 @@ impl AgentRuntimeSession for AcpRuntimeSession {
     }
 
     async fn close(&mut self) -> Result<(), RuntimeError> {
-        // Only the first close tells the agent. A later one (an idle reader
-        // retiring the runtime the shutdown already closed, or a retry of a
-        // close the shutdown deadline cut short) finishes the local teardown,
-        // which is safe to repeat, without asking the agent again.
-        let first_close = !self.closing.swap(true, Ordering::SeqCst);
-        self.client.begin_close();
-        let session_id = if first_close {
-            self.current_session_id().await
-        } else {
-            None
-        };
-        if let Some(session_id) = session_id {
-            super::close::tell_agent(self, session_id).await;
-        }
-        reject_all_pending(&self.client, &self.pending_permissions).await;
-        // Drop session-scoped permission grants on close.
-        self.session_permissions.clear().await;
-        if let Some(task) = self.loop_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.side_channel_task.take() {
-            task.abort();
-        }
-        // After the event loop: no `terminal/create` can race the stop. The
-        // terminals lead their own process groups, so nothing else ends what
-        // they left running.
-        self.terminals.shutdown().await;
-        // The stream receiver is owned outside the runtime. Drop our last
-        // steady-state sender after stopping producer tasks so it observes EOF
-        // even while the closed runtime remains registered for resume metadata.
-        self.local_tx.take();
-        self.client.shutdown().await;
-        Ok(())
+        super::close::close_session(self).await
     }
 
     async fn set_model(&self, model: &str) -> Result<(), RuntimeError> {

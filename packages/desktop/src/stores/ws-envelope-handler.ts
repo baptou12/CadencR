@@ -28,6 +28,8 @@ import {
   handleCompactStopped,
 } from "./ws-envelope-compact-handlers";
 import { handleWorktreeEvent } from "./ws-worktree-handler";
+import { clearGitCheckoutQueries } from "./git-status-health";
+import { queryClient } from "@/lib/queryClient";
 import { useGitStatusStore } from "./useGitStatusStore";
 import { isRecord } from "./ws-message-processing";
 import { parseAccessMode } from "@/types/access-mode";
@@ -41,6 +43,7 @@ import {
   handleMcpServers,
   handlePermissionRequest,
   handlePromptReceived,
+  handlePromptSteering,
   handleCanonicalUserMessage,
   handleTranscriptBlock,
 } from "./ws-envelope-session-handlers";
@@ -117,6 +120,10 @@ export function handleEnvelope(
           ? envelope.payload.feature_id
           : null;
       if (featureId != null) {
+        if (envelope.action === "worktree.created") {
+          clearGitCheckoutQueries(queryClient, featureId);
+          useGitStatusStore.getState().discardSnapshot(featureId);
+        }
         useGitStatusStore.getState().bumpWatcherEpoch(featureId);
       }
     }
@@ -198,6 +205,7 @@ const SESSION_ACTION_HANDLERS: Record<HandledSessionAction, SessionActionHandler
   [SESSION_ACTION.draftsaved]: ignoreSessionAction,
   [SESSION_ACTION.branchneeds_confirm]: ignoreSessionAction,
   [SESSION_ACTION.runtime_session_id]: handleRuntimeSessionId,
+  [SESSION_ACTION.prompt_steering]: handlePromptSteering,
   [SESSION_ACTION.mcp_servers]: handleMcpServers,
   [SESSION_ACTION.user_message]: handleCanonicalUserMessage,
   [SESSION_ACTION.permissionrequest]: handlePermissionRequest,
@@ -290,8 +298,11 @@ function handleProviderSetOk(ctx: StoreAccessors, sessionId: string, payload: un
         : {}),
       fastMode: p.fast_mode ?? (providerChanged ? false : session.fastMode),
       mcpServers: null,
+      mcpServersError: null,
+      ...(providerChanged ? { runtimeConfigReady: false } : {}),
       ...createSessionConfigState(),
       supportsPromptReceipts: p.supports_prompt_receipts ?? false,
+      promptReceiptsAtSubmission: p.prompt_receipts_at_submission ?? false,
       ...(accessMode
         ? {
             accessMode: parseAccessMode(accessMode),

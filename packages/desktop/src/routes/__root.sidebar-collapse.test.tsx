@@ -46,15 +46,19 @@ vi.mock("@tanstack/react-router", () => ({
   useRouterState: (options?: {
     select?: (state: {
       location: { pathname: string; search?: Record<string, unknown> };
+      matches: { pathname: string }[];
     }) => unknown;
   }) => {
-    const state = { location: { pathname: "/" } };
+    const state = { location: { pathname: "/" }, matches: [{ pathname: "/" }] };
     return options?.select ? options.select(state) : state;
   },
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
 
 vi.mock("@tanstack/react-hotkeys", () => ({ useHotkeys: vi.fn() }));
+// Launch dialogs read the calendar and localStorage and need the language
+// provider; the layout under test does not depend on them.
+vi.mock("@/components/LaunchDialogs", () => ({ LaunchDialogs: () => null }));
 
 vi.mock("@/hooks/useSetting", () => ({
   useSetting: (key: string) => {

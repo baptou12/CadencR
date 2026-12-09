@@ -18,10 +18,11 @@ pub struct RuntimeEvent {
     /// idle the moment the launching turn's `Result` arrives (issue #58).
     pub(super) background_agent: Option<BackgroundAgentSignal>,
     /// Number of the runtime's out-of-band background tasks (shell commands,
-    /// agents, monitors) still alive, from a full provider snapshot. A task
-    /// outlives the turn that launched it and the provider auto-resumes the
-    /// agent when it settles, so the runtime must stay alive until then even
-    /// though the session is idle. `None` when the event carries no snapshot.
+    /// terminals, agents, monitors) still alive, from a full provider
+    /// snapshot. A task outlives the turn that launched it, and closing the
+    /// runtime would kill it (and the resume some providers start when it
+    /// settles), so the runtime must stay alive until then even though the
+    /// session is idle. `None` when the event carries no snapshot.
     pub(super) background_tasks: Option<usize>,
     /// The agent asked the runtime to wake it up later (Claude Code's
     /// `ScheduleWakeup`). The timer lives inside the runtime process, so the
@@ -118,6 +119,10 @@ pub enum RuntimeEventKind {
         data: Value,
     },
     Result,
+    /// An unsolicited reply reached a terminal boundary after its prompt had
+    /// already completed. Close the stream and queue normally without settling
+    /// delivery or accounting for a user prompt a second time.
+    DetachedReplyEnded,
     /// Provider surfaced a non-fatal, user-facing error mid-stream — e.g. an
     /// API 5xx the CLI reports as a synthetic assistant message. Unlike
     /// [`RuntimeError`](super::RuntimeError) (a dead transport, which tears the
@@ -150,6 +155,8 @@ pub enum RuntimeEventKind {
     /// `Arc` so the WS bridge can fan out without cloning the vec
     /// per subscriber.
     SlashCommandsUpdated(Arc<Vec<RuntimeSlashCommand>>),
+    /// The current runtime MCP status list is available to publish to viewers.
+    McpServersChanged,
     /// Runtime accepted a user prompt for delivery to the provider. The
     /// frontend uses this to clear "not received yet" UI.
     PromptReceived {

@@ -2,11 +2,27 @@ mod close;
 mod compact;
 mod compact_turn;
 mod implementation;
+mod interrupt;
 mod modes;
 mod prompt;
 
 pub use implementation::{AcpRuntimeSession, MESSAGE_CHANNEL_CAPACITY};
+pub(super) use interrupt::queue_stop_escalation;
 pub(super) use modes::select_value;
+
+use crate::domain::agents::adapter::RuntimeError;
+
+impl AcpRuntimeSession {
+    pub async fn current_session_id(&self) -> Option<String> {
+        self.session_id.read().await.clone()
+    }
+
+    async fn require_session_id(&self) -> Result<String, RuntimeError> {
+        self.current_session_id()
+            .await
+            .ok_or_else(|| RuntimeError::new("ACP session id not yet known"))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -35,7 +51,7 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
     use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
-    use tokio::sync::{mpsc, Mutex as AsyncMutex, RwLock};
+    use tokio::sync::{mpsc, RwLock};
 
     struct PlainHooks;
 
@@ -75,6 +91,7 @@ mod tests {
             current_mode: None,
             session_config: Default::default(),
             supports_session_close,
+            supports_prompt_steering: false,
             may_replay_history: false,
         };
         let (tx, rx) = mpsc::channel(8);
@@ -285,7 +302,7 @@ mod tests {
         let mode = Arc::new(RwLock::new("build".to_string()));
         let indexer = Arc::new(StdMutex::new(EventIndexer::default()));
         let pending = PendingPermissions::default();
-        let lock = Arc::new(AsyncMutex::new(()));
+        let lock = super::super::turn_lifecycle::PromptTurnLock::default();
         let cancel = PromptCancel::new();
         let (tx, mut rx) = mpsc::channel(64);
 
@@ -306,7 +323,11 @@ mod tests {
             replay_suppression: Arc::new(AtomicBool::new(false)),
             pending_prompt_receipts: Arc::new(PendingPromptReceipts::default()),
             browser_trust: Default::default(),
+            attached_mcp: Default::default(),
+            #[cfg(unix)]
+            connected_mcp: Default::default(),
             indexer: Arc::clone(&indexer),
+            prompt_turn_lock: Arc::clone(&lock),
         };
         let _loop_task = spawn_event_loop(client.clone(), event_rx, tx.clone(), cfg);
 
@@ -360,6 +381,7 @@ mod tests {
             current_mode: None,
             session_config: Default::default(),
             supports_session_close: false,
+            supports_prompt_steering: false,
             may_replay_history: false,
         };
         let (tx, rx) = mpsc::channel(8);
@@ -410,6 +432,7 @@ mod tests {
             current_mode: None,
             session_config: snapshot_from_options(&model_options("m1")),
             supports_session_close: false,
+            supports_prompt_steering: false,
             may_replay_history: false,
         };
         let (tx, rx) = mpsc::channel(8);
@@ -485,6 +508,7 @@ mod tests {
             current_mode: None,
             session_config: Default::default(),
             supports_session_close: false,
+            supports_prompt_steering: false,
             may_replay_history: false,
         };
         let (tx, rx) = mpsc::channel(8);
@@ -514,11 +538,12 @@ mod tests {
         let cancel = read_one_request(&mut agent_stdin).await;
         assert_eq!(cancel["method"], "session/cancel");
 
-        tokio::time::timeout(Duration::from_secs(5), prompt)
+        let delivery_error = tokio::time::timeout(Duration::from_secs(5), prompt)
             .await
             .expect("escalation should unblock the prompt turn")
             .unwrap()
-            .unwrap();
+            .expect_err("a terminated runtime cannot confirm prompt delivery");
+        assert!(delivery_error.is_stop_escalation());
         let escalation = runtime_rx
             .recv()
             .await
@@ -573,6 +598,104 @@ mod tests {
             .expect("no escalation error");
         assert!(result.is_result());
         assert_eq!(result.raw_json()["stop_reason"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn interrupt_does_not_deadlock_when_admission_lock_is_held() {
+        let (client, _agent_stdout, mut agent_stdin) = build_in_memory_client().await;
+        let session = assembled_session(&client, "s-cancel-admission", false);
+        let _held_admission = session.prompt_turn_lock.lock_admission().await;
+
+        tokio::time::timeout(Duration::from_secs(2), session.interrupt())
+            .await
+            .expect("interrupt must not deadlock behind a held admission lock")
+            .unwrap();
+        let cancel = read_one_request(&mut agent_stdin).await;
+        assert_eq!(cancel["method"], "session/cancel");
+    }
+
+    #[tokio::test]
+    async fn requires_prompt_queue_tracks_live_compaction_lifecycle() {
+        struct CompactHooks;
+        #[async_trait::async_trait]
+        impl AcpProviderHooks for CompactHooks {
+            fn normalize_tool_name(&self, raw: &str) -> String {
+                raw.to_string()
+            }
+            fn normalize_tool_input(&self, _: &str, input: Value) -> Value {
+                input
+            }
+            fn mode_for_permission_mode(&self, _: RuntimePermissionMode) -> Option<String> {
+                None
+            }
+            fn compact_prompt(&self) -> Option<String> {
+                Some("/compact".to_string())
+            }
+        }
+
+        let (client, mut agent_stdout, mut agent_stdin) = build_in_memory_client().await;
+        spawn_event_barrier_acker(&client);
+        let mut session = assembled_session(&client, "s-compact-flag", false);
+        session.hooks = Arc::new(CompactHooks);
+        let mut runtime_rx = session.take_message_rx();
+        assert!(!session.requires_prompt_queue());
+
+        session.compact().await.unwrap();
+        let req = read_one_request(&mut agent_stdin).await;
+        assert_eq!(req["method"], "session/prompt");
+        assert!(
+            session.requires_prompt_queue(),
+            "active compaction must require prompt queueing"
+        );
+
+        write_frame(
+            &mut agent_stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "stopReason": "end_turn" }
+            }),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(item) = runtime_rx.recv().await {
+                if item.unwrap().is_result() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("compaction turn must emit Result");
+        assert!(
+            !session.requires_prompt_queue(),
+            "compaction must clear requires_prompt_queue before Result"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminate_unresponsive_stop_queues_escalation_and_shuts_down_transport() {
+        let (client, _agent_stdout, mut agent_stdin) = build_in_memory_client().await;
+        let mut session = assembled_session(&client, "s-force-stop", false);
+        let mut runtime_rx = session.take_message_rx();
+
+        assert!(
+            session
+                .terminate_unresponsive_stop("stuck detached reply".into())
+                .await
+        );
+        let escalation = runtime_rx
+            .recv()
+            .await
+            .unwrap()
+            .expect_err("visible stop escalation");
+        assert!(escalation.is_stop_escalation(), "{escalation:?}");
+        assert!(escalation.to_string().contains("stuck detached reply"));
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), agent_stdin.read_line(&mut line))
+            .await
+            .expect("transport must be shut down")
+            .unwrap();
+        assert_eq!(read, 0);
     }
 
     #[tokio::test]

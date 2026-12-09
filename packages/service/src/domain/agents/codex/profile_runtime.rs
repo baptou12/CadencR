@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
-use codex_app_server_sdk_rs::{AppServerSpawnOptions, CodexAppServerClient, CodexModel};
+use codex_app_server_sdk_rs::{CodexAppServerClient, CodexModel};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -17,7 +17,8 @@ pub(super) use super::native_config::{
     catalog_with_effective_config, enrich_resume_config, native_effective_config,
 };
 
-use super::{profiles, unavailable_catalog, DEFAULT_MODE_REQUEST_USER_INPUT_FEATURE, PROVIDER_ID};
+use super::spawn_options::app_server_spawn_options;
+use super::{profiles, PROVIDER_ID};
 use crate::domain::agents::adapter::{ResolvedRuntimeProfile, RuntimeError};
 use crate::domain::agents::adapter::{RuntimeConfigOverrides, RuntimeEffectiveConfig};
 use crate::domain::agents::runtime::ProviderCatalogEntry;
@@ -47,17 +48,17 @@ async fn probe_config_and_models(
         Some(cwd.to_path_buf()),
     ))
     .await?;
+    let secrets = app_server_failure::secrets(profile.map(|profile| &profile.env));
     let result = async {
         client.initialize_with_timeout(PROBE_TIMEOUT).await?;
         let config = with_probe_timeout("Codex config/read", client.config_read(cwd))
             .await
-            .map_err(|_| RuntimeError::new("Codex rejected the effective configuration"))?;
+            .map_err(|error| app_server_failure::config_unreadable(error, &secrets))?;
         let models = with_timeout(models_timeout, "Codex model/list", client.model_list()).await;
         Ok::<_, RuntimeError>((config, models))
     }
     .await;
     client.shutdown().await;
-    let secrets = app_server_failure::secrets(profile.map(|profile| &profile.env));
     let explain = |error| app_server_failure::explain(&client, error, &secrets);
     let (config, models) = result.map_err(explain)?;
     Ok((config, models.map_err(explain)))
@@ -201,43 +202,26 @@ fn fingerprint_effective_config(
         .collect())
 }
 
-pub(super) fn app_server_spawn_options(
-    env: Option<HashMap<String, String>>,
-    env_unset: Vec<String>,
-    cwd: Option<PathBuf>,
-) -> AppServerSpawnOptions {
-    AppServerSpawnOptions::builder()
-        .maybe_env(env)
-        .env_unset(env_unset)
-        .maybe_cwd(cwd)
-        .enable_features(vec![DEFAULT_MODE_REQUEST_USER_INPUT_FEATURE.to_string()])
-        .build()
-}
-
-pub(super) fn profile_catalog() -> ProviderProfilesResponse {
-    let active = profiles::active_id().unwrap_or_else(|| "default".to_string());
+pub(super) fn profile_catalog() -> Result<ProviderProfilesResponse, RuntimeError> {
+    let (profiles, active) = profiles::list_with_active().map_err(RuntimeError::Profile)?;
     let mut entries = vec![ProviderProfileEntry {
         id: "default".to_string(),
         label: "Default Codex home".to_string(),
         description: Some("Uses the user's shared Codex home and config".to_string()),
         is_default: true,
     }];
-    entries.extend(
-        profiles::list()
-            .into_iter()
-            .map(|profile| ProviderProfileEntry {
-                id: profile.id,
-                label: profile.name,
-                description: None,
-                is_default: false,
-            }),
-    );
-    ProviderProfilesResponse {
+    entries.extend(profiles.into_iter().map(|profile| ProviderProfileEntry {
+        id: profile.id,
+        label: profile.name,
+        description: None,
+        is_default: false,
+    }));
+    Ok(ProviderProfilesResponse {
         provider: PROVIDER_ID.to_string(),
-        active_profile: active,
+        active_profile: active.unwrap_or_else(|| "default".to_string()),
         default_profile: "default".to_string(),
         profiles: entries,
-    }
+    })
 }
 
 pub(super) async fn resolve_profile(
@@ -257,7 +241,7 @@ pub(super) fn resolve_profile_for_selection(
     let resolved = if selection == Some("default") {
         None
     } else {
-        profiles::resolve(selection).map_err(|error| RuntimeError::new(error.to_string()))?
+        profiles::resolve(selection).map_err(RuntimeError::Profile)?
     };
     let Some(resolved) = resolved else {
         return Ok(ResolvedRuntimeProfile {
@@ -301,12 +285,9 @@ pub(super) fn resolve_profile_for_selection(
 pub(super) async fn catalog_for_profile(
     profile: Option<&str>,
     cwd: Option<&Path>,
-) -> ProviderCatalogEntry {
-    let resolved = match resolve_profile_for_selection(profile) {
-        Ok(profile) => profile,
-        Err(error) => return unavailable_catalog(error.to_string()),
-    };
-    super::live_catalog::profile_catalog(&resolved, cwd).await
+) -> Result<ProviderCatalogEntry, RuntimeError> {
+    let resolved = resolve_profile_for_selection(profile)?;
+    Ok(super::live_catalog::profile_catalog(&resolved, cwd).await)
 }
 
 #[cfg(test)]

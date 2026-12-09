@@ -22,6 +22,7 @@ pub(super) fn reply(provider: &str, runtime: &RuntimeSpawnConfig) -> ProviderSet
         .as_ref()
         .map(access_mode_wire)
         .map(str::to_string);
+    let adapter = runtime_adapter(provider);
     ProviderSetOkPayload {
         provider: provider.to_string(),
         model: runtime.model.clone().unwrap_or_default(),
@@ -29,8 +30,11 @@ pub(super) fn reply(provider: &str, runtime: &RuntimeSpawnConfig) -> ProviderSet
         runtime_overrides: runtime.overrides.clone(),
         thinking_effort: runtime.thinking_effort.clone(),
         fast_mode: runtime.fast_mode,
-        supports_prompt_receipts: runtime_adapter(provider)
+        supports_prompt_receipts: adapter
+            .as_ref()
             .is_some_and(|adapter| adapter.supports_prompt_receipts()),
+        prompt_receipts_at_submission: adapter
+            .is_some_and(|adapter| adapter.prompt_receipts_at_submission()),
         codex_permission_mode: access_mode.clone(),
         access_mode,
     }
@@ -51,7 +55,10 @@ pub(super) async fn resolve(
         let profile = adapter
             .resolve_profile_for_selection(None, &runtime.cwd)
             .await
-            .map_err(|error| ProviderSetError::new("PROFILE_ERROR", error.to_string()))?;
+            .map_err(|error| {
+                let error = error.into_profile_error();
+                ProviderSetError::new(error.coded_error_or("PROFILE_ERROR"), error.to_string())
+            })?;
         runtime.profile = profile.as_ref().map(|profile| profile.identity.clone());
         runtime.env = profile
             .as_ref()
@@ -69,7 +76,10 @@ pub(super) async fn resolve(
         // Spawn in the mode the chip is about to show (`permission_mode_wire`
         // below), exactly as `session.init` resolves it.
         runtime.permission_mode = effective_permission_mode(&payload.provider, None);
-        runtime.access_mode = adapter.configured_access_mode(&state.read_pool).await;
+        runtime.access_mode = adapter
+            .configured_access_mode(&state.read_pool)
+            .await
+            .map_err(|error| ProviderSetError::new(error.code(), error.to_string()))?;
         runtime.allow_bypass_permissions = false;
     }
     let requested_model = payload.model.as_deref().or_else(|| {
@@ -84,13 +94,16 @@ pub(super) async fn resolve(
         requested_model,
         runtime.profile.as_deref(),
     )
-    .await;
+    .await
+    .map_err(|error| ProviderSetError::new(error.code(), error.to_string()))?;
     runtime.model = entry.as_ref().map(|entry| entry.id.clone());
     if provider_changed || runtime.model != previous_model {
         // A new provider/model resumes its last-used level, else its default,
         // exactly like a spawn without an explicit level.
         let effort = match entry.as_ref() {
-            Some(entry) => target_thinking_effort(&state.read_pool, &payload.provider, entry).await,
+            Some(entry) => target_thinking_effort(&state.read_pool, &payload.provider, entry)
+                .await
+                .map_err(|error| ProviderSetError::new(error.code(), error.to_string()))?,
             None => None,
         };
         runtime.thinking_effort = effort.clone();

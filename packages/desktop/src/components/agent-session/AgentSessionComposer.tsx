@@ -1,13 +1,16 @@
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 import { memo, useCallback, useMemo, type RefObject, type ReactElement } from "react";
 import { parseThinkingEffort } from "@/shared/thinking-effort";
 import { contextUsageToShow } from "@/types/agent";
 import { AgentPromptBar, type AgentPromptBarHandle } from "../AgentPromptBar";
+import type { AgentPromptBarProps } from "../agent-prompt-bar-types";
 import { ContextUsageBar } from "../ContextUsageBar";
 import type { AgentSessionProps } from "./types";
 import { MetaBar, type MetaBarHandle, type MetaBarSection } from "./MetaBar";
 import { findProviderMode } from "@/lib/provider-modes";
 import { useSessionSchedules } from "./SessionSchedules";
 import { LaunchManifest } from "../composer/LaunchManifest";
+import { useIsNewConversation } from "./AgentSessionHistoryFailure";
 import { AgentTodoList } from "../AgentTodoList";
 import { AutoScrollChip } from "./AutoScrollChip";
 import { useComposerSessionInfo } from "./ComposerSessionSlots";
@@ -18,7 +21,7 @@ export interface AgentSessionComposerProps {
   sessionProps: AgentSessionProps;
   promptBarRef: RefObject<AgentPromptBarHandle | null>;
   metaBarRef: RefObject<MetaBarHandle | null>;
-  onSend: AgentSessionProps["onSend"];
+  onSend: AgentPromptBarProps["onSend"];
   onCollapse: () => void;
   onToggleAutoScroll: () => void;
   shouldShowPromptBar: boolean;
@@ -128,7 +131,7 @@ export const AgentSessionComposer = memo(function AgentSessionComposer(
 }, composerPropsEqual);
 
 /** Why the active mode won't hold with this model, or null when it will. */
-function modeIncompatibleReason(session: AgentSessionProps): string | null {
+function modeIncompatibleReason(session: AgentSessionProps, t: UiTranslator): string | null {
   if (session.modelSupportsAutoMode !== false || !session.permissionMode) return null;
   const mode = findProviderMode(
     session.selection?.providerId,
@@ -136,7 +139,11 @@ function modeIncompatibleReason(session: AgentSessionProps): string | null {
     session.providerModes,
   );
   if (mode?.risk !== "auto") return null;
-  return `This model can't run ${mode.label}, so the session falls back to accepting edits only. Pick a model that supports it, or another mode.`;
+  return t(
+    "conversation.stream.agentSessionComposer.thisModelCanTRunSoThe",
+    "This model can't run {{mode}}, so the session falls back to accepting edits only. Pick a model that supports it, or another mode.",
+    { mode: mode.label },
+  );
 }
 
 function AgentSessionMeta(
@@ -145,13 +152,14 @@ function AgentSessionMeta(
     section: MetaBarSection;
   },
 ): ReactElement {
+  const { t } = useUiTranslation();
   const session = props.sessionProps;
   return (
     <MetaBar
       ref={props.section === "utilities" ? undefined : props.metaBarRef}
       section={props.section}
       onPermissionModeSet={session.onPermissionModeSet}
-      modeIncompatibleReason={modeIncompatibleReason(session)}
+      modeIncompatibleReason={modeIncompatibleReason(session, t)}
       variant={props.metaVariant}
       showAutoScrollChip={props.showAutoScrollChip}
       autoScrollEnabled={props.autoScrollEnabled}
@@ -210,6 +218,7 @@ function AgentSessionMeta(
 /** The prompt bar's derived inputs, kept stable across composer renders. */
 function useAgentSessionPromptInputs(props: AgentSessionComposerProps) {
   const session = props.sessionProps;
+  const isNewConversation = useIsNewConversation(session.wsSessionId, session.blocks.length);
   const selectReferencedWorktree = useCallback(
     (branch: string): void => {
       session.onWorktreeBranchChange?.(branch);
@@ -219,7 +228,7 @@ function useAgentSessionPromptInputs(props: AgentSessionComposerProps) {
   );
   const referencedWorktreeSelection = useMemo(
     () =>
-      session.blocks.length === 0 &&
+      isNewConversation &&
       session.worktreeMode != null &&
       session.onWorktreeBranchChange &&
       session.onWorktreeModeChange
@@ -231,7 +240,7 @@ function useAgentSessionPromptInputs(props: AgentSessionComposerProps) {
         : undefined,
     [
       selectReferencedWorktree,
-      session.blocks.length,
+      isNewConversation,
       session.onWorktreeBranchChange,
       session.onWorktreeModeChange,
       session.worktreeMode,
@@ -247,7 +256,7 @@ function useAgentSessionPromptInputs(props: AgentSessionComposerProps) {
       ) : undefined,
     [props.projectPath, session.sessionId],
   );
-  return { referencedWorktreeSelection, openModelPicker, sideConversations };
+  return { referencedWorktreeSelection, openModelPicker, sideConversations, isNewConversation };
 }
 
 function AgentSessionPrompt(
@@ -259,7 +268,7 @@ function AgentSessionPrompt(
   },
 ): ReactElement {
   const session = props.sessionProps;
-  const { referencedWorktreeSelection, openModelPicker, sideConversations } =
+  const { referencedWorktreeSelection, openModelPicker, sideConversations, isNewConversation } =
     useAgentSessionPromptInputs(props);
   return (
     <AgentPromptBar
@@ -292,7 +301,7 @@ function AgentSessionPrompt(
       providerId={props.activeProviderId}
       onToggleMaximize={session.onToggleMaximize}
       noTopPadding={props.hasMeta}
-      isFirstPrompt={session.blocks.length === 0}
+      isFirstPrompt={isNewConversation}
       contextUsage={session.contextUsage}
       sessionInfo={props.sessionInfo}
       instrumentStart={composerAutoScroll(props)}

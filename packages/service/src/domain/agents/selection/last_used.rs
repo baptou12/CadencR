@@ -1,42 +1,166 @@
-//! The workspace-level session selection is "the pair the user last prompted
-//! with", not a configured default: every user-typed prompt records its
-//! provider/model here, so the next new conversation — in any project — starts
-//! on it.
-
+//! The controls of the last accepted user prompt, shared across projects.
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use crate::domain::agents::runtime::{model_setting_key, runtime_setting_key};
-use crate::domain::settings_store;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+use super::super::adapter::RuntimeError;
+use super::super::permission_modes::parse_permission_mode_wire;
+use super::super::providers::{
+    model_supports_thinking_level, provider_catalog_entry_live_for_settings, runtime_adapter,
+};
+use super::super::runtime::{model_setting_key, runtime_setting_key, ProviderStatus};
+use super::{resolve_configured_selection, ResolvedSelection, SelectionError, SelectionOrigin};
+use crate::domain::{
+    settings,
+    settings_store::{self, file, Scope},
+};
 use crate::error::AppError;
 
-/// Record `provider_id`/`model_id` as the last-used session selection. A `None`
-/// model (the session follows its provider's own default, e.g. an inherited
-/// profile config) clears the stored model rather than leaving another pick
-/// behind. The pair is compared against one snapshot and written in a single
-/// batch, so a steady conversation never touches the file and a switch is one
-/// write (one watcher event). An unreadable file is left alone: the settings UI
-/// already reports it, and a write would be refused anyway.
-pub async fn remember_session_selection(
-    provider_id: &str,
-    model_id: Option<&str>,
-) -> Result<(), AppError> {
-    let Some(current) = settings_store::global_snapshot() else {
-        return Ok(());
-    };
-    let provider_key = runtime_setting_key("session");
-    let model_key = model_setting_key("session");
-    let model_id = model_id.unwrap_or("");
-    let unchanged = current.get(&provider_key).map(String::as_str) == Some(provider_id)
-        && current.get(&model_key).map(String::as_str).unwrap_or("") == model_id;
-    if unchanged {
-        return Ok(());
+const SNAPSHOT: &str = "last_prompt_selection";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PromptedSelection {
+    pub provider: String,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub thinking_effort: Option<String>,
+    pub fast_mode: bool,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+}
+
+/// A feature override takes precedence over the workspace's last prompted selection,
+/// which applies across projects. An unconfigured workspace uses the provider default.
+pub async fn resolve_selection(
+    read_pool: &SqlitePool,
+    cwd: Option<&Path>,
+    agent_type: &str,
+    feature_id: Option<i64>,
+    profile: Option<&str>,
+) -> Result<ResolvedSelection, SelectionError> {
+    if agent_type == "session" && profile.is_none() {
+        if let Some(saved) = PromptedSelection::for_new_session(read_pool, cwd, feature_id).await? {
+            if let Some(model_id) = saved.model {
+                return Ok(ResolvedSelection {
+                    provider_id: saved.provider,
+                    model_id,
+                    provider_origin: SelectionOrigin::Global,
+                    model_origin: SelectionOrigin::Global,
+                });
+            }
+        }
     }
-    settings_store::global_set_many(&BTreeMap::from([
-        (provider_key, Some(provider_id.to_string())),
-        (model_key, Some(model_id.to_string())),
-    ]))
-    .await
-    .map(drop)
+    resolve_configured_selection(read_pool, cwd, agent_type, feature_id, profile).await
+}
+
+/// Record a pair from callers that only know the provider and model.
+pub async fn remember_session_selection(
+    provider: &str,
+    model: Option<&str>,
+) -> Result<(), AppError> {
+    persist_selection(provider, model, None).await
+}
+
+async fn persist_selection(
+    provider: &str,
+    model: Option<&str>,
+    snapshot: Option<String>,
+) -> Result<(), AppError> {
+    let entries = BTreeMap::from([
+        (runtime_setting_key("session"), Some(provider.to_owned())),
+        (
+            model_setting_key("session"),
+            Some(model.unwrap_or_default().to_owned()),
+        ),
+        (SNAPSHOT.into(), snapshot),
+    ]);
+    settings_store::global_set_many(&entries).await.map(drop)
+}
+
+impl PromptedSelection {
+    pub(crate) async fn remember(&self) -> Result<(), AppError> {
+        let snapshot = serde_json::to_string(self).expect("prompt selection serializes");
+        persist_selection(&self.provider, self.model.as_deref(), Some(snapshot)).await
+    }
+
+    /// A single file read binds all six values to the same prompt. Ignore its
+    /// controls if a settings client has since edited either legacy key.
+    pub(crate) async fn for_new_session(
+        pool: &SqlitePool,
+        cwd: Option<&Path>,
+        feature_id: Option<i64>,
+    ) -> Result<Option<Self>, SelectionError> {
+        let stored = settings_store::global_inspect_document(Self::read_saved);
+        if matches!(stored, Ok(None)) {
+            return Ok(None);
+        }
+        if let Some(id) = feature_id {
+            for key in ["agent_runtime_session", "model_session"] {
+                if settings::feature_setting(pool, id, key).await?.is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(mut saved) = stored? else {
+            return Ok(None);
+        };
+        let Some(adapter) = runtime_adapter(&saved.provider) else {
+            return Ok(None);
+        };
+        if saved.profile.is_some() && adapter.default_profile_id().is_none() {
+            return Ok(None);
+        }
+        let entry = match provider_catalog_entry_live_for_settings(
+            pool,
+            cwd,
+            saved.profile.as_deref(),
+            adapter.as_adapter(),
+        )
+        .await
+        {
+            Ok(entry) => entry,
+            // A saved prompt can refer to a profile that the user later deleted.
+            Err(RuntimeError::Profile(AppError::NotFound(_))) if saved.profile.is_some() => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error.into_profile_error().into()),
+        };
+        if entry.status != ProviderStatus::Available {
+            return Ok(None);
+        }
+        let id = saved.model.as_ref().or(entry.default_model.as_ref());
+        let Some(model) = entry.models.iter().find(|m| Some(&m.id) == id) else {
+            return Ok(None);
+        };
+        saved.model = Some(model.id.clone());
+        saved.thinking_effort = saved
+            .thinking_effort
+            .filter(|effort| model_supports_thinking_level(model, effort) != Some(false));
+        saved.fast_mode &= model.supports_fast_mode == Some(true);
+        saved.permission_mode = saved
+            .permission_mode
+            .filter(|mode| parse_permission_mode_wire(mode).is_some());
+        Ok(Some(saved))
+    }
+
+    fn read_saved(
+        doc: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<Self>, AppError> {
+        let Some(raw) = file::read_scalar(doc, Scope::Workspace, SNAPSHOT)? else {
+            return Ok(None);
+        };
+        let saved: Self = serde_json::from_str(&raw).map_err(|_| {
+            file::invalid_settings(format!(
+                "Invalid {SNAPSHOT} setting; fix it via \"Edit JSON\""
+            ))
+        })?;
+        let provider = file::read_scalar(doc, Scope::Workspace, "agent_runtime_session")?;
+        let model = file::read_scalar(doc, Scope::Workspace, "model_session")?
+            .filter(|model| !model.is_empty());
+        Ok((provider.as_deref() == Some(&saved.provider) && model == saved.model).then_some(saved))
+    }
 }
 
 #[cfg(test)]
@@ -70,5 +194,16 @@ mod tests {
             Some("codex")
         );
         assert_eq!(settings_store::global_get_nonempty("model_session"), None);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_permission_mode_deserializes() {
+        let parsed: super::PromptedSelection = serde_json::from_str(
+            r#"{"provider":"antigravity","model":"gemini-4-neon","profile":null,"thinking_effort":"high","fast_mode":false}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.provider, "antigravity");
+        assert_eq!(parsed.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(parsed.permission_mode, None);
     }
 }

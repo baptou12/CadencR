@@ -1,3 +1,4 @@
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 import { memo, useMemo, type ReactElement } from "react";
 import {
   BrainIcon,
@@ -14,6 +15,7 @@ import { thinkingPreview } from "@/components/ThinkingBlock";
 import { truncateSubagentText, firstSubagentMarkdownLine } from "@/components/subagent-actions";
 import { useStreamingMarkdownThrottle } from "@/hooks/useStreamingMarkdownThrottle";
 import { cn } from "@/lib/utils";
+import { toolCallFailure } from "@/lib/tool-failure";
 import {
   extractBashCommand,
   isFileChangeTool,
@@ -47,6 +49,8 @@ const SUBAGENT_MARKDOWN_COLLAPSED_CLASS = cn(
 
 interface SubagentActionRowProps {
   block: AgentBlockData;
+  result?: AgentBlockData;
+  agentRunning?: boolean;
   basePath?: string;
   /** When true, prose blocks render their full content instead of a one-line preview. */
   expanded?: boolean;
@@ -60,6 +64,8 @@ interface SubagentActionRowProps {
  */
 export const SubagentActionRow = memo(function SubagentActionRow({
   block,
+  result,
+  agentRunning,
   basePath,
   expanded = false,
   isStreaming = false,
@@ -73,8 +79,39 @@ export const SubagentActionRow = memo(function SubagentActionRow({
     );
   }
   if (block.type !== "tool_call") return null;
-  return <ToolActionLine block={block} basePath={basePath} />;
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      <div className="min-w-0 flex-1">
+        <ToolActionLine block={block} basePath={basePath} />
+      </div>
+      <ToolOutcome block={block} result={result} agentRunning={agentRunning} />
+    </div>
+  );
 });
+
+function ToolOutcome({
+  block,
+  result,
+  agentRunning,
+}: Pick<SubagentActionRowProps, "block" | "result" | "agentRunning">): ReactElement | null {
+  const { t } = useUiTranslation();
+  const failure = useMemo(() => toolCallFailure(block, result, t), [block, result, t]);
+  if (failure) {
+    return (
+      <span className="shrink-0 text-[10px] text-destructive" title={failure.reason}>
+        {t("conversation.subagentActionRow.failed", "Failed")}
+      </span>
+    );
+  }
+  if (!result && !(agentRunning && block.toolUseId)) return null;
+  return (
+    <span className="shrink-0 text-[10px] text-muted-foreground">
+      {result
+        ? t("conversation.subagentActionRow.resultReceived", "Result received")
+        : t("conversation.subagentActionRow.awaitingResult", "Awaiting result")}
+    </span>
+  );
+}
 
 function TextActionLine({
   content,
@@ -107,6 +144,7 @@ function ThinkingActionLine({
   expanded: boolean;
   isStreaming: boolean;
 }): ReactElement {
+  const { t } = useUiTranslation();
   const displayContent = useStreamingMarkdownThrottle(content, isStreaming);
   if (expanded) {
     return (
@@ -117,7 +155,7 @@ function ThinkingActionLine({
             aria-hidden
           />
           <span className={cn("shrink-0 font-medium", TOOL_ACCENT_CLASSES.thinking.label)}>
-            Thinking
+            {t("conversation.subagentActionRow.thinking", "Thinking")}
           </span>
         </div>
         {displayContent.trim() && (
@@ -130,7 +168,12 @@ function ThinkingActionLine({
   }
   const preview = truncateSubagentText(thinkingPreview(displayContent), 80);
   return (
-    <ActionLine icon={BrainIcon} accent="thinking" label="Thinking" detail={preview || undefined} />
+    <ActionLine
+      icon={BrainIcon}
+      accent="thinking"
+      label={t("conversation.subagentActionRow.thinking", "Thinking")}
+      detail={preview || undefined}
+    />
   );
 }
 
@@ -141,15 +184,29 @@ function ToolActionLine({
   block: AgentBlockData;
   basePath?: string;
 }): ReactElement {
+  const { t } = useUiTranslation();
   const rawToolName = block.toolName ?? "Tool";
   const skill = semanticSkillPresentation(rawToolName, block.toolArgs);
   if (skill) {
-    return <ActionLine icon={WrenchIcon} accent="tool" label="Skill" detail={skill.name} />;
+    return (
+      <ActionLine
+        icon={WrenchIcon}
+        accent="tool"
+        label={t("conversation.subagentActionRow.skill", "Skill")}
+        detail={skill.name}
+      />
+    );
   }
 
   const toolName = normalizeToolName(rawToolName);
   if (toolName === "Bash") {
-    return <BashActionLine toolArgs={block.toolArgs} basePath={basePath} />;
+    return (
+      <BashActionLine
+        toolArgs={block.toolArgs}
+        basePath={basePath}
+        label={t("conversation.subagentActionRow.bash", "Bash")}
+      />
+    );
   }
   if (isFileChangeTool(toolName)) {
     return (
@@ -161,21 +218,33 @@ function ToolActionLine({
       />
     );
   }
-  return <GenericActionLine toolName={toolName} toolArgs={block.toolArgs} basePath={basePath} />;
+  return (
+    <GenericActionLine
+      toolName={toolName}
+      label={
+        block.toolName == null ? t("conversation.stream.compactToolLine.tool", "Tool") : toolName
+      }
+      toolArgs={block.toolArgs}
+      basePath={basePath}
+      t={t}
+    />
+  );
 }
 
 function BashActionLine({
   toolArgs,
   basePath,
+  label,
 }: {
   toolArgs: string | undefined;
   basePath: string | undefined;
+  label: string;
 }): ReactElement {
   const detail = useMemo(() => {
     const command = oneLineShellCommand(extractBashCommand(toolArgs), basePath);
     return truncateOptional(command, 90);
   }, [toolArgs, basePath]);
-  return <ActionLine icon={TerminalIcon} accent="bash" label="Bash" detail={detail} />;
+  return <ActionLine icon={TerminalIcon} accent="bash" label={label} detail={detail} />;
 }
 
 function FileChangeActionLine({
@@ -192,7 +261,7 @@ function FileChangeActionLine({
   const { detail, stats } = useMemo(() => {
     const summary = parseToolCall(toolName, toolArgs);
     return {
-      detail: truncateOptional(oneLineDetail(summary?.detail, basePath), 70),
+      detail: oneLineDetail(summary?.detail, basePath),
       stats: computeToolNumStat(rawToolName, toolArgs),
     };
   }, [rawToolName, toolName, toolArgs, basePath]);
@@ -203,6 +272,7 @@ function FileChangeActionLine({
       accent="edit"
       label={toolName}
       detail={detail}
+      pathDetail
       trailing={
         stats ? (
           <NumStat additions={stats.additions} deletions={stats.deletions} hideZero />
@@ -214,31 +284,36 @@ function FileChangeActionLine({
 
 function GenericActionLine({
   toolName,
+  label: toolLabel,
   toolArgs,
   basePath,
+  t,
 }: {
   toolName: string;
+  label: string;
   toolArgs: string | undefined;
   basePath: string | undefined;
+  t: UiTranslator;
 }): ReactElement {
   const { label, detail, accent } = useMemo(() => {
-    const mcp = parseMcpTool(toolName, toolArgs);
+    const mcp = parseMcpTool(toolName, toolArgs, t);
     if (mcp) {
       return { label: mcp.label, detail: mcp.detail, accent: "mcp" as const };
     }
-    const summary = parseToolCall(toolName, toolArgs);
+    const summary = parseToolCall(toolName, toolArgs, t);
     return {
-      label: toolName,
-      detail: oneLineDetail(summary?.detail, basePath),
+      label: toolLabel,
+      detail: summary?.detail === toolName ? undefined : oneLineDetail(summary?.detail, basePath),
       accent: "tool" as const,
     };
-  }, [toolName, toolArgs, basePath]);
+  }, [toolName, toolLabel, toolArgs, basePath, t]);
   return (
     <ActionLine
       icon={WrenchIcon}
       accent={accent}
       label={label}
-      detail={truncateOptional(detail, 80)}
+      detail={toolName === "Read" ? detail : truncateOptional(detail, 80)}
+      pathDetail={toolName === "Read"}
     />
   );
 }
@@ -248,12 +323,14 @@ function ActionLine({
   accent,
   label,
   detail,
+  pathDetail = false,
   trailing,
 }: {
   icon: LucideIcon;
   accent: ToolAccent;
   label: string;
   detail?: string;
+  pathDetail?: boolean;
   trailing?: ReactElement;
 }): ReactElement {
   const classes = TOOL_ACCENT_CLASSES[accent];
@@ -262,8 +339,12 @@ function ActionLine({
       <Icon className={cn("size-3 shrink-0", classes.label)} aria-hidden />
       <span className={cn("shrink-0 font-medium", classes.label)}>{label}</span>
       {detail && (
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
-          {detail}
+        <span
+          className="min-w-0 flex-1 truncate text-left font-mono text-[11px] text-muted-foreground"
+          dir={pathDetail ? "rtl" : undefined}
+          title={pathDetail ? detail : undefined}
+        >
+          {pathDetail ? <bdi dir="ltr">{detail}</bdi> : detail}
         </span>
       )}
       {!detail && <span className="min-w-0 flex-1" />}

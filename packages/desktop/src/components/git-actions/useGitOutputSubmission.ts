@@ -1,5 +1,7 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
- * Submission controller for the streaming Git actions (commit, push).
+ * Submission controller for the Git actions that run in the background
+ * (commit, push, merge, update).
  *
  * Lives *outside* the dialog so a run survives closing it: the mutation and
  * the store entry are owned by `GitActionButton`, which keeps rendering
@@ -8,7 +10,6 @@
  */
 import { useCallback, useMemo, useRef } from "react";
 import { toast } from "sonner";
-import type { StoreApi, UseBoundStore } from "zustand";
 
 import { scopedToastDescription } from "@/components/ToastScope";
 import { apiErrorMessage } from "@/lib/api-errors";
@@ -16,11 +17,18 @@ import type {
   GitOutputOutcome,
   GitOutputState,
   GitOutputStatus,
+  GitOutputStoreBundle,
 } from "@/stores/createGitOutputStore";
 
 export interface GitOutputSubmissionResult {
   success: boolean;
   error?: string | null;
+  /**
+   * A finished run that still needs the user's attention (an update paused
+   * for conflicts, a merge whose cleanup failed): toasted as a warning in
+   * place of the success copy.
+   */
+  notice?: { title: string; description?: string } | null;
 }
 
 export interface GitOutputSubmissionCopy {
@@ -38,11 +46,12 @@ interface UseGitOutputSubmissionOptions<TArgs> {
   featureId: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  useStore: UseBoundStore<StoreApi<GitOutputState>>;
+  useStore: GitOutputStoreBundle["useStore"];
   selectStatus: (featureId: number) => (state: GitOutputState) => GitOutputStatus | null;
   isPending: boolean;
   run: (args: TArgs) => Promise<GitOutputSubmissionResult>;
-  copy: GitOutputSubmissionCopy;
+  /** Copy for this run; it may depend on what was submitted (a merge mode). */
+  copy: (args: TArgs) => GitOutputSubmissionCopy;
   /** Fired once the run is registered — clears per-run dialog state. */
   onStart?: () => void;
   /** Fired after a successful run, before the dialog closes. */
@@ -97,9 +106,15 @@ export function useGitOutputSubmission<TArgs>({
 
   const submit = useCallback(
     async (args: TArgs): Promise<void> => {
-      const { run: startRun, copy: text, onStart: started, onSuccess: succeeded } = latest.current;
+      const {
+        run: startRun,
+        copy: getCopy,
+        onStart: started,
+        onSuccess: succeeded,
+      } = latest.current;
+      const text = getCopy(args);
       const store = useStore.getState();
-      // The backend refuses a second PTY for this feature anyway; keep
+      // The backend refuses a second run on this worktree anyway; keep
       // showing the run that is already streaming.
       if (store.byFeature[featureId]?.status === "running") return;
       // `start` replaces any prior entry, so a retry never shows the
@@ -112,7 +127,10 @@ export function useGitOutputSubmission<TArgs>({
         if (openRef.current) return;
         toast.error(text.failure, {
           description: scopedToastDescription({ featureId }, text.failureHint),
-          action: { label: "View output", onClick: () => onDialogOpenChange(true) },
+          action: {
+            label: translateUi("workspace.git.useGitOutputSubmission.viewOutput", "View output"),
+            onClick: () => onDialogOpenChange(true),
+          },
         });
       };
 
@@ -127,14 +145,20 @@ export function useGitOutputSubmission<TArgs>({
         // open with the previous run's output.
         useStore.getState().reset(featureId);
         succeeded?.();
+        const notice = result.notice;
         if (openRef.current) {
-          toast.success(text.success);
+          if (notice) toast.warning(notice.title, { description: notice.description });
+          else toast.success(text.success);
           // Close *this* dialog only. There is a single `activeDialog` slot,
           // so a backgrounded run resolving must not slam shut whatever the
           // user opened in the meantime.
           onDialogOpenChange(false);
-        } else {
+        } else if (notice) {
           // A backgrounded run can land while the user is in another project.
+          toast.warning(notice.title, {
+            description: scopedToastDescription({ featureId }, notice.description),
+          });
+        } else {
           toast.success(text.backgroundSuccess, {
             description: scopedToastDescription({ featureId }),
           });

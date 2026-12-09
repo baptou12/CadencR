@@ -14,7 +14,7 @@ use crate::domain::agents::adapter::{
     RuntimePermissionMode, RuntimePermissionResponse, RuntimeSlashCommand, RuntimeUsage,
 };
 use crate::domain::agents::runtime::ProviderPromptCapabilities;
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 
 use super::events_stream_blocks::EventIndexer;
 use super::tool_result_flatten::unwrap_text_block;
@@ -46,6 +46,15 @@ pub trait AcpProviderHooks: Send + Sync {
     /// canonical Cadencr Pascal-case tool name.
     fn normalize_tool_name(&self, raw: &str) -> String;
 
+    /// Provider-declared sub-agent carrier alias: when the raw ACP tool name
+    /// is this provider's dispatch tool, classify it as the canonical
+    /// `Agent` carrier for sub-agent tracking only. Permission dispatch
+    /// keeps using `normalize_tool_name`, so each concrete tool retains its
+    /// own permission identity.
+    fn subagent_carrier_alias(&self, _raw_tool_name: &str) -> Option<String> {
+        None
+    }
+
     /// Massage the tool input JSON for a known tool (e.g. rewriting OpenCode's
     /// `oldText`/`newText` into `old_string`/`new_string`).
     fn normalize_tool_input(&self, tool_name: &str, input: Value) -> Value;
@@ -70,6 +79,12 @@ pub trait AcpProviderHooks: Send + Sync {
     /// and be confirmed before the first prompt. Built-ins retain their legacy
     /// fallbacks; code-backed installed providers opt into the strict contract.
     fn requires_verified_model_selection(&self) -> bool {
+        false
+    }
+
+    /// Installed connectors negotiate receipt support with the live process.
+    /// Adapters that implement receipts independently keep their own policy.
+    fn uses_negotiated_prompt_receipts(&self) -> bool {
         false
     }
 
@@ -140,6 +155,12 @@ pub trait AcpProviderHooks: Send + Sync {
         None
     }
 
+    /// Installed ACP packages have no native health API for host-injected MCP servers.
+    #[cfg(unix)]
+    fn observe_attached_mcp_connections(&self) -> bool {
+        false
+    }
+
     /// Provider opt-in: refine the MCP server statuses negotiated at
     /// spawn. Generic ACP only knows the configured catalog, so providers
     /// with their own status mechanism can replace it here.
@@ -154,6 +175,12 @@ pub trait AcpProviderHooks: Send + Sync {
     /// Whether a provider's ACP sessions can be durably restored across a
     /// newly spawned subprocess via `session/resume` or legacy `session/load`.
     fn supports_durable_resume(&self) -> bool {
+        false
+    }
+
+    /// Whether the ACP process and its immediate children are launchers whose
+    /// own listeners should stay out of the conversation's port list.
+    fn exclude_launcher_ports(&self) -> bool {
         false
     }
 
@@ -271,7 +298,7 @@ pub trait AcpProviderHooks: Send + Sync {
         _session_id: &str,
         _cwd: &Path,
         _context_window: Option<u64>,
-        _browser_trust: CadencrBrowserTrust,
+        _browser_trust: CadencrMcpTrust,
         _tx: mpsc::Sender<Result<RuntimeEvent, RuntimeError>>,
     ) -> Option<JoinHandle<()>> {
         None
@@ -285,9 +312,9 @@ pub trait AcpProviderHooks: Send + Sync {
     async fn cadencr_browser_trust(
         &self,
         _cwd: &Path,
-        _injected: CadencrBrowserTrust,
-    ) -> CadencrBrowserTrust {
-        CadencrBrowserTrust::default()
+        _injected: CadencrMcpTrust,
+    ) -> CadencrMcpTrust {
+        CadencrMcpTrust::default()
     }
 
     /// Provider opt-in: invoked at the start of every `tool_call` (after the

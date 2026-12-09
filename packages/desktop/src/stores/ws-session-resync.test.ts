@@ -1,7 +1,14 @@
 import { SessionTransportRegistry } from "./ws-session-transport";
+import { AxiosError } from "axios";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { AgentBlockData } from "@/types/agent-block";
-import { createSessionEntry, type SessionEntry, type WsSessionStore } from "./ws-session-types";
+import {
+  createSessionEntry,
+  WS_RECONNECTING_CODE,
+  type HistoryLoadFailure,
+  type SessionEntry,
+  type WsSessionStore,
+} from "./ws-session-types";
 import { repairPersistedBlocksAfterTurn, resyncMessagesOnReconnect } from "./ws-session-resync";
 import type { StoreAccessors } from "./ws-envelope-handler";
 
@@ -48,7 +55,25 @@ function createSession(
   };
 }
 
+function makeOpenConnection() {
+  return {
+    isOpen: () => true,
+    isConnecting: () => false,
+    send: vi.fn(),
+    sendJson: vi.fn(),
+    close: vi.fn(),
+  };
+}
+
+const reconnectNotice: AgentBlockData = {
+  id: "ws-err-close-1",
+  type: "error",
+  content: "Connection lost while streaming. Reconnecting…",
+  errorCode: WS_RECONNECTING_CODE,
+};
+
 const afterCursor = (cursor: number, revision = 0) => ({
+  session: 2586,
   after: JSON.stringify({ 2586: cursor }),
   after_revisions: JSON.stringify({ 2586: revision }),
 });
@@ -79,13 +104,7 @@ describe("resyncMessagesOnReconnect", () => {
   });
 
   it("drops the stale reconnect notice once the server reports a restart", async () => {
-    const notice: AgentBlockData = {
-      id: "ws-err-close-1",
-      type: "error",
-      content: "Connection lost while streaming. Reconnecting…",
-      errorCode: "WS_RECONNECTING",
-    };
-    const ctx = createCtx(createSession([makeBlock("msg-10", "working"), notice], 10));
+    const ctx = createCtx(createSession([makeBlock("msg-10", "working"), reconnectNotice], 10));
     apiMocks.getFeatureAgentState.mockResolvedValue({
       sessions: [
         {
@@ -101,28 +120,32 @@ describe("resyncMessagesOnReconnect", () => {
     expect(ctx.get().sessions.s1.blocks.map((b) => b.id)).toEqual(["msg-10", "msg-11"]);
   });
 
-  it("keeps the reconnect notice when the catch-up says nothing about a restart", async () => {
-    const notice: AgentBlockData = {
-      id: "ws-err-close-1",
-      type: "error",
-      content: "Connection lost while streaming. Reconnecting…",
-      errorCode: "WS_RECONNECTING",
-    };
-    const ctx = createCtx(createSession([makeBlock("msg-10", "working"), notice], 10));
-    apiMocks.getFeatureAgentState.mockResolvedValue({
-      sessions: [
-        {
-          sessionDbId: 2586,
-          blocks: [{ id: "msg-11", type: "turn_interrupted", content: "" }],
-          maxMessageId: 11,
-        },
-      ],
-    });
+  it.each(["open", "replaced", "offline"] as const)(
+    "only clears the reconnect notice for a socket that stayed open during catch-up (%s)",
+    async (state) => {
+      const connection = makeOpenConnection();
+      const ctx = createCtx(createSession([makeBlock("msg-10", "working"), reconnectNotice], 10));
+      const transport = ctx.transport.ensure("s1");
+      if (state !== "offline") transport.conn = connection;
+      apiMocks.getFeatureAgentState.mockResolvedValue({
+        sessions: [
+          {
+            sessionDbId: 2586,
+            blocks: [{ id: "msg-11", type: "turn_interrupted", content: "" }],
+            maxMessageId: 11,
+          },
+        ],
+      });
 
-    await resyncMessagesOnReconnect(ctx, "s1");
+      const pending = resyncMessagesOnReconnect(ctx, "s1");
+      if (state === "replaced") transport.conn = makeOpenConnection();
+      await pending;
 
-    expect(ctx.get().sessions.s1.blocks.map((b) => b.id)).toContain("ws-err-close-1");
-  });
+      expect(ctx.get().sessions.s1.blocks.some((b) => b.id === reconnectNotice.id)).toBe(
+        state !== "open",
+      );
+    },
+  );
 
   it("de-dupes messages already received live while using the snapshot cursor", async () => {
     // A live message is present, but only the completed snapshot cursor is a
@@ -141,6 +164,79 @@ describe("resyncMessagesOnReconnect", () => {
     expect(session.lastAppliedMessageId).toBe(11);
     // The overlapping fetch is reconciled rather than skipped.
     expect(apiMocks.getFeatureAgentState).toHaveBeenCalledWith(1077, afterCursor(10, 7));
+  });
+
+  it("reads beyond an older socket's in-flight snapshot after another reconnect", async () => {
+    const ctx = createCtx(createSession([makeBlock("msg-10", "before")], 10));
+    const oldRead = Promise.withResolvers<unknown>();
+    const transport = ctx.transport.ensure("s1");
+    const socket = makeOpenConnection();
+    transport.conn = socket;
+    apiMocks.getFeatureAgentState.mockReturnValueOnce(oldRead.promise).mockResolvedValueOnce({
+      sessions: [
+        { sessionDbId: 2586, blocks: [makeBlock("msg-12", "second gap")], maxMessageId: 12 },
+      ],
+    });
+    const first = resyncMessagesOnReconnect(ctx, "s1");
+    transport.conn = makeOpenConnection();
+    const second = resyncMessagesOnReconnect(ctx, "s1");
+    expect(resyncMessagesOnReconnect(ctx, "s1")).toBe(second);
+    expect(apiMocks.getFeatureAgentState).toHaveBeenCalledTimes(1);
+    oldRead.resolve({
+      sessions: [
+        { sessionDbId: 2586, blocks: [makeBlock("msg-11", "first gap")], maxMessageId: 11 },
+      ],
+    });
+    await Promise.all([first, second]);
+    expect(apiMocks.getFeatureAgentState.mock.calls).toEqual([
+      [1077, afterCursor(10, 7)],
+      [1077, afterCursor(11, 7)],
+    ]);
+    expect(ctx.getSession("s1").blocks.map((b) => b.id)).toEqual(["msg-10", "msg-11", "msg-12"]);
+  });
+
+  it("does not apply an old session's rows when the same socket binds to another session", async () => {
+    const ctx = createCtx(createSession([], 10));
+    ctx.transport.ensure("s1").conn = makeOpenConnection();
+    const old = Promise.withResolvers<unknown>();
+    apiMocks.getFeatureAgentState.mockReturnValueOnce(old.promise).mockResolvedValueOnce({
+      sessions: [{ sessionDbId: 2587, blocks: [makeBlock("msg-12", "current")], maxMessageId: 12 }],
+    });
+    const first = resyncMessagesOnReconnect(ctx, "s1");
+    ctx.getSession("s1").sessionDbId = 2587;
+    const rebound = resyncMessagesOnReconnect(ctx, "s1");
+    old.resolve({
+      sessions: [{ sessionDbId: 2586, blocks: [makeBlock("msg-11", "stale")], maxMessageId: 11 }],
+    });
+    await Promise.all([first, rebound]);
+    expect(ctx.getSession("s1").blocks.map((b) => b.content)).toEqual(["current"]);
+  });
+
+  it("keeps an earlier gap retryable when a targeted CLI sync succeeds", async () => {
+    const ctx = createCtx(createSession([makeBlock("msg-10", "before")], 10));
+    ctx.transport.ensure("s1").conn = makeOpenConnection();
+    apiMocks.getFeatureAgentState
+      .mockResolvedValueOnce({ sessions: [] })
+      .mockResolvedValueOnce({
+        sessions: [{ sessionDbId: 2586, blocks: [makeBlock("msg-12", "CLI")], maxMessageId: 12 }],
+      })
+      .mockResolvedValueOnce({
+        sessions: [
+          {
+            sessionDbId: 2586,
+            blocks: [makeBlock("msg-11", "missed"), makeBlock("msg-12", "CLI")],
+            maxMessageId: 12,
+          },
+        ],
+      });
+    await resyncMessagesOnReconnect(ctx, "s1");
+    await resyncMessagesOnReconnect(ctx, "s1", { featureId: 1077, sessionDbId: 2586, cursor: 11 });
+    expect(ctx.getSession("s1").historyLoadFailure).not.toBeNull();
+    expect(ctx.getSession("s1").lastAppliedMessageId).toBe(10);
+    await resyncMessagesOnReconnect(ctx, "s1");
+    expect(apiMocks.getFeatureAgentState.mock.lastCall).toEqual([1077, afterCursor(10, 7)]);
+    expect(ctx.getSession("s1").blocks.map((b) => b.id)).toEqual(["msg-10", "msg-11", "msg-12"]);
+    expect(ctx.getSession("s1").historyLoadFailure).toBeNull();
   });
 
   it("does not treat an explicitly stamped live DB id as a gap-free cursor", async () => {
@@ -247,6 +343,46 @@ describe("resyncMessagesOnReconnect", () => {
 
     expect(ctx.get().sessions.s1.blocks[0].promptDeliveryState).toBe("delivery_unknown");
     expect(apiMocks.getFeatureAgentState).toHaveBeenCalledWith(1077, afterCursor(10, 7));
+  });
+
+  it("recovers separate receipts across two steers without moving their streamed answers", async () => {
+    const pending = (id: number): AgentBlockData => ({
+      id: `msg-${id}`,
+      type: "user_message",
+      content: `request ${id}`,
+      messageDbId: id,
+      messageUuid: crypto.randomUUID(),
+      promptDeliveryState: "pending_agent",
+    });
+    const first = pending(12);
+    const second = pending(14);
+    const answer = makeBlock("msg-13", "first response");
+    const ctx = createCtx({
+      ...createSession([first, answer, second], 15),
+      promptReceiptsAtSubmission: true,
+    });
+    apiMocks.getFeatureAgentState.mockResolvedValue({
+      sessions: [
+        {
+          sessionDbId: 2586,
+          maxMessageId: 16,
+          blocks: [
+            { ...first, promptDeliveryState: "received_agent" },
+            answer,
+            { ...second, promptDeliveryState: "delivery_failed" },
+            makeBlock("msg-16", "original command returned"),
+          ],
+        },
+      ],
+    });
+    await resyncMessagesOnReconnect(ctx, "s1");
+    expect(apiMocks.getFeatureAgentState).toHaveBeenCalledWith(1077, afterCursor(11, 7));
+    expect(ctx.getSession("s1").rootBlocks.map((b) => [b.id, b.promptDeliveryState])).toEqual([
+      ["msg-12", "received_agent"],
+      ["msg-13", undefined],
+      ["msg-14", "delivery_failed"],
+      ["msg-16", undefined],
+    ]);
   });
 
   it("coalesces concurrent reconnect and gap resyncs", async () => {
@@ -466,8 +602,120 @@ describe("resyncMessagesOnReconnect", () => {
       sessions: [{ sessionDbId: 2586, blocks: [makeBlock("msg-1", "restored")], maxMessageId: 1 }],
     });
     await resyncMessagesOnReconnect(ctx, "s1");
-    expect(apiMocks.getFeatureAgentState).toHaveBeenCalledWith(1077);
+    expect(apiMocks.getFeatureAgentState).toHaveBeenCalledWith(1077, { session: 2586 });
     expect(ctx.get().sessions.s1.blocks.map((block) => block.id)).toEqual(["msg-1"]);
+  });
+});
+
+describe("a resync read without an open socket", () => {
+  beforeEach(() => {
+    apiMocks.getFeatureAgentState.mockReset();
+  });
+
+  const caughtUp = {
+    sessions: [{ sessionDbId: 2586, blocks: [makeBlock("msg-11", "missed")], maxMessageId: 11 }],
+  };
+  const earlierFailure: HistoryLoadFailure = {
+    resyncSessionDbId: 2586,
+    retrying: false,
+    message: "Network Error",
+  };
+
+  function interruptedSession(historyLoadFailure: HistoryLoadFailure | null = null) {
+    const session = createSession([makeBlock("msg-10", "before"), reconnectNotice], 10);
+    return createCtx({ ...session, historyLoadFailure });
+  }
+
+  /** The service is closing the socket: still current, no longer open. */
+  function closingSocket() {
+    const ctx = interruptedSession();
+    const transport = ctx.transport.ensure("s1");
+    transport.conn = { ...makeOpenConnection(), isOpen: () => false };
+    return { ctx, transport };
+  }
+
+  /** A socket still opening; `open()` opens it, and its own resync then follows. */
+  function connectingSocket(historyLoadFailure: HistoryLoadFailure | null = null) {
+    const ctx = interruptedSession(historyLoadFailure);
+    let open = false;
+    ctx.transport.ensure("s1").conn = {
+      ...makeOpenConnection(),
+      isOpen: () => open,
+      isConnecting: () => !open,
+    };
+    const opened = () => {
+      open = true;
+      // The socket's own resync on open joins the read already in flight.
+      return resyncMessagesOnReconnect(ctx, "s1");
+    };
+    return { ctx, opened };
+  }
+
+  it.each([
+    {
+      name: "a network error, left to the reconnect",
+      failure: new AxiosError("Network Error", "ERR_NETWORK"),
+      shown: null,
+    },
+    {
+      name: "a service error, shown at once",
+      failure: new AxiosError("Request failed with status code 500", "ERR_BAD_RESPONSE"),
+      shown: {
+        resyncSessionDbId: 2586,
+        retrying: false,
+        message: "Request failed with status code 500",
+      },
+    },
+  ])("settles on $name until the reopened socket catches up", async ({ failure, shown }) => {
+    const { ctx, transport } = closingSocket();
+    apiMocks.getFeatureAgentState.mockRejectedValueOnce(failure).mockResolvedValueOnce(caughtUp);
+
+    await expect(resyncMessagesOnReconnect(ctx, "s1")).resolves.toBeUndefined();
+    expect(ctx.getSession("s1").historyLoadFailure).toEqual(shown);
+    expect(ctx.getSession("s1").lastAppliedMessageId).toBe(10);
+    expect(ctx.getSession("s1").blocks.map((b) => b.id)).toEqual(["msg-10", reconnectNotice.id]);
+
+    transport.conn = makeOpenConnection();
+    await resyncMessagesOnReconnect(ctx, "s1");
+    expect(ctx.getSession("s1").historyLoadFailure).toBeNull();
+    expect(ctx.getSession("s1").lastAppliedMessageId).toBe(11);
+    expect(ctx.getSession("s1").blocks.map((b) => b.id)).toEqual(["msg-10", "msg-11"]);
+  });
+
+  it("gives a read that began before its socket opened the connected retry", async () => {
+    const { ctx, opened } = connectingSocket();
+    const beforeOpen = Promise.withResolvers<unknown>();
+    apiMocks.getFeatureAgentState
+      .mockReturnValueOnce(beforeOpen.promise)
+      .mockResolvedValueOnce(caughtUp);
+    const pending = resyncMessagesOnReconnect(ctx, "s1");
+    expect(opened()).toBe(pending);
+    beforeOpen.reject(new AxiosError("Network Error", "ERR_NETWORK"));
+    await pending;
+    expect(apiMocks.getFeatureAgentState).toHaveBeenCalledTimes(2);
+    expect(ctx.getSession("s1").blocks.map((b) => b.id)).toEqual(["msg-10", "msg-11"]);
+    expect(ctx.getSession("s1").historyLoadFailure).toBeNull();
+  });
+
+  it("clears an earlier failure when a read that began before its socket opened succeeds", async () => {
+    const { ctx, opened } = connectingSocket(earlierFailure);
+    const beforeOpen = Promise.withResolvers<unknown>();
+    apiMocks.getFeatureAgentState.mockReturnValueOnce(beforeOpen.promise);
+    const pending = resyncMessagesOnReconnect(ctx, "s1");
+    expect(opened()).toBe(pending);
+    beforeOpen.resolve(caughtUp);
+    await pending;
+    expect(apiMocks.getFeatureAgentState).toHaveBeenCalledTimes(1);
+    expect(ctx.getSession("s1").blocks.map((b) => b.id)).toEqual(["msg-10", "msg-11"]);
+    expect(ctx.getSession("s1").historyLoadFailure).toBeNull();
+  });
+
+  it("keeps an earlier failure when the read succeeds with the socket still down", async () => {
+    const { ctx } = connectingSocket(earlierFailure);
+    apiMocks.getFeatureAgentState.mockResolvedValueOnce(caughtUp);
+    await resyncMessagesOnReconnect(ctx, "s1");
+    expect(ctx.getSession("s1").lastAppliedMessageId).toBe(11);
+    expect(ctx.getSession("s1").historyLoadFailure).toEqual(earlierFailure);
   });
 });
 
@@ -501,6 +749,7 @@ describe("repairPersistedBlocksAfterTurn", () => {
 
     await repairPersistedBlocksAfterTurn(ctx, "s1");
 
+    expect(apiMocks.getFeatureAgentState).toHaveBeenCalledWith(1077, { session: 2586 });
     const repairedParent = ctx.get().sessions.s1.blocks[0];
     expect(repairedParent.childBlocks?.map((c) => c.id)).toEqual(["child-a", "child-b", "child-c"]);
   });

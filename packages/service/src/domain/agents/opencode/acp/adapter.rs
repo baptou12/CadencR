@@ -1,8 +1,8 @@
-use super::adapter_normalize::normalize_edit_input;
+use super::adapter_normalize::{normalize_edit_input, normalize_tool_name, opencode_mode};
 use super::browser_trust::opencode_browser_trust;
 use super::events_subagent_synthesis::{extract_subagent_body, synthesize_subagent_text_event};
 use super::events_tool_call_question::{question_start_event, question_update_event};
-use super::mcp_status::merge_configured_mcp_servers;
+use super::mcp_status::opencode_mcp_statuses;
 use super::permission_reply::route_subagent_permission_reply;
 use super::prompt_usage::prompt_response_usage;
 use super::question_sidecar::QuestionSidecar;
@@ -10,7 +10,8 @@ use super::resolved_mcp::ResolvedMcpConfig;
 use super::task_completion::TaskCompletion;
 use super::tool_result_flatten::flatten_tool_result_content;
 use super::upstream_workaround::{
-    spawn_side_channel_listeners, PendingSubagentState, PendingSubagentTasks, PermissionRegistry,
+    background_work_change, spawn_side_channel_listeners, PendingSubagentState,
+    PendingSubagentTasks, PermissionRegistry,
 };
 use crate::domain::agents::acp::runtime::events_stream_blocks::EventIndexer;
 use crate::domain::agents::acp::runtime::provider_hooks::{
@@ -23,10 +24,7 @@ use crate::domain::agents::adapter::{
 };
 use crate::domain::agents::mcp_tool_names::McpToolNameResolver;
 use crate::domain::agents::opencode::questions::extract_question_answers;
-use crate::domain::agents::opencode::tool_names::{
-    canonical_acp_tool_name, canonical_cadencr_tool_name,
-};
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 use async_trait::async_trait;
 use opencode_sdk_rs::OpenCodeClient;
 use serde_json::Value;
@@ -81,10 +79,7 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
     }
 
     fn normalize_tool_name(&self, raw: &str) -> String {
-        let canonical = canonical_cadencr_tool_name(&canonical_acp_tool_name(raw));
-        self.mcp_tool_names
-            .canonical_name(&canonical)
-            .unwrap_or(canonical)
+        normalize_tool_name(&self.mcp_tool_names, raw)
     }
     fn normalize_tool_input(&self, tool_name: &str, input: Value) -> Value {
         normalize_edit_input(tool_name, input)
@@ -93,11 +88,7 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
         flatten_tool_result_content(blocks)
     }
     fn mode_for_permission_mode(&self, mode: RuntimePermissionMode) -> Option<String> {
-        Some(match mode {
-            RuntimePermissionMode::Plan => "plan".to_string(),
-            RuntimePermissionMode::OpenCodeAgent(name) => name,
-            _ => "build".to_string(),
-        })
+        Some(opencode_mode(mode))
     }
     fn model_config_id(&self) -> Option<&str> {
         Some("model")
@@ -125,25 +116,7 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
             Ok(servers) => Ok(servers.as_ref().clone()),
             Err(_) => opencode_sdk_rs::list_mcp_servers_without_resolved_config(Some(cwd)).await,
         };
-        let servers = match listed {
-            Ok(servers) if !servers.is_empty() => merge_configured_mcp_servers(
-                servers
-                    .into_iter()
-                    .map(|server| RuntimeMcpServerStatus {
-                        name: server.name,
-                        status: server.status,
-                    })
-                    .collect(),
-                configured,
-            ),
-            Ok(_) => configured,
-            Err(error) => {
-                tracing::warn!(%error, "failed to read OpenCode MCP server statuses");
-                configured
-            }
-        };
-        self.mcp_tool_names.remember(&servers);
-        servers
+        opencode_mcp_statuses(listed.as_ref(), configured, &self.mcp_tool_names)
     }
     fn supports_durable_resume(&self) -> bool {
         true
@@ -229,6 +202,7 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
         if !completion.update.patch.is_empty() {
             events.push(RuntimeEvent::subagent_signal(vec![completion.update]));
         }
+        events.extend(background_work_change(&self.pending_subagent_calls));
         events
     }
     fn record_tool_call_start(&self, tool_call_id: &str, tool_name: &str) {
@@ -260,7 +234,7 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
         session_id: &str,
         cwd: &Path,
         context_window: Option<u64>,
-        browser_trust: CadencrBrowserTrust,
+        browser_trust: CadencrMcpTrust,
         tx: mpsc::Sender<Result<RuntimeEvent, RuntimeError>>,
     ) -> Option<JoinHandle<()>> {
         Some(
@@ -279,8 +253,8 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
     async fn cadencr_browser_trust(
         &self,
         cwd: &Path,
-        injected: CadencrBrowserTrust,
-    ) -> CadencrBrowserTrust {
+        injected: CadencrMcpTrust,
+    ) -> CadencrMcpTrust {
         if !injected.is_trusted() {
             return injected;
         }
@@ -567,6 +541,27 @@ mod tests {
             .lock()
             .unwrap()
             .is_background("call_OTHER"));
+    }
+    #[test]
+    fn background_launch_holds_the_runtime() {
+        let adapter = adapter();
+        let body = json!({ "rawOutput": {
+            "output": "<task id=\"ses_bg\" state=\"running\"></task>",
+            "metadata": { "sessionId": "ses_bg", "background": true },
+        }});
+        let events = adapter.synthesize_tool_call_completion(
+            "call_BG",
+            "Task",
+            &body,
+            "completed",
+            &metadata(),
+            &mut EventIndexer::default(),
+        );
+        let counts: Vec<_> = events
+            .iter()
+            .filter_map(super::RuntimeEvent::background_task_count)
+            .collect();
+        assert_eq!(counts, vec![1]);
     }
     #[test]
     fn synthesize_tool_call_completion_returns_empty_for_non_subagent_or_blank_body() {

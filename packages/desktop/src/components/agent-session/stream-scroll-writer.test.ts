@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import type { VirtuosoHandle } from "react-virtuoso";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { suppressAutoScrollPin } from "@/lib/agent-scroll-suppression";
+import { popResize, pushResize } from "@/lib/resize-coordinator";
 import { StreamScrollWriter, streamScrollWriterFor } from "./stream-scroll-writer";
 
 const isIosMock = vi.fn(() => false);
@@ -23,13 +25,22 @@ function scrollerWith({ scrollTop = 0, scrollHeight = 2000, clientHeight = 400 }
   return { scroller, writes };
 }
 
-function ownedWriter(following: boolean) {
-  const owner = { following, prepareJump: vi.fn() };
+/** Gives `scroller` Virtuoso's item list holding one row; returns the row. */
+function withRow(scroller: HTMLElement): HTMLElement {
+  const list = document.createElement("div");
+  list.setAttribute("data-testid", "virtuoso-item-list");
+  scroller.appendChild(list);
+  return list.appendChild(document.createElement("div"));
+}
+
+function ownedWriter(following: boolean, { liveOutput = true } = {}) {
+  const owner = { following, liveOutput, prepareJump: vi.fn() };
   owner.prepareJump.mockImplementation(() => {
     owner.following = false;
   });
   const writer = new StreamScrollWriter({
     isFollowing: () => owner.following,
+    isLiveOutput: () => owner.liveOutput,
     prepareJump: owner.prepareJump,
   });
   return { writer, owner };
@@ -125,6 +136,112 @@ describe("StreamScrollWriter", () => {
 
     writer.detach();
     expect(Object.hasOwn(scroller, "scrollBy")).toBe(false);
+  });
+
+  it("follows growth with a glide: pinned at once, the rows held back and released", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const { scroller, writes } = scrollerWith({ scrollTop: 1568 });
+    const row = withRow(scroller);
+    const { writer } = ownedWriter(true);
+    writer.attach(scroller);
+
+    expect(writer.followBottom()).toBe(true);
+    expect(writes).toEqual([1600]);
+    expect(row.style.transform).toContain("32px");
+
+    // Bottom-stick lets go mid-glide: the rows stay where the reader sees them.
+    writer.releaseFollow();
+    expect(row.style.transform).toBe("");
+    expect(scroller.scrollTop).toBe(1568);
+  });
+
+  it("pins growth that is not the agent's live output without a glide", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+    const { scroller, writes } = scrollerWith({ scrollTop: 1568 });
+    const row = withRow(scroller);
+    // An image decoding in the last message of an idle conversation.
+    const { writer } = ownedWriter(true, { liveOutput: false });
+    writer.attach(scroller);
+
+    expect(writer.followBottom()).toBe(true);
+    expect(writes).toEqual([1600]);
+    expect(row.style.transform).toBe("");
+  });
+
+  it("does not glide a list laid out unpainted behind the opening preview", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+    const { scroller, writes } = scrollerWith({ scrollTop: 1568 });
+    scroller.style.visibility = "hidden";
+    const row = withRow(scroller);
+    document.body.appendChild(scroller);
+    try {
+      const { writer } = ownedWriter(true);
+      writer.attach(scroller);
+
+      expect(writer.followBottom()).toBe(true);
+      expect(writes).toEqual([1600]);
+      // Shown mid-glide, the rows would slide up under the reader's eyes.
+      expect(row.style.transform).toBe("");
+    } finally {
+      scroller.remove();
+    }
+  });
+
+  it("follows growth without a glide when animations are off", () => {
+    document.documentElement.dataset.animations = "off";
+    try {
+      const { scroller, writes } = scrollerWith({ scrollTop: 1568 });
+      const row = withRow(scroller);
+      const { writer } = ownedWriter(true);
+      writer.attach(scroller);
+
+      expect(writer.followBottom()).toBe(true);
+      expect(writes).toEqual([1600]);
+      expect(row.style.transform).toBe("");
+    } finally {
+      delete document.documentElement.dataset.animations;
+    }
+  });
+
+  it("answers Virtuoso's scrollBy with the bottom pin while following", () => {
+    const native = vi.spyOn(Element.prototype, "scrollBy").mockImplementation(() => {});
+    const { scroller, writes } = scrollerWith({ scrollTop: 1600 });
+    const { writer, owner } = ownedWriter(true);
+    writer.attach(scroller);
+
+    // A streaming row taller than the viewport grew: Virtuoso would move the
+    // view as if anchored to the top. The bottom already holds.
+    scroller.scrollBy({ top: 88 });
+    expect(native).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+
+    owner.following = false;
+    scroller.scrollBy({ top: 88 });
+    expect(native).toHaveBeenCalledOnce();
+  });
+
+  it("leaves Virtuoso's scrollBy native while bottom pins stand down", () => {
+    const native = vi.spyOn(Element.prototype, "scrollBy").mockImplementation(() => {});
+    const { scroller, writes } = scrollerWith({ scrollTop: 1500 });
+    const { writer } = ownedWriter(true);
+    writer.attach(scroller);
+
+    // A recap toggle animating its height: the reader's view must not move.
+    vi.spyOn(Date, "now").mockReturnValue(0);
+    suppressAutoScrollPin(1_000);
+    scroller.scrollBy({ top: -40 });
+    vi.mocked(Date.now).mockRestore();
+    // A split-pane drag: the resize coordinator owns scroll.
+    pushResize();
+    try {
+      scroller.scrollBy({ top: -40 });
+    } finally {
+      popResize();
+    }
+
+    expect(native).toHaveBeenCalledTimes(2);
+    expect(writes).toEqual([]);
   });
 
   it("is found from the scroller element, and a detached one shadows nothing", () => {

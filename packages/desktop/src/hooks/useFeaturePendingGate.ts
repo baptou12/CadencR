@@ -1,5 +1,7 @@
+import { translateUi, useUiTranslation } from "@/lib/i18n/ui";
 import { useMemo } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { isAxiosError } from "axios";
 import {
   getPendingGate,
   respondGate,
@@ -20,6 +22,11 @@ interface UseFeaturePendingGateOptions {
 
 interface UseFeaturePendingGateResult {
   gate: FeaturePendingGateResponse | undefined;
+  /**
+   * The session waits on a request no gate answers: the agent asked through
+   * an interactive UI (`project_ask_ui`), answered in the conversation only.
+   */
+  conversationOnly: boolean;
   isLoading: boolean;
   isError: boolean;
   errorMessage: string | null;
@@ -38,12 +45,14 @@ export function useFeaturePendingGate({
 
   const query = useQuery({
     queryKey: ["/api/features", featureId, "pending-gate", liveRequestId ?? ""],
-    queryFn: ({ signal }) => getPendingGate(featureId, signal),
+    queryFn: ({ signal }) => fetchOpenGate(featureId, signal),
     enabled: enabled && sample === null,
     retry: false,
     // A request id names one immutable request: rows remounting (scroll,
-    // expand) reuse its payload. Without an id, always ask again.
-    staleTime: liveRequestId ? Infinity : 0,
+    // expand) reuse its payload. Without an id, or while no gate is open yet
+    // (a restart clears it until the resumed turn raises it again), always
+    // ask again.
+    staleTime: ({ state }) => (liveRequestId && state.data ? Infinity : 0),
     // Pending gates are driven by WS status; window focus refetch is wasteful.
     refetchOnWindowFocus: false,
     // Drop unused payloads quickly — request ids rotate often.
@@ -54,15 +63,26 @@ export function useFeaturePendingGate({
     mutationFn: (decision: FeatureGateDecision) => {
       const requestId = query.data?.request_id;
       if (!requestId) {
-        return Promise.reject(new Error("No pending gate to answer"));
+        return Promise.reject(
+          new Error(translateUi("sidebar.gate.noGate", "No pending gate to answer")),
+        );
       }
       if (liveRequestId && requestId !== liveRequestId) {
-        return Promise.reject(new Error("Pending gate changed — refresh and try again"));
+        return Promise.reject(
+          new Error(
+            translateUi("sidebar.gate.changedGate", "Pending gate changed — refresh and try again"),
+          ),
+        );
       }
       return respondGate(featureId, { request_id: requestId, decision });
     },
     onError: (error: unknown) => {
-      toast.error(apiErrorMessage(error, "Could not answer pending request"));
+      toast.error(
+        apiErrorMessage(
+          error,
+          translateUi("sidebar.gate.answerFailed", "Could not answer pending request"),
+        ),
+      );
     },
     onSuccess: async (response) => {
       for (const [index, warning] of (response.warnings ?? []).entries()) {
@@ -76,34 +96,59 @@ export function useFeaturePendingGate({
     },
   });
 
+  const { t } = useUiTranslation();
   const respond = mutation.mutate;
   const isSubmitting = mutation.isPending;
-  const gateMatchesLive =
-    query.data != null && (liveRequestId == null || query.data.request_id === liveRequestId);
-  const gate = gateMatchesLive ? query.data : undefined;
+  const data = query.data ?? undefined;
+  const gate =
+    data && (liveRequestId == null || data.request_id === liveRequestId) ? data : undefined;
 
+  const conversationOnly = liveRequestId != null && query.data === null;
   const live = useMemo(
     () => ({
       gate,
+      conversationOnly,
       isLoading: query.isLoading,
       isError: query.isError && gate == null,
       errorMessage:
         query.isError && gate == null
-          ? apiErrorMessage(query.error, "Could not load pending request")
+          ? apiErrorMessage(
+              query.error,
+              t("sidebar.gate.loadFailed", "Could not load pending request"),
+            )
           : null,
       isSubmitting,
       respond,
     }),
-    [gate, isSubmitting, query.error, query.isError, query.isLoading, respond],
+    [conversationOnly, gate, isSubmitting, query.error, query.isError, query.isLoading, respond, t],
   );
   const sampled = useMemo(() => sample && sampleGate(sample, featureId), [sample, featureId]);
   return sampled ?? live;
+}
+
+/**
+ * The feature's open gate, or null when none is open: the service answers
+ * that with 404 (its documented contract), an ordinary answer here rather
+ * than a failure to show. It happens while a restart continuation re-raises
+ * the gate a row still shows, or right after the gate was answered.
+ */
+async function fetchOpenGate(
+  featureId: number,
+  signal: AbortSignal,
+): Promise<FeaturePendingGateResponse | null> {
+  try {
+    return await getPendingGate(featureId, signal);
+  } catch (error) {
+    if (isAxiosError(error) && error.response?.status === 404) return null;
+    throw error;
+  }
 }
 
 /** A display options preview sample: its request is local, answering it sends nothing. */
 function sampleGate(sample: SidebarSampleData, featureId: number): UseFeaturePendingGateResult {
   return {
     gate: sample.gates.get(featureId),
+    conversationOnly: false,
     isLoading: false,
     isError: false,
     errorMessage: null,

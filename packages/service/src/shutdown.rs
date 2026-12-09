@@ -14,6 +14,7 @@
 //! 3. Flush tracked provider-usage writes after the drain and teardown have
 //!    finished, including a final write detached from a cancelled stream task.
 
+use crate::shared::discard::SendIgnoreClosed;
 use std::future::Future;
 use std::time::Duration;
 
@@ -50,7 +51,7 @@ pub async fn stop_admitting_on_signal(
         None => wait_for_signal().await,
     }
     tracing::info!("Shutdown signal received, shutting down gracefully...");
-    let _ = drain_started.send(());
+    drain_started.send_ignore_closed(());
 }
 
 /// Serve until shutdown while tearing down background work alongside the
@@ -121,6 +122,7 @@ async fn stop_background_work(
     remote.stop().await;
 
     pty_manager.kill_all();
+    crate::domain::ws_session::runtime::prompt::close_prewarm_on_shutdown().await;
     crate::domain::agents::shutdown_runtime_servers().await;
     // Their process trees, not just their main processes (bounded).
     plugin_tab_backends.shutdown().await;

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { ArchivedFeatureList, ArchivedFeatureSection } from "@/components/ArchivedFeatureList";
 import { FeatureArchiveDialogs } from "@/components/FeatureArchiveDialogs";
 import {
@@ -55,6 +55,10 @@ export function ProjectFeatures(props: ProjectFeaturesProps) {
         ) : (
           <ArchivedFeatureList
             features={controller.archivedFeatures}
+            count={controller.archivedCount}
+            isLoading={controller.isArchivedLoading}
+            error={controller.archivedError}
+            onRetry={controller.refetchArchived}
             expanded={controller.showArchived}
             onToggle={controller.toggleArchived}
             renderFeature={controller.renderFeature}
@@ -70,7 +74,7 @@ function DormantFeatureList({ controller }: { controller: ProjectFeaturesControl
   const [expanded, setExpanded] = useState(false);
   return (
     <ArchivedFeatureSection
-      label="Dormant"
+      dormant
       features={controller.dormantFeatures}
       expanded={expanded}
       onToggle={() => setExpanded((open) => !open)}
@@ -87,12 +91,14 @@ function ProjectFeatureDialogs({
   projectId: number;
   controller: ProjectFeaturesController;
 }) {
+  const { setConfirmFeatureId } = controller;
+  const close = useCallback(() => setConfirmFeatureId(null), [setConfirmFeatureId]);
   return (
     <FeatureArchiveDialogs
       projectId={projectId}
       confirmFeatureId={controller.confirmFeatureId}
       confirmation={controller.confirmation}
-      onClose={() => controller.setConfirmFeatureId(null)}
+      onClose={close}
       onArchive={controller.actions.archiveFeature}
       onDelete={controller.actions.deleteFeature}
     />

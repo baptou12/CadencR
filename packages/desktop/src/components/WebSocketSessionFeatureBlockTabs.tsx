@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useMemo, useRef, type ReactElement } from "react";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import { useCallback, useMemo, useRef, type ReactElement } from "react";
 import {
   CodeIcon,
   FileTextIcon,
@@ -6,10 +7,8 @@ import {
   GlobeIcon,
   TerminalIcon,
 } from "lucide-react";
-import { FeatureGitTab } from "@/components/FeatureGitTab";
-import { FeatureTerminalTab } from "@/components/FeatureTerminalTab";
 import { AgentBrowserActivityDot } from "@/components/feature-layout/AgentBrowserActivityDot";
-import { GitBadge } from "@/components/feature-layout/GitBadge";
+import { GitBadge, GitBarBadge } from "@/components/feature-layout/GitBadge";
 import {
   OpenDiffInEditorProvider,
   type OpenDiffInEditor,
@@ -23,17 +22,27 @@ import {
 } from "@/components/WebSocketSessionFeatureBlockHooks";
 import type { NonAgentTabReadiness } from "@/components/useAgentFirstNonAgentWork";
 import { usePluginTabDefs, type PluginTabDefs } from "@/components/plugin-tabs/usePluginTabDefs";
+import { LazyBoundary } from "@/components/lazy/LazyBoundary";
+import { LazyFeatureTerminalTab } from "@/components/LazyFeatureTerminalTab";
+import { lazyChunk } from "@/components/lazy/lazy-chunk";
 import { useAgentTab } from "./WebSocketSessionAgentTab";
-const FeatureEditorTab = lazy(() => import("@/components/editor/FeatureEditorTab"));
-const FeaturePreviewTab = lazy(() =>
-  import("@/components/document-preview/FeaturePreviewTab").then((module) => ({
-    default: module.FeaturePreviewTab,
-  })),
+
+// Every side tab's body is its own chunk: a conversation's first paint shows
+// only the agent, and the tabs mount a few frames later (`tabReady`). The
+// terminal's is in `LazyFeatureTerminalTab`, which keeps an early `activate`.
+const FeatureGitTab = lazyChunk(() =>
+  import("@/components/FeatureGitTab").then((module) => module.FeatureGitTab),
 );
-const BrowserWorkspaceTab = lazy(() =>
-  import("@/components/BrowserWorkspaceTab").then((module) => ({
-    default: module.BrowserWorkspaceTab,
-  })),
+const FeatureEditorTab = lazyChunk(() =>
+  import("@/components/editor/FeatureEditorTab").then((module) => module.default),
+);
+const FeaturePreviewTab = lazyChunk(() =>
+  import("@/components/document-preview/FeaturePreviewTab").then(
+    (module) => module.FeaturePreviewTab,
+  ),
+);
+const BrowserWorkspaceTab = lazyChunk(() =>
+  import("@/components/BrowserWorkspaceTab").then((module) => module.BrowserWorkspaceTab),
 );
 
 export interface UseSessionTabsArgs {
@@ -50,6 +59,11 @@ export interface UseSessionTabsArgs {
   agentVisible: boolean;
   /** Per-kind readiness; tabs reveal in priority order after the agent paints. */
   tabReady: NonAgentTabReadiness;
+  /**
+   * Custom tabs (placed, or shown in a built-in's place) open and close with
+   * the side tabs' gate, all at once: no stagger.
+   */
+  pluginTabsReady: boolean;
   hotkeysEnabled: boolean;
   sendFromGitTab: (message: string) => void;
   /** Opener for file references clicked inside the agent conversation. */
@@ -59,6 +73,11 @@ export interface UseSessionTabsArgs {
    * an embedded unified-grid card shows built-ins only.
    */
   pluginTabsEnabled: boolean;
+  /**
+   * Paint the transcript's tail in the workspace's first commit. Only the
+   * feature route: a grid of embedded cards mounts many transcripts at once.
+   */
+  openingPreview: boolean;
 }
 
 export function useSessionTabs(args: UseSessionTabsArgs): FeatureTabs {
@@ -92,13 +111,37 @@ function replaced(builtin: FeatureTabDef, replacement: FeatureTabDef | undefined
 }
 
 function useSessionPluginTabs(args: UseSessionTabsArgs): PluginTabDefs {
-  const { featureId, projectId, data, pluginTabsEnabled } = args;
-  return usePluginTabDefs({
+  const { featureId, projectId, data, pluginTabsEnabled, pluginTabsReady } = args;
+  const defs = usePluginTabDefs({
     featureId,
     projectId,
     contextData: data,
     enabled: pluginTabsEnabled,
   });
+  return useMemo(
+    () => (pluginTabsReady ? defs : deferredPluginTabs(defs)),
+    [defs, pluginTabsReady],
+  );
+}
+
+/** The same tabs, their content waiting behind the gate (`DeferredTabContent`). */
+function deferredPluginTabs({ plugin, replacements }: PluginTabDefs): PluginTabDefs {
+  return { plugin: deferredDefs(plugin), replacements: deferredDefs(replacements) };
+}
+
+function deferredDefs<K extends string>(
+  defs: Partial<Record<K, FeatureTabDef>>,
+): Partial<Record<K, FeatureTabDef>> {
+  const deferred: Partial<Record<K, FeatureTabDef>> = {};
+  for (const tab in defs) {
+    const def: FeatureTabDef | undefined = defs[tab];
+    if (def) deferred[tab] = withDeferredContent(def);
+  }
+  return deferred;
+}
+
+function withDeferredContent(def: FeatureTabDef): FeatureTabDef {
+  return { ...def, content: <DeferredTabContent label={def.label} /> };
 }
 
 /**
@@ -123,18 +166,20 @@ function useAgentFileLinksTab(tab: FeatureTabDef, openFile: OpenDiffInEditor): F
 function useTerminalTab(args: UseSessionTabsArgs): FeatureTabDef {
   const { featureId, projectId, refs } = args;
   const terminalReady = args.tabReady.terminal;
+  const { t } = useUiTranslation();
+  const label = t("conversation.webSocketSessionFeatureBlockTabs.terminalTab", "Terminal");
   return useMemo(
     () => ({
-      label: "Terminal",
+      label,
       Icon: TerminalIcon,
       shortcutId: "pane-terminal",
       content: terminalReady ? (
-        <FeatureTerminalTab ref={refs.terminal} featureId={featureId} projectId={projectId} />
+        <LazyFeatureTerminalTab ref={refs.terminal} featureId={featureId} projectId={projectId} />
       ) : (
-        <DeferredTabContent label="Terminal" />
+        <DeferredTabContent label={label} />
       ),
     }),
-    [featureId, terminalReady, projectId, refs.terminal],
+    [label, featureId, terminalReady, projectId, refs.terminal],
   );
 }
 
@@ -150,24 +195,29 @@ function useGitTab(args: UseSessionTabsArgs): FeatureTabDef {
     (message: string): void => sendFromGitTabRef.current(message),
     [],
   );
+  const { t } = useUiTranslation();
+  const label = t("conversation.webSocketSessionFeatureBlockTabs.gitTab", "Git");
   return useMemo(
     () => ({
-      label: "Git",
+      label,
       Icon: GitCompareArrowsIcon,
       shortcutId: "pane-git",
       badge: <GitBadge featureId={featureId} gitBranch={data.gitBranch} />,
+      barBadge: <GitBarBadge featureId={featureId} />,
       content: gitReady ? (
-        <FeatureGitTab
-          featureId={featureId}
-          projectId={projectId}
-          diffMode="worktree"
-          onSendComments={handleSendComments}
-        />
+        <LazyBoundary label={label}>
+          <FeatureGitTab
+            featureId={featureId}
+            projectId={projectId}
+            diffMode="worktree"
+            onSendComments={handleSendComments}
+          />
+        </LazyBoundary>
       ) : (
-        <DeferredTabContent label="Git" />
+        <DeferredTabContent label={label} />
       ),
     }),
-    [data.gitBranch, featureId, gitReady, handleSendComments, projectId],
+    [label, data.gitBranch, featureId, gitReady, handleSendComments, projectId],
   );
 }
 
@@ -190,40 +240,44 @@ function useBrowserTab(args: UseSessionTabsArgs): FeatureTabDef {
       }),
     [controls],
   );
+  const { t } = useUiTranslation();
+  const label = t("conversation.webSocketSessionFeatureBlockTabs.browserTab", "Browser");
   return useMemo(
     () => ({
-      label: "Browser",
+      label,
       Icon: GlobeIcon,
       shortcutId: "pane-browser",
       badge: <AgentBrowserActivityDot featureId={featureId} />,
       content: browserReady ? (
-        <Suspense fallback={null}>
+        <LazyBoundary label={label}>
           <BrowserWorkspaceTab scopeId={featureId} onSendContext={sendContext} />
-        </Suspense>
+        </LazyBoundary>
       ) : (
-        <DeferredTabContent label="Browser" />
+        <DeferredTabContent label={label} />
       ),
     }),
-    [featureId, browserReady, sendContext],
+    [label, featureId, browserReady, sendContext],
   );
 }
 
 function usePreviewTab(args: UseSessionTabsArgs): FeatureTabDef {
   const { featureId, projectId } = args;
   const previewReady = args.tabReady.preview;
+  const { t } = useUiTranslation();
+  const label = t("conversation.webSocketSessionFeatureBlockTabs.previewTab", "Preview");
   return useMemo(
     () => ({
-      label: "Preview",
+      label,
       Icon: FileTextIcon,
       content: previewReady ? (
-        <Suspense fallback={null}>
+        <LazyBoundary label={label}>
           <FeaturePreviewTab featureId={featureId} projectId={projectId} />
-        </Suspense>
+        </LazyBoundary>
       ) : (
-        <DeferredTabContent label="Preview" />
+        <DeferredTabContent label={label} />
       ),
     }),
-    [featureId, previewReady, projectId],
+    [label, featureId, previewReady, projectId],
   );
 }
 
@@ -231,32 +285,35 @@ function useEditorTab(args: UseSessionTabsArgs): FeatureTabDef {
   const { featureId, projectId, data, refs } = args;
   const editorReady = args.tabReady.editor;
   const projectPathOrCwd = data.effectiveCwd ?? data.projectPath;
+  const { t } = useUiTranslation();
+  const label = t("conversation.webSocketSessionFeatureBlockTabs.editorTab", "Editor");
   return useMemo(
     () => ({
-      label: "Editor",
+      label,
       Icon: CodeIcon,
       shortcutId: "pane-editor",
       content: !editorReady ? (
-        <DeferredTabContent label="Editor" />
+        <DeferredTabContent label={label} />
       ) : projectPathOrCwd ? (
-        <Suspense fallback={null}>
+        <LazyBoundary label={label}>
           <FeatureEditorTab
             ref={refs.editor}
             featureId={featureId}
             projectId={projectId}
             projectPath={projectPathOrCwd}
           />
-        </Suspense>
+        </LazyBoundary>
       ) : null,
     }),
-    [featureId, editorReady, projectId, projectPathOrCwd, refs.editor],
+    [label, featureId, editorReady, projectId, projectPathOrCwd, refs.editor],
   );
 }
 
+/**
+ * A side panel waiting for its turn to mount, a few frames behind the
+ * conversation (`useStaggeredTabReadiness`). Empty on purpose: it is on screen
+ * for less time than a message would take to read.
+ */
 function DeferredTabContent({ label }: { label: string }): ReactElement {
-  return (
-    <div className="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">
-      Loading {label} after the conversation…
-    </div>
-  );
+  return <div className="h-full" data-deferred-tab={label} aria-busy="true" />;
 }

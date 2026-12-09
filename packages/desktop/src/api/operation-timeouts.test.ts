@@ -3,9 +3,38 @@ import { customInstance } from "./client";
 import {
   agentExtensionOperationTimeout,
   archiveOperationTimeout,
+  autoNameOperationTimeout,
+  isNoTimeoutPath,
   neovimOperationTimeout,
   projectUpdateOperationTimeout,
 } from "./operation-timeouts";
+
+describe("auto-rename request timeout", () => {
+  it.each(["/api/features/42/auto-name", "/api/features/42/auto-name?source=title"])(
+    "waits for the service deadlines for %s",
+    async (url) => {
+      const timeout = await customInstance<number>({
+        method: "POST",
+        url,
+        adapter: async (config) => ({
+          data: config.timeout,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config,
+        }),
+      });
+      expect(timeout).toBe(180000);
+    },
+  );
+
+  it.each([
+    { method: "GET", url: "/api/features/42/auto-name" },
+    { method: "POST", url: "/api/features/42/auto-name-history" },
+  ])("keeps $method $url on its normal timeout", (config) => {
+    expect(autoNameOperationTimeout(config)).toBeUndefined();
+  });
+});
 
 describe("Neovim initialization request timeout", () => {
   it.each(["/api/neovim/start", "/api/features/7/neovim/open"])(
@@ -102,5 +131,55 @@ describe("project update request timeout", () => {
     { method: "PATCH", url: "/api/projects/7/settings" },
   ])("keeps $method $url on its normal timeout", (config) => {
     expect(projectUpdateOperationTimeout(config)).toBeUndefined();
+  });
+});
+
+describe("long-running git and LSP no-timeout paths", () => {
+  it.each([
+    "/api/git/commit",
+    "/api/git/push",
+    "/api/git/update-branch",
+    "/api/git/update-branch/continue",
+    "/api/git/update-branch/abort",
+    "/api/git/merge",
+    "/api/git/fetch",
+    "/api/git/fetch?feature_id=1",
+    "/api/lsp/sessions",
+  ])("disables the 30s Axios timeout for %s", async (url) => {
+    expect(isNoTimeoutPath(url)).toBe(true);
+    const timeout = await customInstance<number>({
+      method: "POST",
+      url,
+      adapter: async (config) => ({
+        data: config.timeout,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        config,
+      }),
+    });
+    expect(timeout).toBe(0);
+  });
+
+  it.each([
+    "/api/git/merge-conflicts",
+    "/api/git/commit-log",
+    "/api/git/commit-graph",
+    "/api/git/push-input",
+    "/api/git/status",
+  ])("does not match sibling prefix path %s", async (url) => {
+    expect(isNoTimeoutPath(url)).toBe(false);
+    const timeout = await customInstance<number>({
+      method: "GET",
+      url,
+      adapter: async (config) => ({
+        data: config.timeout,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        config,
+      }),
+    });
+    expect(timeout).toBe(30000);
   });
 });

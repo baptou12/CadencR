@@ -30,6 +30,7 @@ import type {
   BrowserSitePermissionRequest,
   BrowserStateSnapshot,
   BrowserTabMetadata,
+  BrowserAgentAccessRequest,
   BrowserAgentActivity,
 } from "@/shared/browser-types";
 import type { BrowserResponsiveRequest } from "@/shared/browser-responsive";
@@ -37,6 +38,7 @@ import type { PluginTabsBridge } from "@/shared/plugin-tab-host";
 
 export interface RuntimeConfig {
   baseUrl: string;
+  preferredLanguages?: readonly string[];
 }
 
 export type RouteType = "session";
@@ -83,13 +85,19 @@ export interface FileDropPayload {
 }
 
 export type { RendererErrorReportPayload } from "@/shared/renderer-error";
-import type { AppCloseChoice, AppCloseRequest } from "@/shared/app-close";
+import type { AppCloseAnswer, AppCloseRequest } from "@/shared/app-close";
 import type { ServiceStatus } from "@/shared/service-status";
 
 export interface CadencrDesktopBridge {
   isElectron: boolean;
   usesCustomWindowControls?: boolean;
   runtimeConfig: () => Promise<RuntimeConfig>;
+  /**
+   * The app painted its first useful frame on `background` (`#rrggbb`): the
+   * desktop shell shows its window, which opened hidden. Desktop only.
+   */
+  reportFirstFrame?: (background: string | null) => void;
+  setInterfaceLanguage: (locale: string) => Promise<void>;
   readFileBase64: (handle: string) => Promise<string>;
   suppressNextNativeContextMenu?: () => void;
   onFileDrop: (cb: (payload: FileDropPayload) => void) => () => void;
@@ -109,16 +117,24 @@ export interface CadencrDesktopBridge {
   onNotificationFailed: (cb: (payload: { reason: string }) => void) => () => void;
   onNotificationFallback: (cb: (payload: NotificationFallbackPayload) => void) => () => void;
   onCloseRequested: (cb: (request: AppCloseRequest) => void) => () => void;
-  confirmClose: (choice?: AppCloseChoice) => Promise<void>;
+  /** Carry out the close waiting on the user, with their answer for a quit. */
+  confirmClose: (id: number, answer: AppCloseAnswer) => Promise<void>;
   /** The close request arrived and the confirmation is on screen. */
-  acknowledgeCloseRequest: () => Promise<void>;
+  acknowledgeCloseRequest: (id: number) => Promise<void>;
   /** The user kept the app open: main forgets the close it was waiting on. */
-  cancelClose: () => Promise<void>;
+  cancelClose: (id: number) => Promise<void>;
   requestQuit: () => Promise<void>;
   /** The packaged service as main supervises it (always running off the shell). */
   serviceStatus: () => Promise<ServiceStatus>;
   restartService: () => Promise<void>;
   onServiceStatus: (cb: (status: ServiceStatus) => void) => () => void;
+  /**
+   * The main window's size and position could not be restored or saved
+   * (`WindowStateNotice[]`), drained once. Desktop only.
+   */
+  windowStateNotices?: () => Promise<unknown>;
+  /** Main has new window-state notices to drain. Desktop only. */
+  onWindowStateNotice?: (cb: () => void) => () => void;
   windowMinimize?: () => Promise<void>;
   windowToggleMaximize?: () => Promise<void>;
   windowClose?: () => Promise<void>;
@@ -147,6 +163,8 @@ export interface CadencrDesktopBridge {
   /** Starts a check; resolves with the state the main process moved to. */
   checkForUpdates: () => Promise<UpdateSnapshot>;
   installUpdate: () => Promise<void>;
+  /** Sets or clears the wish to install once agents finish; resolves with the new state. */
+  setInstallWhenAgentsFinish: (pending: boolean) => Promise<UpdateSnapshot>;
   fetchChangelog: (version: string) => Promise<string | null>;
   /** Bytes of an image committed to Cadencr's repo and referenced by release notes. */
   fetchChangelogImage: (src: string) => Promise<ChangelogImageBytes>;
@@ -215,6 +233,9 @@ export interface CadencrBrowserBridge extends CadencrDesktopBridge {
     shared: boolean,
   ) => Promise<BrowserSiteInfo>;
   resolveBrowserPermissionRequest: (requestId: string, allowed: boolean) => Promise<void>;
+  listBrowserAgentAccessRequests: (scopeId: number) => Promise<BrowserAgentAccessRequest[]>;
+  resolveBrowserAgentAccessRequest: (requestId: string, allowed: boolean) => Promise<void>;
+  clearBrowserError: (scopeId: number | null, tabId?: string | null) => Promise<void>;
   browserBack: (tabId: string) => Promise<void>;
   browserForward: (tabId: string) => Promise<void>;
   browserReload: (tabId: string) => Promise<void>;
@@ -248,6 +269,8 @@ export interface CadencrBrowserBridge extends CadencrDesktopBridge {
   onBrowserCommentBadgeClick: (cb: (event: BrowserCommentBadgeClick) => void) => () => void;
   onBrowserPermissionRequest: (cb: (request: BrowserSitePermissionRequest) => void) => () => void;
   onBrowserPermissionRequestCancelled: (cb: (event: { requestId: string }) => void) => () => void;
+  onBrowserAgentAccessRequest: (cb: (request: BrowserAgentAccessRequest) => void) => () => void;
+  onBrowserAgentAccessRequestCancelled: (cb: (event: { requestId: string }) => void) => () => void;
   onBrowserPopupRequestsChanged: (cb: (event: { scopeId: number }) => void) => () => void;
   onBrowserDownloadsChanged: (cb: (snapshot: BrowserDownloadSnapshot) => void) => () => void;
   onBrowserDownloadCounts: (cb: (counts: Record<number, number>) => void) => () => void;

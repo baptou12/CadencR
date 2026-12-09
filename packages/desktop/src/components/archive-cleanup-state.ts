@@ -1,3 +1,4 @@
+import { type UiTranslator, useUiTranslation } from "@/lib/i18n/ui";
 import {
   useCallback,
   useEffect,
@@ -49,18 +50,23 @@ interface ArchiveCleanupState {
 }
 
 export function useArchiveCleanupState(args: ArchiveCleanupStateArgs): ArchiveCleanupState {
+  const { t } = useUiTranslation();
   const [removeWorktree, setRemoveWorktree] = useState(false);
   const [removeBranch, setRemoveBranch] = useState(false);
   const { branchCheck, gitStatus, noWorktreeBranchMode } = useArchiveCleanupQueries(
     args,
+    removeWorktree,
     removeBranch,
   );
-  const branchSafety = getBranchCleanupSafety({
-    data: branchCheck.data,
-    isLoading: branchCheck.isLoading,
-    noWorktreeBranchMode,
-    removeBranch,
-  });
+  const branchSafety = getBranchCleanupSafety(
+    {
+      data: branchCheck.data,
+      isLoading: branchCheck.isLoading,
+      noWorktreeBranchMode,
+      removeBranch,
+    },
+    t,
+  );
   const isCheckingWorktree = removeWorktree && args.hasLiveWorktree && gitStatus.isLoading;
   const forceWorktreeDelete =
     removeWorktree &&
@@ -97,12 +103,14 @@ export function useArchiveCleanupState(args: ArchiveCleanupStateArgs): ArchiveCl
       forceWorktreeDelete,
       isCheckingWorktree,
       isCheckingBranch: removeBranch && branchCheck.isLoading,
-      gitStatusError: gitStatus.isError ? gitStatus.error : null,
+      gitStatusError:
+        removeWorktree && args.hasLiveWorktree && gitStatus.isError ? gitStatus.error : null,
       branchCheckError: branchCheck.isError ? branchCheck.error : null,
       toggleWorktree: controls.toggleWorktree,
       toggleBranch: controls.toggleBranch,
     }),
     [
+      args.hasLiveWorktree,
       args.showWorktreeRemoval,
       args.showBranchRemoval,
       removeWorktree,
@@ -145,6 +153,7 @@ interface QueryState<TData> {
 
 function useArchiveCleanupQueries(
   args: ArchiveCleanupStateArgs,
+  removeWorktree: boolean,
   removeBranch: boolean,
 ): ArchiveCleanupQueries {
   const noWorktreeBranchMode = args.showBranchRemoval && !args.showWorktreeRemoval;
@@ -163,7 +172,12 @@ function useArchiveCleanupQueries(
   );
   const gitStatus = useGetGitStatus<GitStatusSnapshot>(
     { feature_id: args.feature?.id ?? 0 },
-    { query: { enabled: args.open && args.hasLiveWorktree && args.feature != null, retry: false } },
+    {
+      query: {
+        enabled: args.open && args.hasLiveWorktree && args.feature != null && removeWorktree,
+        retry: false,
+      },
+    },
   );
 
   return { branchCheck, gitStatus, noWorktreeBranchMode };
@@ -188,7 +202,10 @@ interface BranchCleanupSafety {
   forceBranchDelete: boolean;
 }
 
-function getBranchCleanupSafety(args: BranchCleanupSafetyArgs): BranchCleanupSafety {
+function getBranchCleanupSafety(
+  args: BranchCleanupSafetyArgs,
+  t: UiTranslator,
+): BranchCleanupSafety {
   const currentBranch = args.data?.current_branch ?? null;
   const targetBranch = args.data?.target_branch ?? "target branch";
   const isRemovingTargetBranch =
@@ -201,11 +218,16 @@ function getBranchCleanupSafety(args: BranchCleanupSafetyArgs): BranchCleanupSaf
       isRemovingDefaultBranch || isRemovingTargetBranch || isCheckingBranchRemovalSafety,
     isCheckingBranchRemovalSafety,
     isRemovingDefaultBranch,
-    defaultBranch: args.data?.default_branch ?? "default branch",
+    defaultBranch:
+      args.data?.default_branch ??
+      t("conversation.archiveCleanupState.defaultBranch", "default branch"),
     isRemovingTargetBranch,
     branchCheckReady: args.data != null,
-    branchName: args.data?.branch ?? "feature branch",
-    targetBranch,
+    branchName:
+      args.data?.branch ?? t("conversation.archiveCleanupState.featureBranch", "feature branch"),
+    targetBranch:
+      args.data?.target_branch ??
+      t("conversation.archiveCleanupState.targetBranch", "target branch"),
     forceBranchDelete: args.removeBranch && !(args.data?.merged ?? true),
   };
 }

@@ -16,7 +16,6 @@ const mockedUseHotkeys = vi.mocked(useHotkeys);
 interface RegisteredHotkey {
   callback: (event: KeyboardEvent) => void;
   hotkey: string;
-  ignoreInputs?: boolean;
 }
 
 function registeredHotkeys(): RegisteredHotkey[] {
@@ -25,7 +24,6 @@ function registeredHotkeys(): RegisteredHotkey[] {
       callback: (event: KeyboardEvent) =>
         invokeRegisteredHotkey(definition.callback, String(definition.hotkey), event),
       hotkey: String(definition.hotkey),
-      ignoreInputs: definition.options?.ignoreInputs,
     })),
   );
 }
@@ -134,6 +132,24 @@ describe("AgentQuestionDrawer", () => {
     expect(otherBtn).toBeTruthy();
   });
 
+  it("submits only an advertised option for a closed-choice question", async () => {
+    const user = userEvent.setup();
+    const questions = parseAskUserQuestions({
+      questions: [
+        {
+          question: "Choose a color",
+          options: [{ id: "blue-id", label: "Blue" }],
+          allowCustomAnswer: false,
+        },
+      ],
+    });
+    render(<AgentQuestionDrawer questions={questions} onSubmit={onSubmit} open />);
+    expect(screen.queryByRole("button", { name: /Other/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Blue/ }));
+    await user.click(screen.getByRole("button", { name: /Submit/ }));
+    expect(onSubmit).toHaveBeenCalledWith([["blue-id"]]);
+  });
+
   it("shows text input after clicking Other", async () => {
     const user = userEvent.setup();
     render(<AgentQuestionDrawer questions={[questionWithOptions]} onSubmit={onSubmit} open />);
@@ -238,13 +254,24 @@ describe("AgentQuestionDrawer", () => {
     expect(hotkeyStrings.some((s) => /Mod\+\d/.test(s))).toBe(false);
   });
 
-  it("registers digit hotkeys so they do not fire while typing in the Other input", () => {
+  it("does not select an option from a digit typed in the Other input", () => {
     // Regression: typing a number in the free-text "Other" input must insert
     // the digit, not select/toggle an option. Digit hotkeys must ignore inputs.
     render(<AgentQuestionDrawer questions={[questionWithOptions]} onSubmit={onSubmit} open />);
-    for (const digit of ["1", "2", "3", "4", "5", "6", "7", "8", "9"]) {
-      expect(findRegisteredHotkey(digit).ignoreInputs).toBe(true);
-    }
+    const input = document.createElement("input");
+    document.body.append(input);
+    input.focus();
+
+    act(() => {
+      findRegisteredHotkey("Shift+1").callback({ code: "Digit1", key: "1" } as KeyboardEvent);
+    });
+    expect(screen.getByText("Red").closest("button")).not.toHaveClass("border-primary");
+
+    input.remove();
+    act(() => {
+      findRegisteredHotkey("Shift+1").callback({ code: "Digit1", key: "1" } as KeyboardEvent);
+    });
+    expect(screen.getByText("Red").closest("button")).toHaveClass("border-primary");
   });
 
   it("does not select options from AZERTY physical digit keys unless they emit digits", () => {

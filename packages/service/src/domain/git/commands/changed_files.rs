@@ -13,7 +13,7 @@ use crate::shared::git_z;
 
 use super::stash::commit_diff;
 use super::untracked::count_untracked_lines;
-use super::util::FirstParentDiff;
+use super::util::{branch_read_error, FirstParentDiff};
 
 /// Get list of changed files with per-file stats.
 ///
@@ -40,12 +40,16 @@ pub async fn get_changed_files(
     crate::shared::git_cli::guard_positionals(&[branch])?;
     let diff_arg = format!("{branch}...HEAD");
 
-    let name_status_args = ["diff", "--name-status", "-z", diff_arg.as_str()];
-    let numstat_args = ["diff", "--numstat", "-z", diff_arg.as_str()];
-    let (name_status, numstat) = tokio::try_join!(
+    let name_status_args = ["diff", "--name-status", "-z", diff_arg.as_str(), "--"];
+    let numstat_args = ["diff", "--numstat", "-z", diff_arg.as_str(), "--"];
+    let listings = tokio::try_join!(
         run_git_background(&name_status_args, worktree_path),
         run_git_background(&numstat_args, worktree_path),
-    )?;
+    );
+    let (name_status, numstat) = match listings {
+        Ok(listings) => listings,
+        Err(error) => return Err(branch_read_error(worktree_path, branch, error).await),
+    };
     Ok(changed_files_with_stats(
         &name_status,
         &parse_numstat(&numstat),
@@ -124,6 +128,7 @@ async fn get_uncommitted_changed_files(worktree_path: &Path) -> Result<Vec<Chang
             old_file: entry.old_path,
             additions: entry.additions,
             deletions: entry.deletions,
+            line_count_unavailable: entry.line_count_unavailable,
             is_staged: entry.stage_state.is_staged(),
             stage_state: entry.stage_state,
             conflict_kind: entry.conflict_kind,
@@ -154,8 +159,13 @@ pub(crate) async fn get_uncommitted_entries(
         .iter_mut()
         .filter(|e| e.stage_state == FileStageState::Untracked)
     {
-        if let Some(lines) = count_untracked_lines(&worktree_path.join(&entry.path)).await {
-            entry.additions = lines as i32;
+        match count_untracked_lines(&worktree_path.join(&entry.path)).await {
+            Ok(Some(lines)) => entry.additions = lines as i32,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "untracked file line count unavailable");
+                entry.line_count_unavailable = true;
+            }
         }
     }
     Ok(entries)
@@ -185,6 +195,7 @@ fn changed_files_with_stats(
                 old_file: entry.old_path,
                 additions,
                 deletions,
+                line_count_unavailable: false,
                 is_staged: stage_state.is_staged(),
                 stage_state,
                 conflict_kind: None,

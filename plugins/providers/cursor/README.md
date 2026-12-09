@@ -67,7 +67,7 @@ Generated `bin/provider` and `dist/` output are ignored, never committed.
 | Command                                                         | Behavior                                                                                                                                                                                                                                                                                                                                                                                                  |
 | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `models --format acp-config-options-v1 --cwd <dir>`             | Runs `agent models` in `<dir>` (15 s timeout) and prints the same three selects as a live session: `mode`, `model` (values are the cold catalog ids — `auto`, `composer-2-fast`, `gpt-5.3-codex-high`, … — `currentValue` is the `(current)` entry or the first) and `access`, with their `_meta.cadencr` mappings. Failures say to run `agent login`; a missing CLI names the installer.                 |
-| `host-integration --format cadencr-host-integration-v1`         | `{"worktreeConfigPaths": [".cursor/rules", ".cursor/commands", ".cursor/skills", ".cursor/mcp.json", ".cursor/cli.json"]}` — no `compactCommand` and no `resumeCommand` (see [Deliberate limitations](#deliberate-limitations)).                                                                                                                                                                          |
+| `host-integration --format cadencr-host-integration-v1`         | Declares the `.cursor/rules`, `.cursor/commands`, `.cursor/skills`, `.cursor/mcp.json`, and `.cursor/cli.json` worktree paths and `excludeLauncherPorts: true`. See [Deliberate limitations](#deliberate-limitations) for compaction and resume. |
 | `slash-commands --format cadencr-slash-commands-v1 --cwd <dir>` | Prints Cursor's `/` catalog for `<dir>` without starting `agent acp`: `copy-request-id`, the project's and `~`'s `.claude/commands` / `.cursor/commands` files, and the `SKILL.md` skills Cursor lists (`~/.cursor/skills-cursor`, then `.cursor`, `.claude`, `.codex`, `.grok`, `.agents` `skills/`), with Cursor's descriptions; skills carry `"kind": "skill"`. See [Slash commands](#slash-commands). |
 | `run --protocol acp-v1 [args…]`                                 | ACP proxy. Descriptor arguments are passed to `agent` before the access flags and `acp`.                                                                                                                                                                                                                                                                                                                  |
 | `version`                                                       | Connector version (`0.1.0`).                                                                                                                                                                                                                                                                                                                                                                              |
@@ -152,8 +152,11 @@ first prompt is refused with an explicit error.
 Auto Review keeps the built-in's preflight: Cursor's ACP bootstrap ignores
 `--auto-review`, so a permission request whose only reasons are plain
 `Not in allowlist: <command>` shell misses is answered `allow_once` by the
-connector. Safety-policy reasons (delete protection, blocklists, hooks), MCP
-and other non-shell requests still reach the user.
+connector. On session creation and restore, the connector checks Cursor’s
+native MCP server inventory. After Cursor confirms setup, Cadencr can approve
+an ordinary request for an unambiguously identified tool once in Auto Review. Cursor's native policy applies to
+`browser_evaluate`, `browser_open_external_url`, `project_respond_gate`,
+third-party tools and explicit safety-policy requests.
 
 ### Tool calls
 
@@ -281,9 +284,10 @@ resolved only in those generated outputs. No compiled binary is committed.
 After reviewing a successful build:
 
 1. Land the reviewed source on `main`, retaining the exact build commit.
-2. Create `plugins/provider-cursor/v0.1.0` at that exact commit.
+2. Create `plugins/provider-cursor/v<version>` at that exact commit, using the
+   package's declared version.
 3. Dispatch [the author workflow](../../../.github/workflows/cursor-provider-author.yml)
-   from `main` with `source_commit`, `build_run` and 64 zeroes for
+   from `main` with `provider: cursor`, `source_commit`, `build_run` and 64 zeroes for
    `request_sha256`. Inspect its public candidate and request digest.
 4. Dispatch again with the inspected digest. The protected
    `official-plugin-publication` job independently checks repository, native
@@ -312,13 +316,11 @@ the `cursor` id.
 
 ## Connector artwork
 
-`icon.svg` was created during AI-assisted Cadencr source maintenance on
-2026-11-01 as a neutral connector symbol: a 64-unit rounded background, one
-chevron-shaped proxy path, one short output line and three circular nodes,
-built from basic local SVG primitives. It is not the Cursor logo, contains no
-Cursor artwork, and does not imply endorsement by Anysphere/Cursor. The asset is
-licensed under this connector's Apache-2.0 `LICENSE`; its SVG carries an SPDX
-notice.
+The provider uses the [Cursor app icon](https://cursor.com/favicon.svg),
+byte-identical to the file Cursor serves: the cube mark on its dark rounded
+tile, which stays legible on light and dark Cadencr themes. Anysphere owns the
+mark, and its use does not imply endorsement. The connector's Apache-2.0
+license applies to its code, not to the mark.
 
 ## Source review and package inputs
 

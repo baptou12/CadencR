@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 import { render, screen } from "@/test-utils";
 import { act, waitFor } from "@testing-library/react";
 import React from "react";
@@ -16,7 +16,11 @@ const mocks = vi.hoisted(() => {
   const mockToastError = vi.fn();
   const mockListBranches = vi.fn().mockResolvedValue([]);
   const mockCheckoutBranchMutateAsync = vi.fn().mockResolvedValue({ success: true });
+  // What the session store holds: read through selectors, `getState` and
+  // `subscribe` alike (the workspace reads its session entry off the store).
+  const wsStore: { state: Record<string, unknown> } = { state: {} };
   return {
+    wsStore,
     mockUseParams,
     mockUseSearch,
     mockAgentVisible,
@@ -31,6 +35,11 @@ const mocks = vi.hoisted(() => {
     mockCheckoutBranchMutateAsync,
   };
 });
+
+vi.mock("@/hooks/useEditorBackend", () => ({
+  useEditorBackend: () => ({ kind: "codemirror", id: "codemirror" }),
+}));
+vi.mock("@/hooks/useOpenEditorFile", () => ({ useOpenEditorFile: () => vi.fn() }));
 
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: (_path: string) => (opts: { component: unknown; validateSearch: unknown }) => ({
@@ -90,7 +99,8 @@ vi.mock("@/components/FeatureGitTab", () => ({
   FeatureGitTab: () => <div data-testid="git-tab" />,
 }));
 
-vi.mock("@/components/agent-session", () => ({
+// The conversation view is a lazy chunk (`agent-session-chunk`); mock the module it loads.
+vi.mock("@/components/agent-session/AgentSession", () => ({
   AgentSession: vi.fn((props: { ref?: unknown }) => {
     const React = require("react") as typeof import("react");
     React.useImperativeHandle(
@@ -146,11 +156,12 @@ vi.mock("@/hooks/useWebSocketSession", () => ({
 }));
 
 vi.mock("@/stores/ws-session-store", () => ({
-  useWsSessionStore: vi.fn((selector) =>
-    selector({
-      sessions: {},
-      requestSlashCommands: vi.fn(),
-    }),
+  useWsSessionStore: Object.assign(
+    vi.fn((selector: (state: unknown) => unknown) => selector(mocks.wsStore.state)),
+    {
+      getState: () => mocks.wsStore.state,
+      subscribe: () => () => {},
+    },
   ),
 }));
 
@@ -320,15 +331,18 @@ vi.mock("@/hooks/useGitStatusSubscription", () => ({
   useGitStatusSubscription: vi.fn(),
 }));
 
-import { Route } from "./ws-session.$sessionId";
-import { AgentSession } from "@/components/agent-session";
-import { useWsSessionStore } from "@/stores/ws-session-store";
-
+import { WorkspacePool } from "@/components/workspace-pool/WorkspacePool";
+import { AgentSession } from "@/components/agent-session/AgentSession";
+import { preloadAgentSession } from "@/components/lazy/agent-session-chunk";
+/**
+ * The conversation as the root's conversation layer shows it: the route's
+ * params and search, through the pool (the route component itself renders
+ * nothing; see `ConversationLayer`).
+ */
 function WsSessionPage() {
-  const Component = (Route as unknown as { options: { component: React.ComponentType } }).options
-    ?.component;
-  if (!Component) return null;
-  return <Component />;
+  const { sessionId } = mocks.mockUseParams();
+  const search = mocks.mockUseSearch() as { cwd: string; featureId: number; projectId: number };
+  return <WorkspacePool target={{ sessionId, ...search, focusTab: undefined }} />;
 }
 
 function lastAgentSessionProps(): Record<string, unknown> {
@@ -355,6 +369,12 @@ async function setModeBranchAndSend(args: { mode: string; branch?: string | null
 }
 
 describe("WsSessionPage route", () => {
+  // As at boot outside the phone layout: the conversation's chunk is loaded
+  // before the first conversation renders, so it renders in one pass.
+  beforeAll(async () => {
+    await preloadAgentSession();
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -376,9 +396,10 @@ describe("WsSessionPage route", () => {
     mocks.mockUseSearch.mockReturnValue({ cwd: "/test/path", featureId: 35, projectId: 1 });
     mocks.mockAgentVisible.mockReturnValue(true);
     mocks.mockSplitEditorFocused.mockReturnValue(false);
+    mocks.wsStore.state = { sessions: {}, requestSlashCommands: vi.fn() };
   });
 
-  it("defers non-agent tab bodies until after the agent-first delay", async () => {
+  it("mounts non-agent tab bodies only after the conversation has painted", async () => {
     vi.useFakeTimers();
     try {
       render(<WsSessionPage />);
@@ -386,21 +407,21 @@ describe("WsSessionPage route", () => {
       expect(screen.queryByTestId("terminal-tab")).not.toBeInTheDocument();
       expect(screen.queryByTestId("git-tab")).not.toBeInTheDocument();
       expect(screen.queryByTestId("editor-tab")).not.toBeInTheDocument();
-      expect(screen.getByText(/Loading Terminal after the conversation/)).toBeInTheDocument();
+      expect(document.querySelector('[data-deferred-tab="Terminal"]')).not.toBeNull();
 
-      // Gate opens at the agent-first delay, then tabs reveal one at a time in
-      // priority order (editor → git → terminal → browser); advance past the
-      // stagger so all visible bodies have hydrated.
-      act(() => {
-        vi.advanceTimersByTime(1200);
-      });
-      act(() => {
-        vi.advanceTimersByTime(600);
-      });
+      // The gate opens one painted frame after mount, then tabs reveal one
+      // painted frame apart in priority order (editor → git → terminal →
+      // browser): a frame callback and a task per step.
+      for (let step = 0; step < 16; step += 1) {
+        act(() => {
+          vi.runOnlyPendingTimers();
+        });
+      }
       vi.useRealTimers();
 
-      expect(screen.getByTestId("terminal-tab")).toBeInTheDocument();
-      expect(screen.getByTestId("git-tab")).toBeInTheDocument();
+      // Each tab body is its own chunk: it shows once that chunk resolves.
+      expect(await screen.findByTestId("terminal-tab")).toBeInTheDocument();
+      expect(await screen.findByTestId("git-tab")).toBeInTheDocument();
       expect(await screen.findByTestId("editor-tab")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
@@ -409,13 +430,11 @@ describe("WsSessionPage route", () => {
 
   it("forwards session todos to AgentSession when the agent tab is visible", () => {
     const todos = [{ content: "do x", status: "pending" as const, activeForm: "doing x" }];
-    vi.mocked(useWsSessionStore).mockImplementation((selector) =>
-      (selector as (s: unknown) => unknown)({
-        sessions: { "ws-feature-35": { todos, queuedPrompts: [], initRequestId: null } },
-        requestSlashCommands: vi.fn(),
-        retryWorktreeSetup: vi.fn(),
-      }),
-    );
+    mocks.wsStore.state = {
+      sessions: { "ws-feature-35": { todos, queuedPrompts: [], initRequestId: null } },
+      requestSlashCommands: vi.fn(),
+      retryWorktreeSetup: vi.fn(),
+    };
     mocks.mockAgentVisible.mockReturnValue(true);
     mocks.mockSplitEditorFocused.mockReturnValue(false);
     render(<WsSessionPage />);
@@ -424,13 +443,11 @@ describe("WsSessionPage route", () => {
 
   it("passes null todos to AgentSession when the agent tab is hidden", () => {
     const todos = [{ content: "do x", status: "pending" as const, activeForm: "doing x" }];
-    vi.mocked(useWsSessionStore).mockImplementation((selector) =>
-      (selector as (s: unknown) => unknown)({
-        sessions: { "ws-feature-35": { todos, queuedPrompts: [], initRequestId: null } },
-        requestSlashCommands: vi.fn(),
-        retryWorktreeSetup: vi.fn(),
-      }),
-    );
+    mocks.wsStore.state = {
+      sessions: { "ws-feature-35": { todos, queuedPrompts: [], initRequestId: null } },
+      requestSlashCommands: vi.fn(),
+      retryWorktreeSetup: vi.fn(),
+    };
     mocks.mockAgentVisible.mockReturnValue(false);
     render(<WsSessionPage />);
     expect(lastAgentSessionProps().todos).toBeNull();
@@ -513,7 +530,7 @@ describe("WsSessionPage route", () => {
   it("checks out the picked branch (no worktree) for the on_branch mode", async () => {
     await setModeBranchAndSend({ mode: "on_branch", branch: "feat/unattached" });
     expect(mocks.mockCheckoutBranchMutateAsync).toHaveBeenCalledWith({
-      data: { project_id: 1, branch: "feat/unattached" },
+      data: { project_id: 1, feature_id: 35, branch: "feat/unattached" },
     });
     expect(mocks.mockSetFeatureSettingMutateAsync).not.toHaveBeenCalled();
     expect(mocks.mockDeliverPrompt).toHaveBeenCalledWith("hello", {

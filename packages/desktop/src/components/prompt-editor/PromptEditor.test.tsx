@@ -1,6 +1,14 @@
 import { createRef } from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, act, fireEvent } from "@/test-utils";
+import { QueryClient } from "@tanstack/react-query";
+import { AxiosError, AxiosHeaders } from "axios";
+import { render, screen, act, fireEvent, waitFor } from "@/test-utils";
+import {
+  getGetFeatureQueryKey,
+  getGetProjectSettingsQueryKey,
+  type Feature,
+} from "@/api/generated";
+import { tabMovesFocus } from "../agent-prompt-focus";
 import { PromptEditor, type PromptEditorHandle } from "./PromptEditor";
 import type { PromptCommandPolicy } from "@/lib/prompt-command-policy";
 
@@ -24,15 +32,38 @@ vi.mock("@/hooks/useDebouncedValue", () => ({
   useDebouncedValue: <T,>(value: T): T => value,
 }));
 
+/** What the mocked `@` file search answers (it only runs with a mention project). */
+const fileSearch = vi.hoisted(() => ({
+  result: { data: undefined, error: null, isFetching: false } as {
+    data: unknown;
+    error: unknown;
+    isFetching: boolean;
+  },
+}));
+
+/** The service's answer when the project folder can't be listed. */
+function rootUnreadable(): AxiosError {
+  const config = { headers: new AxiosHeaders() };
+  return new AxiosError("Conflict", "ERR_BAD_REQUEST", config, null, {
+    data: { error: "Can't list files", code: "FILE_SEARCH_ROOT_UNREADABLE" },
+    status: 409,
+    statusText: "Conflict",
+    headers: {},
+    config,
+  });
+}
+
 vi.mock("@/api/generated", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api/generated")>();
   return {
     ...actual,
+    useFileSearch: vi.fn(() => fileSearch.result),
     useListConversationReferences: vi.fn(() => ({
       data: [
         {
           feature_id: 42,
           feature_title: "Authentication work",
+          project_id: 3,
           project_name: "Cadencr",
           feature_status: "active",
         },
@@ -44,6 +75,27 @@ vi.mock("@/api/generated", async (importOriginal) => {
     })),
   };
 });
+
+const REFERENCE_PROMPT = "Read [@@Cadencr / Authentication work](cadencr-conversation:feature/42)";
+
+/**
+ * Seeded entries must outlive their observers: the test client's `gcTime: 0`
+ * would drop them while a cleared chip waits for undo to bring it back.
+ */
+function clientWithReferencedProject(): QueryClient {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  });
+  client.setQueryData(getGetFeatureQueryKey(42), { id: 42, project_id: 3 } as Feature);
+  client.setQueryData(getGetProjectSettingsQueryKey(3), [{ key: "color", value: "e11d48" }]);
+  return client;
+}
+
+function referenceChip(): HTMLElement | null {
+  return screen
+    .getByRole("textbox")
+    .querySelector<HTMLElement>('[data-conversation-feature-id="42"]');
+}
 
 describe("PromptEditor", () => {
   it("renders with placeholder text", () => {
@@ -60,6 +112,16 @@ describe("PromptEditor", () => {
 
     rerender(<PromptEditor disabled />);
     expect(screen.getByRole("textbox")).toHaveAttribute("contenteditable", "false");
+  });
+
+  it("leaves Shift+Tab to the composer's shortcut, even when reached with Tab", () => {
+    render(<PromptEditor />);
+    const prompt = screen.getByRole("textbox");
+    fireEvent.keyDown(window, { key: "Tab" });
+    prompt.focus();
+    expect(prompt).toHaveFocus();
+    const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true });
+    expect(tabMovesFocus(event, null)).toBe(false);
   });
 
   it("does not format markdown syntax as rich text", async () => {
@@ -482,7 +544,9 @@ describe("PromptEditor", () => {
 
   it("selects a conversation with @@ and serializes its stable feature reference", async () => {
     const ref = createRef<PromptEditorHandle>();
-    render(<PromptEditor ref={ref} mentionFeatureId={7} />);
+    render(<PromptEditor ref={ref} mentionFeatureId={7} />, {
+      queryClient: clientWithReferencedProject(),
+    });
 
     await act(async () => {
       ref.current!.setText("Compare @@auth");
@@ -499,6 +563,88 @@ describe("PromptEditor", () => {
     ).not.toBeNull();
   });
 
+  it("opens @ on a file search failure and keeps it while the next query runs", async () => {
+    fileSearch.result = { data: undefined, error: rootUnreadable(), isFetching: false };
+    const ref = createRef<PromptEditorHandle>();
+    render(<PromptEditor ref={ref} mentionProjectId={3} mentionFeatureId={7} />);
+
+    await act(async () => {
+      ref.current!.setText("See @src");
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The project folder can't be read");
+
+    fileSearch.result = { data: undefined, error: null, isFetching: true };
+    await act(async () => {
+      ref.current!.setText("See @srcx");
+    });
+    // The same node: the menu neither closed nor announced the alert again.
+    expect(screen.getByRole("alert")).toBe(alert);
+    fileSearch.result = { data: undefined, error: null, isFetching: false };
+  });
+
+  it("never sends from under the @ failure alert: Esc closes it, then Enter sends", async () => {
+    fileSearch.result = { data: undefined, error: rootUnreadable(), isFetching: false };
+    const onEnterSend = vi.fn(() => true);
+    const ref = createRef<PromptEditorHandle>();
+    render(
+      <PromptEditor
+        ref={ref}
+        mentionProjectId={3}
+        mentionFeatureId={7}
+        onEnterSend={onEnterSend}
+      />,
+    );
+    await act(async () => {
+      ref.current!.setText("@gu");
+    });
+    await screen.findByRole("alert");
+    const textbox = screen.getByRole("textbox");
+
+    fireEvent.keyDown(textbox, { key: "Enter" });
+    fireEvent.keyDown(textbox, { key: "Tab" });
+
+    expect(onEnterSend).not.toHaveBeenCalled();
+    expect(ref.current!.getText()).toBe("@gu");
+    // Nothing to insert: the footer offers only Esc.
+    expect(screen.queryByText("insert")).not.toBeInTheDocument();
+    expect(screen.getByText("close")).toBeInTheDocument();
+
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    fireEvent.keyDown(textbox, { key: "Enter" });
+
+    expect(onEnterSend).toHaveBeenCalledOnce();
+    fileSearch.result = { data: undefined, error: null, isFetching: false };
+  });
+
+  it("still sends with Enter when @ matched nothing and its menu stayed closed", async () => {
+    fileSearch.result = {
+      data: { files: [], skipped_entries: 0, invalid_ignore_rules: 0 },
+      error: null,
+      isFetching: false,
+    };
+    const onEnterSend = vi.fn(() => true);
+    const ref = createRef<PromptEditorHandle>();
+    render(
+      <PromptEditor
+        ref={ref}
+        mentionProjectId={3}
+        mentionFeatureId={7}
+        onEnterSend={onEnterSend}
+      />,
+    );
+    await act(async () => {
+      ref.current!.setText("Ask @nobody");
+    });
+    expect(screen.queryByRole("listbox", { name: "Files" })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+
+    expect(onEnterSend).toHaveBeenCalledOnce();
+    fileSearch.result = { data: undefined, error: null, isFetching: false };
+  });
+
   it("restores serialized conversation references as editor tokens", async () => {
     const ref = createRef<PromptEditorHandle>();
     render(<PromptEditor ref={ref} />);
@@ -510,5 +656,41 @@ describe("PromptEditor", () => {
     expect(
       screen.getByRole("textbox").querySelector('[data-conversation-feature-id="42"]'),
     ).not.toBeNull();
+  });
+
+  it("marks a conversation reference with its project's badge", async () => {
+    const ref = createRef<PromptEditorHandle>();
+    render(<PromptEditor ref={ref} />, { queryClient: clientWithReferencedProject() });
+    await act(async () => {
+      ref.current!.setText(REFERENCE_PROMPT);
+    });
+    const chip = referenceChip();
+    expect(chip).toHaveAttribute("data-project-badge", "dot");
+    expect(chip?.style.getPropertyValue("--conversation-project-color")).toBe("#e11d48");
+    expect(ref.current!.getText()).toBe(REFERENCE_PROMPT);
+  });
+
+  it("paints the badge again when undo restores a chip within one render batch", async () => {
+    const ref = createRef<PromptEditorHandle>();
+    render(<PromptEditor ref={ref} />, { queryClient: clientWithReferencedProject() });
+    await act(async () => {
+      ref.current!.setText(REFERENCE_PROMPT);
+    });
+    const original = referenceChip();
+    expect(original).toHaveAttribute("data-project-badge", "dot");
+    // Same node key, new element, and no render in between: only the revision
+    // counter tells the badge to repaint.
+    await act(async () => {
+      ref.current!.clear();
+      // Lexical commits the clear in a microtask; React renders only after `act`.
+      await Promise.resolve();
+      expect(referenceChip()).toBeNull();
+      // Lexical reads the platform: Cmd+Z where jsdom reports a Mac, else Ctrl+Z.
+      const modifier = /Mac/.test(navigator.platform) ? "metaKey" : "ctrlKey";
+      fireEvent.keyDown(screen.getByRole("textbox"), { key: "z", code: "KeyZ", [modifier]: true });
+    });
+    const restored = referenceChip();
+    expect(restored).not.toBe(original);
+    expect(restored).toHaveAttribute("data-project-badge", "dot");
   });
 });

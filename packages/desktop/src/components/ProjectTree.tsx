@@ -1,23 +1,16 @@
-import { useCallback, useMemo, useRef, useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { translateUi, useUiTranslation } from "@/lib/i18n/ui";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  type Project,
-  useDeleteProject,
-  getListProjectsQueryKey,
-  useCreateFeature,
-} from "../api/generated";
+import { type Project, useDeleteProject, getListProjectsQueryKey } from "../api/generated";
 import { useArchiveProjectSessionsAction } from "@/hooks/useArchiveProjectSessionsAction";
 import { useOrderedProjects } from "@/hooks/useOrderedProjects";
 import { useProjectExpansion } from "@/hooks/useProjectExpansion";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { ProjectRowActions, ProjectRowContextMenu } from "./ProjectRowMenus";
-import { wsSessionIdFromFeature } from "@/lib/ws-session-id";
-import { invalidateByUrlPrefix } from "@/lib/queryClient";
 import { useAddProjectAtPath } from "@/hooks/useAddProjectAtPath";
+import { useStartConversation } from "@/hooks/useStartConversation";
 import { useNewProjectOnboarding } from "@/lib/project-onboarding";
-import { apiErrorMessage } from "@/lib/api-errors";
-import { toast } from "sonner";
+import { toastError } from "@/lib/api-errors";
 import { SidebarProjectsHeader } from "./SidebarProjectsHeader";
 import { ProjectFeatures } from "./ProjectFeatures";
 import { desktopBridge, isDesktopShell } from "@/lib/desktop-bridge";
@@ -51,14 +44,8 @@ type ProjectDialogTarget = {
   authoringTarget?: Project["authoring_target"];
 };
 
-function useProjectTreeMutations(
-  projects: ProjectSummary[],
-  activeProjectId: number | null,
-  activeFeatureId: number | null,
-) {
-  const navigate = useNavigate();
+function useProjectTreeMutations(activeProjectId: number | null, activeFeatureId: number | null) {
   const queryClient = useQueryClient();
-  const pendingProjectIdRef = useRef(0);
   const deleteProject = useDeleteProject({
     mutation: {
       onSuccess: () => {
@@ -70,28 +57,18 @@ function useProjectTreeMutations(
     activeFeatureId,
     projectId: activeProjectId ?? -1,
   });
-  const createSession = useCreateFeature({
-    mutation: {
-      onSuccess: (session) => {
-        void invalidateByUrlPrefix(queryClient, "/api/features");
-        const projectId = pendingProjectIdRef.current;
-        const project = projects.find((candidate) => candidate.id === projectId);
-        void navigate({
-          to: "/ws-session/$sessionId",
-          params: { sessionId: wsSessionIdFromFeature(session.id) },
-          search: { cwd: project?.path ?? "", featureId: session.id, projectId },
-        });
-      },
-    },
-  });
+  const startConversation = useStartConversation();
+  // The stable parts only: the mutation results are new objects every render,
+  // and the controller (with every project row memoized on it) follows this.
+  const { isPending: isArchivingSessions, mutateAsync: archiveSessions } = archiveProjectSessions;
+  const { mutate: deleteProjectMutate } = deleteProject;
   return useMemo(
     () => ({
-      archiveProjectSessions,
-      createSession,
-      deleteProject,
-      pendingProjectIdRef,
+      archiveProjectSessions: { isPending: isArchivingSessions, mutateAsync: archiveSessions },
+      startConversation: startConversation.start,
+      deleteProject: { mutate: deleteProjectMutate },
     }),
-    [archiveProjectSessions, createSession, deleteProject],
+    [archiveSessions, deleteProjectMutate, isArchivingSessions, startConversation.start],
   );
 }
 
@@ -100,11 +77,7 @@ function useProjectTreeController(props: ProjectTreeProps) {
   const [isAddingProject, setIsAddingProject] = useState(false);
   const onboarding = useNewProjectOnboarding();
   const addProjectAtPath = useAddProjectAtPath();
-  const mutations = useProjectTreeMutations(
-    ordered.projects,
-    props.activeProjectId,
-    props.activeFeatureId,
-  );
+  const mutations = useProjectTreeMutations(props.activeProjectId, props.activeFeatureId);
   const revealActive = useSidebarOption("revealActive");
   const expansion = useProjectExpansion(revealActive === "off" ? null : props.activeProjectId);
   const { setExpanded: setProjectExpanded } = expansion;
@@ -118,8 +91,7 @@ function useProjectTreeController(props: ProjectTreeProps) {
   const startSession = useCallback(
     (projectId: number) => {
       setProjectExpanded(projectId, true);
-      mutations.pendingProjectIdRef.current = projectId;
-      mutations.createSession.mutate({ data: { project_id: projectId, type: "ws-session" } });
+      mutations.startConversation(projectId);
     },
     [mutations, setProjectExpanded],
   );
@@ -132,7 +104,7 @@ function useProjectTreeController(props: ProjectTreeProps) {
       const project = await addProjectAtPath(folder);
       maybeOnboard({ id: project.id, name: project.name });
     } catch (error) {
-      toast.error(apiErrorMessage(error, "Couldn't add the project"));
+      toastError(error, translateUi("project.tree.addFailed", "Couldn't add the project"));
     } finally {
       setIsAddingProject(false);
     }
@@ -187,6 +159,8 @@ export function ProjectTree(props: ProjectTreeProps) {
   const showsSamples = useSidebarSamplePreview() !== null;
   const fold = useSidebarSectionFold("projects");
   const reorder = useSidebarSectionReorder("projects");
+  const { refresh } = controller.ordered;
+  const refreshProjects = useCallback(() => void refresh(), [refresh]);
   return (
     <div
       data-sidebar-section="projects"
@@ -199,11 +173,7 @@ export function ProjectTree(props: ProjectTreeProps) {
         onAddProject={controller.addProject}
         isAddingProject={controller.isAddingProject}
         canAddProject={isDesktopShell()}
-        onRefresh={
-          mode.kind !== "tree" || projectSort !== "frozen"
-            ? undefined
-            : () => void controller.ordered.refresh()
-        }
+        onRefresh={mode.kind !== "tree" || projectSort !== "frozen" ? undefined : refreshProjects}
         isRefreshing={controller.ordered.isRefreshing}
       />
       {!fold.expanded ? null : showsSamples ? (
@@ -240,6 +210,7 @@ function ProjectTreeRows({
   controller: ProjectTreeController;
   filterQuery: string;
 }) {
+  const { t } = useUiTranslation();
   return (
     <>
       {filterQuery ? (
@@ -250,7 +221,7 @@ function ProjectTreeRows({
             <ProjectTreeRow
               key={project.id}
               project={project}
-              props={props}
+              {...rowRouteProps(props, project.id)}
               controller={controller}
               filterMatch={match}
             />
@@ -261,72 +232,118 @@ function ProjectTreeRows({
           <ProjectTreeRow
             key={project.id}
             project={project}
-            props={props}
+            {...rowRouteProps(props, project.id)}
             controller={controller}
           />
         ))
       )}
       {controller.ordered.projects.length === 0 && (
-        <p className="px-2 py-4 text-center text-xs text-muted-foreground">No projects yet</p>
+        <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+          {t("project.tree.noProjectsYet", "No projects yet")}
+        </p>
       )}
     </>
   );
 }
 
-function ProjectTreeRow({
-  project,
-  props,
-  controller,
-  filterMatch,
-}: {
+/** Only the active project's row gets the active conversation, so a switch leaves the others alone. */
+function rowRouteProps(props: ProjectTreeProps, projectId: number) {
+  const isActive = props.activeProjectId === projectId;
+  return {
+    isActive,
+    activeFeatureId: isActive ? props.activeFeatureId : null,
+    onSelectFeature: props.onSelectFeature,
+  };
+}
+
+interface ProjectTreeRowProps {
   project: ProjectSummary;
-  props: ProjectTreeProps;
+  isActive: boolean;
+  activeFeatureId: number | null;
+  onSelectFeature: (featureId: number) => void;
   controller: ProjectTreeController;
   /** Set while the sidebar filter is active: the row is held open on its matches. */
   filterMatch?: ProjectFilterMatch;
-}) {
+}
+
+/**
+ * Memoized, like its header: a conversation switch re-renders the active
+ * project's conversation list, never the other projects or the menus.
+ */
+const ProjectTreeRow = memo(function ProjectTreeRow({
+  project,
+  isActive,
+  activeFeatureId,
+  onSelectFeature,
+  controller,
+  filterMatch,
+}: ProjectTreeRowProps) {
   const isFiltering = filterMatch !== undefined;
   const isExpanded = isFiltering || controller.expansion.expandedIds.has(project.id);
-  const isActive = props.activeProjectId === project.id;
-  const sticky = useSidebarOption("stickyHeaders") && isExpanded;
+  const { setExpanded } = controller.expansion;
   // Folding a project the filter holds open would silently flip its remembered state.
-  const toggle = (): void => {
-    if (!isFiltering) controller.expansion.setExpanded(project.id, !isExpanded);
-  };
+  const toggle = useCallback((): void => {
+    if (!isFiltering) setExpanded(project.id, !isExpanded);
+  }, [isExpanded, isFiltering, project.id, setExpanded]);
   return (
     <div>
-      {/* Held at the top while the project's conversations scroll under it. */}
-      <div
-        data-sidebar-sticky-header={sticky || undefined}
-        className={sticky ? STICKY_HEADER_CLASS : undefined}
-      >
-        <ContextMenu>
-          <ContextMenuTrigger asChild>
-            <ProjectRowButton projectId={project.id} isActive={isActive} onClick={toggle}>
-              <ProjectRowLabel
-                projectId={project.id}
-                name={project.name}
-                expanded={isExpanded}
-                folderMissing={project.path_missing}
-              />
-              {!isExpanded && <ProjectRowAttention projectId={project.id} />}
-              <ProjectRowActions project={project} controller={controller} />
-            </ProjectRowButton>
-          </ContextMenuTrigger>
-          <ProjectRowContextMenu project={project} controller={controller} />
-        </ContextMenu>
-      </div>
+      <ProjectTreeRowHeader
+        project={project}
+        isActive={isActive}
+        isExpanded={isExpanded}
+        controller={controller}
+        onToggle={toggle}
+      />
       {isExpanded && (
         <div className="sidebar-project-children" data-active={isActive || undefined}>
           <ProjectFeatures
             projectId={project.id}
             projectPath={project.path}
-            activeFeatureId={isActive ? props.activeFeatureId : null}
-            onSelectFeature={props.onSelectFeature}
+            activeFeatureId={activeFeatureId}
+            onSelectFeature={onSelectFeature}
             filterMatch={filterMatch}
           />
         </div>
       )}
     </div>
   );
-}
+});
+
+const ProjectTreeRowHeader = memo(function ProjectTreeRowHeader({
+  project,
+  isActive,
+  isExpanded,
+  controller,
+  onToggle,
+}: {
+  project: ProjectSummary;
+  isActive: boolean;
+  isExpanded: boolean;
+  controller: ProjectTreeController;
+  onToggle: () => void;
+}) {
+  const sticky = useSidebarOption("stickyHeaders") && isExpanded;
+  return (
+    /* Held at the top while the project's conversations scroll under it. */
+    <div
+      data-sidebar-sticky-header={sticky || undefined}
+      className={sticky ? STICKY_HEADER_CLASS : undefined}
+    >
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <ProjectRowButton projectId={project.id} isActive={isActive} onClick={onToggle}>
+            <ProjectRowLabel
+              projectId={project.id}
+              name={project.name}
+              expanded={isExpanded}
+              folderMissing={project.path_missing}
+            />
+            {!isExpanded && <ProjectRowAttention projectId={project.id} />}
+            <ProjectRowActions project={project} controller={controller} />
+          </ProjectRowButton>
+        </ContextMenuTrigger>
+        <ProjectRowContextMenu project={project} controller={controller} />
+      </ContextMenu>
+    </div>
+  );
+});

@@ -30,6 +30,7 @@ function bridge(isElectron: boolean): CadencrDesktopBridge {
   return {
     isElectron,
     runtimeConfig: vi.fn(() => Promise.resolve({ baseUrl: "", authToken: null })),
+    setInterfaceLanguage: vi.fn().mockResolvedValue(undefined),
     readFileBase64: vi.fn(() => Promise.resolve("")),
     onFileDrop: vi.fn(() => () => undefined),
     revealInFinder: vi.fn(() => Promise.resolve()),
@@ -63,6 +64,7 @@ function bridge(isElectron: boolean): CadencrDesktopBridge {
     onPowerResume: vi.fn(() => () => undefined),
     checkForUpdates: vi.fn(),
     installUpdate: vi.fn(() => Promise.resolve()),
+    setInstallWhenAgentsFinish: vi.fn(),
     fetchChangelog: vi.fn(() => Promise.resolve(null)),
     fetchChangelogImage: vi.fn(),
     getUpdateState: vi.fn(),
@@ -154,6 +156,18 @@ describe("useConnectionWatchdog", () => {
     act(() => vi.advanceTimersByTime(1_000));
 
     expect(mocks.forceReconnectAll).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("keeps no clock ticker in Electron, visible or restored", () => {
+    vi.useFakeTimers();
+    setDesktopBridgeOverrideForTests(bridge(true));
+    const { unmount } = renderHook(() => useConnectionWatchdog());
+
+    dispatchVisibilityChange("hidden");
+    dispatchVisibilityChange("visible");
+
+    expect(vi.getTimerCount()).toBe(0);
     unmount();
   });
 

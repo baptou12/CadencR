@@ -166,6 +166,7 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     // last prompted with (written by the backend, not a configured default);
     // `auto_name` is global-only, with an optional custom system prompt.
     "model_session",
+    "last_prompt_selection",
     "model_auto_name",
     "agent_runtime_session",
     "agent_runtime_auto_name",
@@ -189,6 +190,8 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     // Master switch for fluid UI animations. When unset the frontend falls back
     // to the OS `prefers-reduced-motion` media query. Stored as "true" / "false".
     "animations_enabled",
+    "ui_language",
+    "ui_language_initialized",
     // Workspace default for the feature page's auto layout mode (panes follow
     // the agent and opened links). "true" / "false"; unset means on. Each
     // feature can override it via `layout_auto_mode`.
@@ -197,6 +200,10 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     // object `{"git":"my-vcs"}` (docs/CUSTOM_TABS.md §10). Unset: every
     // built-in shows. See packages/desktop/src/lib/plugin-tabs/tab-replacements.ts.
     "custom_tab_replacements",
+    // Holiday "season mode" overlay (falling snow, garlands). Purely cosmetic,
+    // theme-independent. Stored as "true" / "false"; unset means off. Mirrors
+    // SEASON_MODE_SETTING_KEY in packages/desktop/src/lib/season/season-setting.ts.
+    "season_mode",
     // Monospace font family for the terminal, editor, and code snippets.
     // A missing value means "Default" (see DEFAULT_MONO_STACK in
     // packages/desktop/src/lib/fonts/constants.ts). Stored as the raw family
@@ -248,10 +255,10 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     "agent_restart_resume_enabled",
     "workspace_mcp_max_result_chars",
     // Storage retention. `retention_compact_archived_enabled` toggles the sweep
-    // that strips heavy tool payloads (terminal output, screenshots) out of
-    // features archived longer than `retention_compact_archived_days`. The
-    // conversation itself is never deleted — only the oversized bodies the UI
-    // already truncates on read.
+    // that removes inline images from tool outputs and shortens large tool
+    // outputs in features archived longer than `retention_compact_archived_days`.
+    // The conversation, its prompts, replies and tool arguments are never
+    // deleted; the feature is marked `content_compacted_at`.
     "retention_compact_archived_enabled",
     "retention_compact_archived_days",
     // Remote access (host UI). `remote_access_enabled` persists whether the
@@ -263,6 +270,7 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     crate::remote::REMOTE_TUNNEL_HOST_SETTING,
     // Neovim Power Mode intensity (Phase 1a). One of "off", "basic", "arcade".
     "editor_vim_mode_level",
+    "editor_backend",
 ];
 
 /// Prefixes whose suffix is a free-form `<provider>_<model-id>` identifier.

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub enum RuntimeError {
     /// Generic runtime failure with a free-form message.
     Generic(String),
+    /// Preserve the settings response through profile resolution.
+    Profile(crate::error::AppError),
     /// The provider's CLI binary could not be located on disk. Carries the
     /// directories that were probed so the host can render an actionable
     /// message and prompt the user to set an explicit path via onboarding.
@@ -33,6 +35,12 @@ pub enum RuntimeError {
     /// A follow-up waited for the running turn and a Stop ended that turn
     /// first: the runtime dropped it rather than start a turn of its own.
     InputWithdrawn(String),
+    /// An individual prompt failed after dispatch. The runtime stream settles
+    /// the logical turn independently of this receipt.
+    PromptDeliveryFailed {
+        message: String,
+        surfaced_on_stream: bool,
+    },
     /// The runtime refused a request Cadencr sent it, without running it: a
     /// protocol or request error (an unknown method, invalid parameters, a
     /// state the request is not allowed in). Never a provider overload; the
@@ -41,12 +49,17 @@ pub enum RuntimeError {
     /// A stop found no turn running in the runtime: nothing was interrupted,
     /// so no stopped turn will be reported.
     NothingToInterrupt,
+    /// The runtime's process ended on its own (a crash, a signal from outside,
+    /// an exit) while its stream was open. Never reported for a stop or close
+    /// Cadencr asked for. Carries the provider's description of the end.
+    ProcessEnded(String),
 }
 
 impl Display for RuntimeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Generic(message) => f.write_str(message),
+            Self::Profile(error) => Display::fmt(error, f),
             Self::CliNotFound { provider, searched } => {
                 write!(
                     f,
@@ -60,7 +73,9 @@ impl Display for RuntimeError {
             Self::CompactFailed(message)
             | Self::StopEscalated(message)
             | Self::InputWithdrawn(message)
-            | Self::RequestRejected(message) => f.write_str(message),
+            | Self::RequestRejected(message)
+            | Self::ProcessEnded(message) => f.write_str(message),
+            Self::PromptDeliveryFailed { message, .. } => f.write_str(message),
             Self::NothingToInterrupt => f.write_str("No turn was running to stop"),
         }
     }
@@ -71,6 +86,15 @@ impl std::error::Error for RuntimeError {}
 impl RuntimeError {
     pub fn new(message: impl Into<String>) -> Self {
         Self::Generic(message.into())
+    }
+
+    pub(crate) fn into_profile_error(self) -> crate::error::AppError {
+        use crate::error::AppError;
+        match self {
+            Self::Profile(AppError::NotFound(message)) => AppError::BadRequest(message),
+            Self::Profile(error) => error,
+            error => AppError::BadRequest(error.to_string()),
+        }
     }
 
     pub fn compact_failed(message: impl Into<String>) -> Self {
@@ -95,6 +119,14 @@ impl RuntimeError {
 
     pub fn request_rejected(message: impl Into<String>) -> Self {
         Self::RequestRejected(message.into())
+    }
+
+    pub fn process_ended(message: impl Into<String>) -> Self {
+        Self::ProcessEnded(message.into())
+    }
+
+    pub fn is_process_end(&self) -> bool {
+        matches!(self, Self::ProcessEnded(_))
     }
 
     /// The `session.error` code a turn that failed with this error carries;

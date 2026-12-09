@@ -1,3 +1,4 @@
+import { uiI18n } from "@/lib/i18n/ui";
 import { act, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import type { FileTreeDirectoryHandle } from "@pierre/trees";
 import { describe, expect, it, vi } from "vitest";
@@ -370,6 +371,46 @@ describe("useGitDiffFileTreeModel display mode", () => {
     unmount();
   });
 
+  it("shows a name holding a newline escaped in the tree, and reports the real path", () => {
+    const onSelectionChange = vi.fn();
+    const files = [changedFile("a\nb.txt"), changedFile("dir\tx/c.ts"), changedFile("ok.ts")];
+    const { result, unmount } = renderHook(() =>
+      useGitDiffFileTreeModel({ files, onSelectionChange }),
+    );
+    const tree = render(<CadencrFileTree model={result.current.model} />);
+    const shadowRoot = result.current.model.getFileTreeContainer()?.shadowRoot;
+    const names = [...(shadowRoot?.querySelectorAll("[data-item-path]") ?? [])].map((row) =>
+      row.getAttribute("data-item-path"),
+    );
+    expect(names).toEqual(expect.arrayContaining(['"a\\nb.txt"', '"dir\\tx"/c.ts', "ok.ts"]));
+    expect(result.current.resolveFilePath('"a\\nb.txt"')).toBe("a\nb.txt");
+    expect(result.current.resolveFilePath("ok.ts")).toBe("ok.ts");
+
+    act(() => {
+      result.current.navigation.selectPath("a\nb.txt");
+    });
+    expect(onSelectionChange).toHaveBeenLastCalledWith("a\nb.txt");
+    expect(result.current.navigation.getActivePath()).toBe("a\nb.txt");
+    tree.unmount();
+    unmount();
+  });
+
+  it("walks escaped names in the diff pane's order", () => {
+    const files = [changedFile("a\nb.txt"), changedFile("0.ts")];
+    const { result, unmount } = renderHook(() =>
+      useGitDiffFileTreeModel({ files, onSelectionChange: vi.fn() }),
+    );
+    // The diff pane sorts real paths: "0.ts" comes first.
+    expect(sortChangedFilesForDiff(files).map((file) => file.file)).toEqual(["0.ts", "a\nb.txt"]);
+    let next: string | null = null;
+    act(() => {
+      result.current.navigation.selectPath("0.ts");
+      next = result.current.navigation.moveSelection(1);
+    });
+    expect(next).toBe("a\nb.txt");
+    unmount();
+  });
+
   it("sorts conflicted files ahead of other changes", () => {
     const ordered = sortChangedFilesForDiff([
       { ...changedFile("z.ts"), stage_state: FileStageState.unstaged },
@@ -379,4 +420,33 @@ describe("useGitDiffFileTreeModel display mode", () => {
     ]);
     expect(ordered.map((file) => file.file)).toEqual(["a.ts", "b.ts", "m.ts", "z.ts"]);
   });
+});
+
+it("repaints Git decorations on locale changes only when there is localized row text", async () => {
+  const file = changedFile("src/a.ts");
+  const files = [file];
+  const conflicts = [{ ...file, stage_state: FileStageState.conflicted }];
+  const onSelectionChange = vi.fn();
+  const { result, rerender } = renderHook(
+    ({ currentFiles }) => useGitDiffFileTreeModel({ files: currentFiles, onSelectionChange }),
+    { initialProps: { currentFiles: files } },
+  );
+  const setGitStatus = vi.spyOn(result.current.model, "setGitStatus");
+  try {
+    await act(async () => {
+      await uiI18n.changeLanguage("fr");
+    });
+    expect(setGitStatus).not.toHaveBeenCalled();
+
+    rerender({ currentFiles: conflicts });
+    setGitStatus.mockClear();
+    await act(async () => {
+      await uiI18n.changeLanguage("en");
+    });
+    expect(setGitStatus).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => {
+      await uiI18n.changeLanguage("en");
+    });
+  }
 });

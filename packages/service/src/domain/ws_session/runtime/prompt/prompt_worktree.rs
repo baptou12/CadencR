@@ -1,26 +1,39 @@
 use crate::domain::ws_session::runtime::output::OutputTarget;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::app_state::AppState;
 use crate::domain::agents::adapter::RuntimeSpawnConfig;
-use crate::domain::feature_events::{FeatureEventAction, FeatureEventBroadcaster};
+use crate::domain::feature_events::FeatureEventAction;
 use crate::domain::workflow::worktree;
+use crate::domain::ws_session::auto_name::auto_name_feature;
 use crate::domain::ws_session::permissions;
 use crate::domain::ws_session::protocol::PromptSendPayload;
 
 use super::super::{SessionConfig, WsSender};
 
-/// First-prompt branch provisioning. Two mutually-exclusive paths, both of
-/// which auto-name the feature *first* so the branch name reflects the prompt:
+/// What naming a first prompt still needs once its branch is provisioned; the
+/// caller runs it with [`spawn_auto_name_if_needed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::domain::ws_session) enum FirstPromptNaming {
+    /// Provisioning named the conversation (or an existing naming run owns it).
+    Done,
+    /// Name the conversation in the background.
+    Name,
+    /// Name it in the background, then give the branch this prompt just
+    /// recorded for its new worktree that name, if it is still provisional.
+    NameThenRenameBranch(String),
+}
+
+/// First-prompt branch provisioning:
 ///
-///   - `use_worktree` → auto-name, then `ensure_worktree` (worktree subsystem).
-///   - `new_project_branch` → auto-name, then fork a project-path branch named
-///     after the feature (no worktree, no setup) — the "From branch" flow.
+/// - `use_worktree` provisions the selected worktree at once. Naming is left to
+///   the caller (after the runtime has the prompt), which then renames a
+///   provisional new branch.
+/// - `new_project_branch` names the feature first, then forks a branch named
+///   after it in the project directory (the "From branch" flow).
 ///
-/// Returns `Ok(true)` when auto-naming was performed synchronously (so the
-/// async fallback in `spawn_auto_name_if_needed` is skipped), `Ok(false)` when
-/// neither path applies. Both paths return `Err` to abort the prompt with a
-/// user-visible message: a failed `git checkout -b` (project-branch path) or a
+/// Returns the naming left to do. Both paths return `Err`
+/// with a user-visible message: a failed `git checkout -b` (project-branch path) or a
 /// failed worktree provisioning (worktree path) must never let the agent run in
 /// the project root on the project branch instead of the requested worktree.
 pub(in crate::domain::ws_session) async fn prepare_branch_provisioning(
@@ -31,33 +44,29 @@ pub(in crate::domain::ws_session) async fn prepare_branch_provisioning(
     feature_id: i64,
     config: &mut SessionConfig,
     options: &mut RuntimeSpawnConfig,
-) -> Result<bool, String> {
-    let use_worktree = payload.use_worktree.unwrap_or(false);
+) -> Result<FirstPromptNaming, String> {
+    // A worktree chosen on an earlier prompt whose provisioning failed is
+    // provisioned now: the project root is never a substitute for it.
+    let use_worktree = payload.use_worktree.unwrap_or(false)
+        || worktree::provisioning_unfinished(&app_state.read_pool, feature_id)
+            .await
+            .map_err(|e| e.to_string())?;
     let new_project_branch = payload.new_project_branch.as_ref();
     if !use_worktree && new_project_branch.is_none() {
-        return Ok(false);
+        return Ok(FirstPromptNaming::Name);
     }
 
     let progress_sender = app_state
         .ws_feature_senders
         .feature_output_sender(feature_id, sender);
-    // Both provisioning paths auto-name the feature first, so the branch/worktree
-    // created right after carries a prompt-derived name.
-    auto_name_first_prompt(
-        write_pool,
-        &app_state.feature_events_tx,
-        &progress_sender,
-        payload,
-        feature_id,
-        config,
-    )
-    .await;
 
     if use_worktree {
+        // The worktree never waits for the naming model: a new branch starts
+        // provisional and takes the conversation's name once it has one.
         // Worktree creation + setup progress must reach every device viewing
         // the feature, so create/apply against a fan-out sender rather than the
         // lone initiator socket.
-        create_and_apply_worktree(
+        let naming = create_and_apply_worktree(
             app_state,
             write_pool,
             &progress_sender,
@@ -65,8 +74,23 @@ pub(in crate::domain::ws_session) async fn prepare_branch_provisioning(
             config,
             options,
         )
-        .await?;
+        .await?
+        .map_or(
+            FirstPromptNaming::Name,
+            FirstPromptNaming::NameThenRenameBranch,
+        );
+        return Ok(naming);
     } else if let Some(branch) = new_project_branch {
+        // Give the new branch a prompt-derived name when the naming slot is free.
+        auto_name_first_prompt(
+            app_state,
+            write_pool,
+            &progress_sender,
+            payload,
+            feature_id,
+            config,
+        )
+        .await;
         create_project_branch_for_feature(
             app_state,
             write_pool,
@@ -75,7 +99,7 @@ pub(in crate::domain::ws_session) async fn prepare_branch_provisioning(
         )
         .await?;
     }
-    Ok(true)
+    Ok(FirstPromptNaming::Done)
 }
 
 /// "From branch" project-path flow: fork a new branch named after the
@@ -106,76 +130,77 @@ async fn create_project_branch_for_feature(
 }
 
 pub(in crate::domain::ws_session) fn spawn_auto_name_if_needed(
-    auto_name_handled: bool,
-    write_pool: sqlx::SqlitePool,
-    feature_events: FeatureEventBroadcaster,
-    sender: WsSender,
+    naming: FirstPromptNaming,
+    app_state: &AppState,
+    owner: &impl OutputTarget,
     feature_id: i64,
     prompt_text: String,
     cwd: String,
 ) {
-    // The branch-provisioning paths already auto-named synchronously; only the
-    // plain (no worktree, no new branch) path needs the async fallback.
-    if auto_name_handled {
+    // The "From branch" flow already named the conversation. An agent's first
+    // prompt is named here once its runtime has the prompt: a naming CLI
+    // starting alongside would slow the prompt's own delivery.
+    let rename = match naming {
+        FirstPromptNaming::Done => return,
+        FirstPromptNaming::Name => None,
+        FirstPromptNaming::NameThenRenameBranch(branch) => Some(branch),
+    };
+    let Some(permit) = app_state.auto_name_runs.try_acquire(feature_id) else {
         return;
-    }
+    };
+    let write_pool = app_state.write_pool.clone();
+    let feature_events = app_state.feature_events_tx.clone();
+    let sender = app_state
+        .ws_feature_senders
+        .feature_output_sender(feature_id, owner);
+    let app_state = app_state.clone();
     tokio::spawn(async move {
-        match super::super::super::auto_name::has_default_title(&write_pool, feature_id).await {
-            Ok(true) => {
-                let result = super::super::super::auto_name::auto_name_feature(
-                    write_pool,
-                    feature_id,
-                    prompt_text,
-                    cwd,
-                    sender,
-                )
-                .await;
-                // The live `feature.renamed` envelope only reached devices with
-                // this conversation open; broadcast a global feature_event so
-                // every connected client's sidebar (and any open header)
-                // refetches the new title.
-                if result.is_some() {
-                    feature_events.emit(feature_id, None, FeatureEventAction::Updated);
-                }
-                info!(feature_id, name = ?result, "auto-named feature");
-            }
-            Ok(false) => {}
-            Err(error) => warn!(feature_id, %error, "auto-name: failed to check title"),
+        if auto_name_feature(&write_pool, feature_id, &prompt_text, &cwd, &sender, permit).await {
+            // Refresh sidebars even on clients that aren't viewing this conversation.
+            feature_events.emit(feature_id, None, FeatureEventAction::Updated);
+        }
+        // A new worktree's provisional branch takes the conversation's name,
+        // also one the user gave before naming could.
+        if let Some(branch) = rename {
+            super::prompt_worktree_rename::rename_provisional_branch(
+                &app_state, &sender, feature_id, &branch,
+            )
+            .await;
         }
     });
 }
 
-/// Synchronously auto-name the feature from the first prompt, so a branch/
-/// worktree created right after carries a meaningful, prompt-derived name.
-/// No-op when the title is already user-set (`has_default_title` → false).
+/// Give a new branch a prompt-derived title when naming can start here.
 async fn auto_name_first_prompt(
+    app_state: &AppState,
     write_pool: &sqlx::SqlitePool,
-    feature_events: &FeatureEventBroadcaster,
     sender: &WsSender,
     payload: &PromptSendPayload,
     feature_id: i64,
     config: &SessionConfig,
 ) {
-    match super::super::super::auto_name::has_default_title(write_pool, feature_id).await {
-        Ok(true) => {
-            let result = super::super::super::auto_name::auto_name_feature(
-                write_pool.clone(),
-                feature_id,
-                payload.text.clone(),
-                config.cwd.to_string_lossy().to_string(),
-                sender.clone(),
-            )
-            .await;
-            if result.is_some() {
-                feature_events.emit(feature_id, None, FeatureEventAction::Updated);
-            }
-            info!(feature_id, name = ?result, "auto-named feature before branch setup");
-        }
-        Ok(false) => {}
-        Err(error) => warn!(feature_id, %error, "auto-name: failed to check title"),
+    // Provisioning can use the reserved branch or derive one from the current
+    // title while a separate naming request finishes.
+    let Some(permit) = app_state.auto_name_runs.try_acquire(feature_id) else {
+        return;
+    };
+    if auto_name_feature(
+        write_pool,
+        feature_id,
+        &payload.text,
+        &config.cwd.to_string_lossy(),
+        sender,
+        permit,
+    )
+    .await
+    {
+        app_state
+            .feature_events_tx
+            .emit(feature_id, None, FeatureEventAction::Updated);
     }
 }
 
+/// Returns the branch this prompt recorded for a new worktree, if any.
 async fn create_and_apply_worktree(
     app_state: &AppState,
     write_pool: &sqlx::SqlitePool,
@@ -183,7 +208,7 @@ async fn create_and_apply_worktree(
     feature_id: i64,
     config: &mut SessionConfig,
     options: &mut RuntimeSpawnConfig,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let project_id = worktree::get_project_id_for_feature(&app_state.read_pool, feature_id).await?;
     apply_worktree_for_project(
         app_state, write_pool, sender, feature_id, project_id, config, options,
@@ -199,13 +224,53 @@ async fn apply_worktree_for_project(
     project_id: i64,
     config: &mut SessionConfig,
     options: &mut RuntimeSpawnConfig,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     // A worktree was explicitly requested. If provisioning fails, abort the
     // prompt with a surfaced error rather than silently running the agent in the
     // project root on the project branch — that degradation is the bug we're
     // fixing, and editing the project checkout unexpectedly is never safe.
-    let worktree_path = worktree::ensure_worktree(
-        &app_state.read_pool,
+    let prewarmed =
+        super::prompt_pending_prewarm::take_provisional_worktree(&app_state.read_pool, feature_id)
+            .await?;
+    let (worktree_path, recorded_branch) = match prewarmed {
+        Some(made) => {
+            let branch = made.branch().to_string();
+            let path = match worktree::adopt_provisional(write_pool, made, sender).await {
+                Ok(path) => path,
+                Err((error, made)) => {
+                    super::prompt_pending_prewarm::give_back_worktree(made);
+                    return Err(error);
+                }
+            };
+            info!(feature_id, path = %path.display(), "prewarmed worktree recorded for session");
+            (path, Some(branch))
+        }
+        None => {
+            ensure_worktree_recording_branch(app_state, write_pool, sender, feature_id, project_id)
+                .await?
+        }
+    };
+    maybe_spawn_setup_commands(app_state, write_pool, sender, feature_id, &worktree_path).await?;
+    options.cwd = worktree_path.clone();
+    config.canonical_cwd = permissions::canonicalize_worktree(&worktree_path);
+    config.cwd = worktree_path;
+    Ok(recorded_branch)
+}
+
+/// [`worktree::ensure_worktree`], and the branch it recorded when no worktree
+/// was recorded before (a replayed or reused one is not this prompt's).
+async fn ensure_worktree_recording_branch(
+    app_state: &AppState,
+    write_pool: &sqlx::SqlitePool,
+    sender: &WsSender,
+    feature_id: i64,
+    project_id: i64,
+) -> Result<(std::path::PathBuf, Option<String>), String> {
+    let pool = &app_state.read_pool;
+    let setting = |key| worktree::get_setting(pool, feature_id, key);
+    let recorded_before = setting("worktree_path").await.map_err(|e| e.to_string())?;
+    let path = worktree::ensure_worktree(
+        pool,
         write_pool,
         &app_state.worktree_setup_runs,
         feature_id,
@@ -213,12 +278,14 @@ async fn apply_worktree_for_project(
         sender,
     )
     .await?;
-    info!(feature_id, path = %worktree_path.display(), "worktree created for session");
-    maybe_spawn_setup_commands(app_state, write_pool, sender, feature_id, &worktree_path).await;
-    options.cwd = worktree_path.clone();
-    config.canonical_cwd = permissions::canonicalize_worktree(&worktree_path);
-    config.cwd = worktree_path;
-    Ok(())
+    info!(feature_id, path = %path.display(), "worktree created for session");
+    let branch = match recorded_before {
+        Some(_) => None,
+        None => setting("worktree_branch")
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    Ok((path, branch))
 }
 
 async fn maybe_spawn_setup_commands(
@@ -227,14 +294,15 @@ async fn maybe_spawn_setup_commands(
     sender: &WsSender,
     feature_id: i64,
     worktree_path: &std::path::Path,
-) {
+) -> Result<(), String> {
     if app_state.worktree_setup_runs.is_owned(feature_id) {
-        return;
+        return Ok(());
     }
-    let setup_step =
-        worktree::get_setting(&app_state.read_pool, feature_id, "worktree_setup_step").await;
+    let setup_step = worktree::get_setting(&app_state.read_pool, feature_id, "worktree_setup_step")
+        .await
+        .map_err(|e| e.to_string())?;
     if setup_step.as_deref() == Some("ready") {
-        return;
+        return Ok(());
     }
     let read_pool = app_state.read_pool.clone();
     let write_pool = write_pool.clone();
@@ -252,4 +320,61 @@ async fn maybe_spawn_setup_commands(
         )
         .await;
     });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ws_session::handler::tests::support::make_active_handle;
+    use crate::shared::migrate::{run_migrations, MigrationContext};
+
+    /// After a failed first prompt, the next one no longer carries
+    /// `use_worktree`. It used to skip provisioning and run the agent in the
+    /// project root; the chosen worktree is provisioned again instead, and a
+    /// provisioning that fails again stops the prompt.
+    #[tokio::test]
+    async fn a_chosen_worktree_left_unprovisioned_is_never_replaced_by_the_project_root() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        run_migrations(&MigrationContext::pool_only(&pool))
+            .await
+            .unwrap();
+        let state = AppState::with_pool(pool.clone());
+        // Not a git repository: attaching the reused branch fails.
+        let project = tempfile::tempdir().unwrap();
+        sqlx::query("INSERT INTO projects (id, name, path) VALUES (1, 'QA', ?)")
+            .bind(project.path().to_str().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO features (id, project_id, title) VALUES (1, 1, 'Shared')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("worktree_mode", "reuse"),
+            ("worktree_reuse_branch", "feat/donor"),
+        ] {
+            worktree::set_setting(&pool, 1, key, value).await.unwrap();
+        }
+        let payload: PromptSendPayload =
+            serde_json::from_value(serde_json::json!({"session_id": "1", "text": "pwd"})).unwrap();
+        let mut config = make_active_handle(1, None).config;
+        let mut options = RuntimeSpawnConfig::default();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        let provisioned = prepare_branch_provisioning(
+            &state,
+            &pool,
+            &sender,
+            &payload,
+            1,
+            &mut config,
+            &mut options,
+        )
+        .await;
+
+        assert!(provisioned.is_err(), "{provisioned:?}");
+        assert_ne!(options.cwd, project.path());
+    }
 }
