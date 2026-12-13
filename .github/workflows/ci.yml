@@ -233,6 +233,9 @@ jobs:
     steps:
       # actions/checkout@v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Include merge parents and history for the 200-commit change report.
+          fetch-depth: 300
 
       - name: Enable pnpm from packageManager
         run: corepack enable
@@ -253,6 +256,25 @@ jobs:
       - name: Provider boundaries
         run: pnpm run check:provider-boundaries
 
+      - name: Test and check code complexity
+        timeout-minutes: 3
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/complexity"
+          source "$RUNNER_TEMP/complexity/bin/activate"
+          python -m pip install --only-binary=:all: --require-hashes -r scripts/complexity/requirements.txt
+          python -m unittest discover -s scripts/complexity
+          python scripts/complexity --check --base "$BASE_SHA" --json "$RUNNER_TEMP/complexity.json"
+
+      - name: Save code complexity report
+        if: "!cancelled()"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: complexity
+          path: ${{ runner.temp }}/complexity.json
+          retention-days: 14
+
       # Includes scripts/marketplace-registry.test.mjs, which runs the
       # tooling/marketplace-registry suite.
       - name: Root script tests
@@ -262,6 +284,65 @@ jobs:
       - name: Release script tests
         timeout-minutes: 5
         run: pnpm run test:release-scripts
+
+  electron:
+    name: Electron and service (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: corepack enable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Install Linux display and process tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth dbus-x11 lsof libgtk-3-0t64 libasound2t64 libgbm1 libnss3
+      - name: Build the development service and install Electron
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm setup:dev
+          pnpm qa:build
+      - name: Check macOS process inspection
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          pnpm rust -- test -p cadencr-service --lib shared::process_table::tests -- --color never | tee "$RUNNER_TEMP/process-table.txt"
+          grep -F 'a_failed_group_listing_is_an_error_not_an_empty_group ... ok' "$RUNNER_TEMP/process-table.txt"
+      - name: Run conversation regressions
+        timeout-minutes: 12
+        env:
+          CADENCR_QA_ROOT: ${{ runner.temp }}/electron-qa
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            NO_SANDBOX=1 xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- pnpm qa:electron --skip-build
+          else
+            pnpm qa:electron --skip-build
+          fi
+      - name: Collect failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: electron-${{ matrix.os }}
+          retention-days: 5
+          path: |
+            ${{ runner.temp }}/electron-qa/*/screenshots/failure.png
+            ${{ runner.temp }}/electron-qa/*/evidence.md
 
   plugins:
     name: Official plugins (isolated checks and build)
@@ -295,13 +376,16 @@ jobs:
         run: |
           cli="$RUNNER_TEMP/official-plugin-cli/cadencr"
           work=$(mktemp -d "$RUNNER_TEMP/official-theme-packs.XXXXXX")
-          for theme in graphite ember fjord; do
-            "$cli" plugin validate "plugins/themes/$theme" --kind theme
-            "$cli" registry pack-theme --directory "plugins/themes/$theme" --output "$work/$theme-1.tar.gz"
-            "$cli" registry pack-theme --directory "plugins/themes/$theme" --output "$work/$theme-2.tar.gz"
-            cmp "$work/$theme-1.tar.gz" "$work/$theme-2.tar.gz"
-            test "$(tar -tzf "$work/$theme-1.tar.gz")" = "theme.json"
-          done
+          export cli work
+          python3 -c 'import json; print("\n".join(t["id"] for t in json.load(open("plugins/themes/readiness.json"))["themes"]))' \
+            | xargs -P "$(nproc)" -I{} sh -eu -c '
+                theme="$1"
+                "$cli" plugin validate "plugins/themes/$theme" --kind theme
+                "$cli" registry pack-theme --directory "plugins/themes/$theme" --output "$work/$theme-1.tar.gz"
+                "$cli" registry pack-theme --directory "plugins/themes/$theme" --output "$work/$theme-2.tar.gz"
+                cmp "$work/$theme-1.tar.gz" "$work/$theme-2.tar.gz"
+                test "$(tar -tzf "$work/$theme-1.tar.gz")" = "theme.json"
+              ' _ {}
 
   artifacts:
     name: Release artifact compatibility
@@ -346,7 +430,7 @@ jobs:
   precommit-checks:
     name: Pre-commit checks
     if: always()
-    needs: [rust, web, vitest, scripts, plugins, artifacts, tab-template]
+    needs: [rust, web, vitest, scripts, electron, plugins, artifacts, tab-template]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -11,7 +11,7 @@ import {
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
 import type { AllocatedPort, Feature, FeatureWorktreeInfo } from "@/api/generated";
 import { ProjectFeatureContextMenu } from "@/components/ProjectFeatureContextMenu";
-import { FeatureRowActions } from "@/components/ProjectFeatureRowParts";
+import { FeatureRowActions, type FeatureLabelEditing } from "@/components/ProjectFeatureRowParts";
 import { FeatureHierarchyGutter } from "@/components/FeatureHierarchyGutter";
 import { FeatureRowBody } from "@/components/FeatureRowBody";
 import { useNavShortcutHint } from "@/hooks/useNavShortcutHints";
@@ -23,6 +23,7 @@ import { useOpenFeaturePort } from "@/hooks/useOpenFeaturePort";
 import { useOpenFeaturePr } from "@/hooks/useOpenFeaturePr";
 import { useSidebarRowActionListener } from "@/hooks/useSidebarRowActionListener";
 import { useRowReorder } from "@/hooks/useRowReorder";
+import { useFeatureRowSwipe } from "@/components/useFeatureRowSwipe";
 
 const ROW_KEYDOWN_IGNORED_SELECTOR = [
   "input",
@@ -38,7 +39,8 @@ const ROW_KEYDOWN_IGNORED_SELECTOR = [
 interface ProjectFeatureRowProps {
   feature: Feature;
   projectId: number;
-  activeFeatureId: number | null;
+  /** A boolean, not the active id: a conversation switch re-renders only the two rows it flips. */
+  isActive: boolean;
   liveTitle: string | undefined;
   isAutoNaming: boolean;
   /** True when the feature has a worktree recorded in feature settings (icon). */
@@ -51,15 +53,9 @@ interface ProjectFeatureRowProps {
   downloadCount: number;
   /** Ports this conversation's own terminal/agent processes are listening on. */
   ports: readonly AllocatedPort[];
-  isEditingLabel: boolean;
-  labelDraft: string;
-  labelSuggestions: readonly string[];
-  isSavingLabel: boolean;
+  labelEditor: FeatureLabelEditing | undefined;
   onNavigate: FeatureNavigate;
   onStartLabelEdit: (feature: Feature) => void;
-  onLabelDraftChange: (value: string) => void;
-  onSaveLabel: (featureId: number, override?: string) => void;
-  onCancelLabelEdit: () => void;
   onArchiveOrDelete: (featureId: number) => void;
   onUnarchive: (featureId: number) => void;
   onTogglePin: (featureId: number, pinned: boolean) => void;
@@ -84,6 +80,8 @@ interface FeatureRowDetailsProps {
   onOpenPort: (port: number) => void;
   onOpenPr: (prNumber: number | null) => void;
   badgeRef: RefObject<HTMLSpanElement | null>;
+  /** Off where the row swipes (phone, touch): its tray carries Pin and Archive. */
+  showHoverActions: boolean;
 }
 
 function FeatureRowDetails({
@@ -93,6 +91,7 @@ function FeatureRowDetails({
   onOpenPort,
   onOpenPr,
   badgeRef,
+  showHoverActions,
 }: FeatureRowDetailsProps): ReactElement {
   const {
     feature,
@@ -104,13 +103,7 @@ function FeatureRowDetails({
     browserCount,
     downloadCount,
     ports,
-    isEditingLabel,
-    labelDraft,
-    labelSuggestions,
-    isSavingLabel,
-    onLabelDraftChange,
-    onSaveLabel,
-    onCancelLabelEdit,
+    labelEditor,
     onTogglePin,
     onArchiveOrDelete,
   } = props;
@@ -127,32 +120,24 @@ function FeatureRowDetails({
       badgeRef={badgeRef}
       onOpenConversation={onOpenConversation}
       actions={
-        <FeatureRowActions
-          featureId={feature.id}
-          isArchived={state.isArchived}
-          isPinned={state.isPinned}
-          onTogglePin={onTogglePin}
-          onArchiveOrDelete={onArchiveOrDelete}
-        />
+        showHoverActions ? (
+          <FeatureRowActions
+            featureId={feature.id}
+            isArchived={state.isArchived}
+            isPinned={state.isPinned}
+            onTogglePin={onTogglePin}
+            onArchiveOrDelete={onArchiveOrDelete}
+          />
+        ) : undefined
       }
       prStatus={state.prStatus}
       gitStats={state.gitStats}
+      runningSubagentCount={state.runningSubagentCount}
       shellCount={shellCount}
       browserCount={browserCount}
       downloadCount={downloadCount}
       ports={ports}
-      labelEditor={
-        isEditingLabel
-          ? {
-              draft: labelDraft,
-              suggestions: labelSuggestions,
-              isSaving: isSavingLabel,
-              onDraftChange: onLabelDraftChange,
-              onSave: (override) => onSaveLabel(feature.id, override),
-              onCancel: onCancelLabelEdit,
-            }
-          : undefined
-      }
+      labelEditor={labelEditor}
       onOpenPort={onOpenPort}
       onOpenPr={onOpenPr}
     />
@@ -208,8 +193,7 @@ function FeatureRowMenu({
 /**
  * Memoized: rendered N times per project in the sidebar. A parent update
  * (label edit, project rename) must not re-render every row. The parent
- * passes stable callback refs and a stable `labelSuggestions` reference, so
- * default shallow-prop comparison is sufficient.
+ * passes stable callback refs, so default shallow-prop comparison is sufficient.
  */
 export const ProjectFeatureRow = memo(function ProjectFeatureRow(
   props: ProjectFeatureRowProps,
@@ -217,7 +201,7 @@ export const ProjectFeatureRow = memo(function ProjectFeatureRow(
   const {
     feature,
     projectId,
-    activeFeatureId,
+    isActive,
     hasLiveWorktree,
     onNavigate,
     onStartLabelEdit,
@@ -229,7 +213,7 @@ export const ProjectFeatureRow = memo(function ProjectFeatureRow(
   const state = useProjectFeatureRowState(
     feature,
     projectId,
-    activeFeatureId,
+    isActive,
     hasLiveWorktree,
     hiddenDescendantIds,
   );
@@ -256,7 +240,8 @@ export const ProjectFeatureRow = memo(function ProjectFeatureRow(
     archive: () => props.onArchiveOrDelete(feature.id),
     pin: state.isArchived ? undefined : () => props.onTogglePin(feature.id, !state.isPinned),
   });
-  const reorder = useRowReorder(navRef, feature.id, props.isEditingLabel);
+  const reorder = useRowReorder(navRef, feature.id, props.labelEditor !== undefined);
+  const swipe = useProjectRowSwipe(navRef, props, state);
 
   return (
     <ContextMenu>
@@ -271,7 +256,10 @@ export const ProjectFeatureRow = memo(function ProjectFeatureRow(
           data-nav-project-id={String(projectId)}
           data-feature-depth={hierarchyDepth}
           data-sidebar-pointed={state.isPointed || undefined}
+          data-season-surface={`feature-${feature.id}`}
+          data-season-inert={state.isActive ? undefined : ""}
           {...reorder}
+          {...swipe.rowProps}
           className={`sidebar-row group/feature relative flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 outline-none transition-colors hover:bg-sidebar-accent ${
             state.isActive ? "bg-sidebar-accent" : ""
           } ${state.isArchived ? "opacity-50" : ""}`}
@@ -281,6 +269,8 @@ export const ProjectFeatureRow = memo(function ProjectFeatureRow(
           }}
           onMouseEnter={state.prefetchFeature}
           onFocus={state.prefetchFeature}
+          onMouseLeave={state.prefetchFeature.cancel}
+          onBlur={state.prefetchFeature.cancel}
           onKeyDown={(e) => openFeatureRowOnKey(e, () => onNavigate(feature))}
         >
           <FeatureHierarchyGutter depth={hierarchyDepth}>{hierarchyControl}</FeatureHierarchyGutter>
@@ -292,7 +282,9 @@ export const ProjectFeatureRow = memo(function ProjectFeatureRow(
             onOpenPort={handleOpenPort}
             onOpenPr={handleOpenPr}
             badgeRef={badgeRef}
+            showHoverActions={!swipe.swipes}
           />
+          {swipe.tray}
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent
@@ -309,6 +301,24 @@ export const ProjectFeatureRow = memo(function ProjectFeatureRow(
     </ContextMenu>
   );
 });
+
+/** The row's swipe actions (phone layout, touch): the ones its hover buttons run elsewhere. */
+function useProjectRowSwipe(
+  navRef: RefObject<HTMLDivElement | null>,
+  props: ProjectFeatureRowProps,
+  state: ProjectFeatureRowState,
+): ReturnType<typeof useFeatureRowSwipe> {
+  const { feature, liveTitle, onTogglePin, onArchiveOrDelete, onUnarchive } = props;
+  return useFeatureRowSwipe(navRef, {
+    featureId: feature.id,
+    title: liveTitle ?? feature.title,
+    isArchived: state.isArchived,
+    isPinned: state.isPinned,
+    onTogglePin,
+    onArchiveOrDelete: () => onArchiveOrDelete(feature.id),
+    onUnarchive,
+  });
+}
 
 export function shouldIgnoreFeatureRowKeyDown(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;

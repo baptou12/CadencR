@@ -28,6 +28,8 @@ import {
   handleCompactStopped,
 } from "./ws-envelope-compact-handlers";
 import { handleWorktreeEvent } from "./ws-worktree-handler";
+import { clearGitCheckoutQueries } from "./git-status-queries";
+import { queryClient } from "@/lib/queryClient";
 import { useGitStatusStore } from "./useGitStatusStore";
 import { isRecord } from "./ws-message-processing";
 import { parseAccessMode } from "@/types/access-mode";
@@ -41,6 +43,7 @@ import {
   handleMcpServers,
   handlePermissionRequest,
   handlePromptReceived,
+  handlePromptSteering,
   handleCanonicalUserMessage,
   handleTranscriptBlock,
 } from "./ws-envelope-session-handlers";
@@ -71,24 +74,17 @@ export function handleEnvelope(
 ): void {
   // A warning may reference an accepted command, but never resolves its reply.
   const isWarning = envelope.domain === "session" && envelope.action === SESSION_ACTION.warning;
-  // Resolve pending request-response callbacks
-  if (envelope.ref && !isWarning) {
-    const transport = ctx.transport.get(sessionId);
-    const cb = transport?.pendingWsRequests.get(envelope.ref);
-    if (cb) {
-      transport?.pendingWsRequests.delete(envelope.ref);
-      cb(envelope.payload);
-      // Most correlated replies contain request-only acknowledgements. Runtime
-      // override replies are different: the payload is also the canonical
-      // confirmed snapshot that drives the visible controls. Apply it after
-      // resolving the request rather than waiting for a separate broadcast.
-      if (
-        envelope.domain !== "session" ||
-        envelope.action !== SESSION_ACTION.runtime_overrideschanged
-      ) {
-        return;
-      }
-    }
+  // Runtime override replies are also the confirmed snapshot for the controls.
+  if (
+    envelope.ref &&
+    !isWarning &&
+    ctx.transport.resolveRequest(sessionId, envelope.ref, envelope.payload)
+  ) {
+    if (
+      envelope.domain !== "session" ||
+      envelope.action !== SESSION_ACTION.runtime_overrideschanged
+    )
+      return;
   }
 
   // A tracked command's failure is presented by the command, not the stream.
@@ -117,6 +113,10 @@ export function handleEnvelope(
           ? envelope.payload.feature_id
           : null;
       if (featureId != null) {
+        if (envelope.action === "worktree.created") {
+          clearGitCheckoutQueries(queryClient, featureId);
+          useGitStatusStore.getState().discardSnapshot(featureId);
+        }
         useGitStatusStore.getState().bumpWatcherEpoch(featureId);
       }
     }
@@ -189,7 +189,7 @@ type HandledSessionAction = Exclude<
 
 const SESSION_ACTION_HANDLERS: Record<HandledSessionAction, SessionActionHandler> = {
   [SESSION_ACTION.initialized]: handleInitialized,
-  // Correlated command replies are consumed by pendingWsRequests above.
+  // Correlated command replies are consumed by the transport above.
   [SESSION_ACTION.acknowledged]: ignoreSessionAction,
   [SESSION_ACTION.retry_worktree_setupok]: ignoreSessionAction,
   [SESSION_ACTION.historyresult]: ignoreSessionAction,
@@ -198,6 +198,7 @@ const SESSION_ACTION_HANDLERS: Record<HandledSessionAction, SessionActionHandler
   [SESSION_ACTION.draftsaved]: ignoreSessionAction,
   [SESSION_ACTION.branchneeds_confirm]: ignoreSessionAction,
   [SESSION_ACTION.runtime_session_id]: handleRuntimeSessionId,
+  [SESSION_ACTION.prompt_steering]: handlePromptSteering,
   [SESSION_ACTION.mcp_servers]: handleMcpServers,
   [SESSION_ACTION.user_message]: handleCanonicalUserMessage,
   [SESSION_ACTION.permissionrequest]: handlePermissionRequest,
@@ -290,8 +291,11 @@ function handleProviderSetOk(ctx: StoreAccessors, sessionId: string, payload: un
         : {}),
       fastMode: p.fast_mode ?? (providerChanged ? false : session.fastMode),
       mcpServers: null,
+      mcpServersError: null,
+      ...(providerChanged ? { runtimeConfigReady: false } : {}),
       ...createSessionConfigState(),
       supportsPromptReceipts: p.supports_prompt_receipts ?? false,
+      promptReceiptsAtSubmission: p.prompt_receipts_at_submission ?? false,
       ...(accessMode
         ? {
             accessMode: parseAccessMode(accessMode),

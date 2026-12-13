@@ -1,18 +1,28 @@
+import { UiTrans, useUiTranslation } from "@/lib/i18n/ui";
 import type { EditorView } from "@codemirror/view";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useLayoutEffect,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useShallow } from "zustand/react/shallow";
+import { needsProtection } from "@/stores/editor-helpers";
 import { useEditorStore, isUntitledPath } from "@/stores/editor-store";
 import { useScopedGlobalShortcutById } from "@/hooks/useShortcut";
 import { useShortcutKeys } from "@/hooks/useShortcutLabel";
 import { KbdShortcut } from "@/components/KbdShortcut";
+import { useShowsKeyboardHints } from "@/hooks/useShowsKeyboardHints";
 import { isBinaryDocumentFile } from "@/lib/document-file";
 import { isExcalidrawFile, isImageFile } from "@/lib/file-language";
 import EditorSubTabs from "./EditorSubTabs";
 import { copyFilePath } from "./copyFilePath";
 import { clearPaneSearch } from "./editor-search/search-cache";
 import { useActiveConflict } from "./useAutoConflictResolution";
-import { useIsMobile } from "@/hooks/useIsMobile";
-import { useVimModeLevel } from "@/hooks/useVimModeLevel";
-import NeovimMobileFallback from "./neovim/NeovimMobileFallback";
 
 const CodeMirrorEditor = lazy(() => import("./CodeMirrorEditor"));
 const ConflictResolverEditor = lazy(() => import("./ConflictResolverEditor"));
@@ -26,7 +36,6 @@ const DocumentPreview = lazy(() =>
     default: module.DocumentPreview,
   })),
 );
-const NeovimPane = lazy(() => import("./neovim/NeovimPane"));
 
 interface EditorPaneProps {
   featureId: number;
@@ -204,18 +213,17 @@ export default function EditorPane({
     (s) => s.features[featureId]?.panes[paneId]?.activeFilePath ?? null,
   );
   const activePaneId = useEditorStore((s) => s.features[featureId]?.activePaneId);
-  const activeFileIsDirty = useEditorStore(
-    (s) =>
-      s.features[featureId]?.panes[paneId]?.tabs.find((tab) => tab.filePath === activeFilePath)
-        ?.isDirty ?? false,
+  const backgroundPaths = useEditorStore(
+    useShallow(
+      (s) =>
+        s.features[featureId]?.panes[paneId]?.tabs
+          .filter((tab) => tab.filePath !== activeFilePath && needsProtection(tab))
+          .map((tab) => tab.filePath) ?? [],
+    ),
   );
-  const activeConflict = useActiveConflict(activeFilePath, activeFileIsDirty);
   const setActivePane = useEditorStore((s) => s.setActivePane);
   const openUntitledBuffer = useEditorStore((s) => s.openUntitledBuffer);
-  const vimModeLevel = useVimModeLevel();
-  const isMobile = useIsMobile();
-  const isFullNeovim = vimModeLevel === "2" && !isMobile;
-  const isFocusedPane = activePaneId === paneId && !isFullNeovim;
+  const isFocusedPane = activePaneId === paneId;
   const controls = useEditorPaneControls({
     activeFilePath,
     featureId,
@@ -230,31 +238,23 @@ export default function EditorPane({
         if (!isActive) setActivePane(featureId, paneId);
       }}
     >
-      {isFullNeovim ? (
-        <Suspense fallback={suspenseFallback}>
-          <NeovimPane featureId={featureId} />
-        </Suspense>
-      ) : (
-        <>
-          {vimModeLevel === "2" && isMobile && <NeovimMobileFallback />}
-          <EditorSubTabs featureId={featureId} paneId={paneId} projectId={projectId} />
-          <div className="flex-1 overflow-hidden">
-            {activeFilePath ? (
-              <EditorPaneContent
-                activeConflict={activeConflict}
-                activeFilePath={activeFilePath}
-                controls={controls}
-                featureId={featureId}
-                onEditorViewChange={onEditorViewChange}
-                paneId={paneId}
-                projectId={projectId}
-              />
-            ) : (
-              <EditorEmptyState />
-            )}
-          </div>
-        </>
-      )}
+      <EditorSubTabs featureId={featureId} paneId={paneId} projectId={projectId} />
+      <div className="flex-1 overflow-hidden">
+        {!activeFilePath && <EditorEmptyState />}
+        {activeFilePath &&
+          [activeFilePath, ...backgroundPaths].map((path) => (
+            <EditorPaneContent
+              key={JSON.stringify([featureId, paneId, path])}
+              background={path !== activeFilePath}
+              activeFilePath={path}
+              controls={controls}
+              featureId={featureId}
+              onEditorViewChange={onEditorViewChange}
+              paneId={paneId}
+              projectId={projectId}
+            />
+          ))}
+      </div>
     </div>
   );
 }
@@ -267,16 +267,16 @@ const suspenseFallback = (
   </div>
 );
 
-function EditorPaneContent({
-  activeConflict,
+const EditorPaneContent = memo(function EditorPaneContent({
+  background,
   activeFilePath,
   controls,
   featureId,
-  onEditorViewChange,
+  onEditorViewChange: publishView,
   paneId,
   projectId,
 }: {
-  activeConflict: ReturnType<typeof useActiveConflict>;
+  background: boolean;
   activeFilePath: string;
   controls: ReturnType<typeof useEditorPaneControls>;
   featureId: number;
@@ -284,81 +284,98 @@ function EditorPaneContent({
   paneId: string;
   projectId: number;
 }) {
-  return (
-    <Suspense fallback={suspenseFallback}>
-      {activeConflict ? (
-        <ConflictResolverEditor
-          key={`conflict:${activeFilePath}`}
-          filePath={activeFilePath}
-          gitFilePath={activeConflict.gitPath}
-          conflictKind={activeConflict.kind}
-          projectId={projectId}
-          paneId={paneId}
-          featureId={featureId}
-          onEditorViewChange={onEditorViewChange}
-        />
-      ) : isExcalidrawFile(activeFilePath) ? (
-        <ExcalidrawEditor
-          key={activeFilePath}
-          filePath={activeFilePath}
-          projectId={projectId}
-          featureId={featureId}
-          paneId={paneId}
-        />
-      ) : isImageFile(activeFilePath) ? (
-        <ImageFileViewer
-          key={activeFilePath}
-          filePath={activeFilePath}
-          projectId={projectId}
-          featureId={featureId}
-        />
-      ) : isBinaryDocumentFile(activeFilePath) ? (
-        <DocumentPreview
-          key={activeFilePath}
-          filePath={activeFilePath}
-          projectId={projectId}
-          featureId={featureId}
-        />
-      ) : isUntitledPath(activeFilePath) ? (
-        <UntitledCodeMirrorEditor
-          key={activeFilePath}
-          filePath={activeFilePath}
-          projectId={projectId}
-          paneId={paneId}
-          featureId={featureId}
-          onEditorViewChange={onEditorViewChange}
-        />
-      ) : (
-        <CodeMirrorEditor
-          key={activeFilePath}
-          filePath={activeFilePath}
-          projectId={projectId}
-          paneId={paneId}
-          featureId={featureId}
-          searchOpen={controls.searchOpen}
-          searchReopenSignal={controls.searchReopenSignal}
-          searchReplaceMode={controls.replaceMode}
-          searchReplaceFocusSignal={controls.replaceFocusSignal}
-          goToLineOpen={controls.goToLineOpen}
-          goToLineReopenSignal={controls.goToLineReopenSignal}
-          onCloseSearch={controls.closeSearch}
-          onCloseGoToLine={controls.closeGoToLine}
-          onEditorViewChange={onEditorViewChange}
-        />
-      )}
-    </Suspense>
+  const dirty = useEditorStore(
+    (s) =>
+      s.features[featureId]?.panes[paneId]?.tabs.find((tab) => tab.filePath === activeFilePath)
+        ?.isDirty ?? false,
   );
-}
+  const activeConflict = useActiveConflict(activeFilePath, dirty);
+  const [view, setView] = useState<EditorView | null>(null);
+  const onEditorViewChange = useCallback((_: string, next: EditorView | null) => setView(next), []);
+  useLayoutEffect(() => {
+    if (background || !view) return;
+    publishView?.(paneId, view);
+    return () => publishView?.(paneId, null);
+  }, [background, paneId, publishView, view]);
+  return (
+    <div hidden={background} className="h-full">
+      <Suspense fallback={suspenseFallback}>
+        {activeConflict ? (
+          <ConflictResolverEditor
+            filePath={activeFilePath}
+            gitFilePath={activeConflict.gitPath}
+            conflictKind={activeConflict.kind}
+            projectId={projectId}
+            paneId={paneId}
+            featureId={featureId}
+            onEditorViewChange={onEditorViewChange}
+          />
+        ) : isExcalidrawFile(activeFilePath) ? (
+          <ExcalidrawEditor
+            filePath={activeFilePath}
+            projectId={projectId}
+            featureId={featureId}
+            paneId={paneId}
+          />
+        ) : isImageFile(activeFilePath) ? (
+          <ImageFileViewer filePath={activeFilePath} projectId={projectId} featureId={featureId} />
+        ) : isBinaryDocumentFile(activeFilePath) ? (
+          <DocumentPreview filePath={activeFilePath} projectId={projectId} featureId={featureId} />
+        ) : isUntitledPath(activeFilePath) ? (
+          <UntitledCodeMirrorEditor
+            filePath={activeFilePath}
+            projectId={projectId}
+            paneId={paneId}
+            featureId={featureId}
+            onEditorViewChange={onEditorViewChange}
+          />
+        ) : (
+          <CodeMirrorEditor
+            background={background}
+            filePath={activeFilePath}
+            projectId={projectId}
+            paneId={paneId}
+            featureId={featureId}
+            searchOpen={controls.searchOpen}
+            searchReopenSignal={controls.searchReopenSignal}
+            searchReplaceMode={controls.replaceMode}
+            searchReplaceFocusSignal={controls.replaceFocusSignal}
+            goToLineOpen={controls.goToLineOpen}
+            goToLineReopenSignal={controls.goToLineReopenSignal}
+            onCloseSearch={controls.closeSearch}
+            onCloseGoToLine={controls.closeGoToLine}
+            onEditorViewChange={onEditorViewChange}
+          />
+        )}
+      </Suspense>
+    </div>
+  );
+});
 
-/** Empty pane hint; the keys follow the user's rebinds of the editor shortcuts. */
+/**
+ * Empty pane hint; the keys follow the user's rebinds of the editor shortcuts.
+ * A touch pointer has no keys to press: the key clause goes.
+ */
 function EditorEmptyState() {
+  const { t } = useUiTranslation();
+  const showsKeys = useShowsKeyboardHints();
   const newBufferKeys = useShortcutKeys("editor-new");
   const fuzzyKeys = useShortcutKeys("editor-fuzzy");
   return (
     <div className="flex items-center justify-center h-full px-4 text-muted-foreground text-sm text-center text-balance">
       <p className="leading-7">
-        Open a file from the sidebar, press <KbdShortcut keys={newBufferKeys} variant="hint" /> for
-        a new buffer, or use <KbdShortcut keys={fuzzyKeys} variant="hint" />
+        {showsKeys ? (
+          <UiTrans
+            i18nKey="workspace.editor.editorPane.emptyPane"
+            defaults="Open a file from the sidebar, press <newBuffer /> for a new buffer, or use <fuzzy />"
+            components={{
+              newBuffer: <KbdShortcut keys={newBufferKeys} variant="hint" />,
+              fuzzy: <KbdShortcut keys={fuzzyKeys} variant="hint" />,
+            }}
+          />
+        ) : (
+          t("workspace.editor.editorPane.emptyPaneTouch", "Open a file from the sidebar")
+        )}
       </p>
     </div>
   );

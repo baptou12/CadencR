@@ -1,3 +1,4 @@
+use crate::shared::discard::IgnoreClosed;
 use axum::extract::ws::Message;
 
 use super::super::super::persistence::WsSessionPersistence;
@@ -140,7 +141,9 @@ pub(crate) async fn handle_destroy(
         }),
     )
     .expect("session event payload should serialize");
-    let _ = sender.send(Message::Text(String::from(reply).into()));
+    sender
+        .send(Message::Text(String::from(reply).into()))
+        .ignore_closed();
 }
 
 /// Handle session.delete: hard-delete a session and its messages from the DB.
@@ -182,12 +185,9 @@ pub(crate) async fn handle_delete(
                 .forget_session(db_session_id)
                 .await;
 
-            app_state.session_status_tx.broadcast(
-                db_session_id,
-                feature_id,
-                crate::domain::session_status::AgentStatus::Idle,
-                None,
-            );
+            app_state
+                .session_status_tx
+                .forget_session(db_session_id, feature_id);
 
             let _ = agent_type; // agent_type kept for log/symmetry — no further branching.
 
@@ -198,7 +198,9 @@ pub(crate) async fn handle_delete(
                 }),
             )
             .expect("session event payload should serialize");
-            let _ = sender.send(Message::Text(String::from(reply).into()));
+            sender
+                .send(Message::Text(String::from(reply).into()))
+                .ignore_closed();
         }
         Err(reason) => {
             send_error(sender, &envelope.id, "DELETE_FAILED", &reason);
@@ -342,14 +344,16 @@ pub(crate) async fn handle_clear(
         }),
     )
     .expect("session event payload should serialize");
-    let _ = sender.send(Message::Text(String::from(reply).into()));
+    sender
+        .send(Message::Text(String::from(reply).into()))
+        .ignore_closed();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::ws_session::handler::tests::support::{
-        make_active_handle, make_test_app_state,
+        insert_running_session, make_active_handle, make_test_app_state,
     };
     use crate::domain::ws_session::handler::types::new_sdk_sessions;
 
@@ -358,12 +362,13 @@ mod tests {
     #[tokio::test]
     async fn a_stop_during_a_launch_stops_the_turn_it_starts() {
         let app_state = make_test_app_state().await;
+        insert_running_session(&app_state, 51, 1).await;
         let sessions = new_sdk_sessions();
         let mut pending = make_active_handle(1, None);
         pending.state = QueryState::Pending(RuntimeSpawnConfig::default());
         sessions.lock().await.insert(51, pending);
         app_state.session_status_tx.broadcast_running(51, 1);
-        let launch = app_state.session_runtimes.claim_spawn(51).await;
+        let launch = app_state.session_runtimes.claim_spawn(51).await.unwrap();
 
         let stop = tokio::spawn({
             let app_state = app_state.clone();
@@ -394,7 +399,7 @@ mod tests {
         pending.state = QueryState::Pending(RuntimeSpawnConfig::default());
         sessions.lock().await.insert(52, pending);
         app_state.session_status_tx.broadcast_running(52, 1);
-        let launch = app_state.session_runtimes.claim_spawn(52).await;
+        let launch = app_state.session_runtimes.claim_spawn(52).await.unwrap();
 
         let stop = tokio::spawn({
             let app_state = app_state.clone();

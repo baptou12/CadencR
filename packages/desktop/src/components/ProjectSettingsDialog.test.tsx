@@ -1,6 +1,6 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
 import type { ReactNode } from "react";
-import { render, screen } from "@/test-utils";
+import { render, screen, waitFor } from "@/test-utils";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 
 const generatedMocks = vi.hoisted(() => ({
@@ -42,12 +42,15 @@ vi.mock("../api/generated", async (importOriginal) => ({
 vi.mock("./custom-actions/CustomActionsManager", () => ({
   CustomActionsManager: () => null,
 }));
+const layout = vi.hoisted(() => ({ phone: false }));
+vi.mock("@/hooks/useIsMobile", () => ({ useIsMobile: () => layout.phone }));
 vi.mock("./ModelSelector", () => ({
   ModelSelector: () => <div data-testid="model-selector" />,
 }));
 
 describe("ProjectSettingsDialog", () => {
   beforeEach(() => {
+    layout.phone = false;
     generatedMocks.getPublicationReadiness.mockClear();
     generatedMocks.getProjectSettings.mockReturnValue({ data: [] });
     generatedMocks.getPublicationReadiness.mockReturnValue({
@@ -89,6 +92,20 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
+  it("opens as a full page on a phone, a centered box elsewhere", () => {
+    const dialog = (): HTMLElement => screen.getByRole("dialog");
+    const view = render(
+      <ProjectSettingsDialog projectId={1} projectName="My Project" open onOpenChange={vi.fn()} />,
+    );
+    expect(dialog()).not.toHaveClass("phone-page-dialog");
+    view.unmount();
+    layout.phone = true;
+    render(
+      <ProjectSettingsDialog projectId={1} projectName="My Project" open onOpenChange={vi.fn()} />,
+    );
+    expect(dialog()).toHaveClass("phone-page-dialog");
+  });
+
   it("renders branch prefix input", () => {
     render(
       <ProjectSettingsDialog projectId={1} projectName="Test" open={true} onOpenChange={vi.fn()} />,
@@ -107,8 +124,33 @@ describe("ProjectSettingsDialog", () => {
     render(
       <ProjectSettingsDialog projectId={1} projectName="Test" open={true} onOpenChange={vi.fn()} />,
     );
-    expect(screen.getByText("Shell")).toBeInTheDocument();
+    expect(screen.getAllByText("Shell")).toHaveLength(2);
     expect(screen.getByPlaceholderText(/pnpm install/i)).toHaveClass("font-mono");
+  });
+
+  it("saves destroy commands, presented as running before the worktree is removed", async () => {
+    generatedMocks.getProjectSettings.mockReturnValue({
+      data: [{ key: "destroy_worktree", value: "docker compose down" }],
+    });
+    const { user } = render(
+      <ProjectSettingsDialog projectId={1} projectName="Test" open={true} onOpenChange={vi.fn()} />,
+    );
+    const destroyInput = screen.getByRole("textbox", { name: "Worktree destroy commands" });
+    expect(destroyInput).toHaveValue("docker compose down");
+    expect(screen.getByText("before")).toBeInTheDocument();
+    expect(
+      screen.getByText("runs before the worktree is removed · one command per line"),
+    ).toBeInTheDocument();
+
+    await user.type(destroyInput, " -v");
+
+    await waitFor(() =>
+      expect(generatedMocks.setProjectSetting).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { key: "destroy_worktree", value: "docker compose down -v" },
+        }),
+      ),
+    );
   });
 
   it("does not render removed autonomy, parallel, or QA settings", () => {

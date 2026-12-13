@@ -14,16 +14,26 @@
 //! 2. [`image_backfill`] — lossless. Moves inline base64 images onto disk,
 //!    leaving a reference. The bytes are still there, just not in SQLite.
 //! 3. [`retention`] — the only lossy pass, and so the only one behind a user
-//!    setting and a retention window. Trims oversized tool payloads on features
-//!    archived long enough ago. It runs last so the lossless passes have
-//!    already shrunk whatever they can, leaving it less to trim.
+//!    setting and a retention window. On features archived long enough ago it
+//!    removes inline images from every tool's output and shortens large
+//!    outputs, marking the feature `content_compacted_at`. It runs last so the
+//!    lossless passes have already shrunk whatever they can, leaving it less
+//!    to trim.
 //!
-//! Background passes use the write pool after the HTTP server starts and pause
-//! between batches rather than holding SQLite's single writer for long
-//! stretches. Their progress appears in the desktop's global sidebar.
+//! These passes free pages inside SQLite without shrinking the file. After
+//! each sweep, [`free_pages`] returns free pages to the filesystem in small
+//! background chunks, or, on a database created before incremental vacuum,
+//! asks the next startup for the one-time conversion in
+//! [`database_compaction`].
+//!
+//! Background passes run candidate scans on the read pool and touch the write
+//! pool only for mutating updates, pausing and yielding between items so they
+//! never starve live writers. Their progress appears in the desktop's global
+//! sidebar.
 
 pub mod compaction;
 pub mod database_compaction;
+mod free_pages;
 pub mod image_backfill;
 pub mod retention;
 pub mod routes;
@@ -33,6 +43,7 @@ pub mod tool_output_backfill;
 
 pub use scheduler::spawn;
 
+use crate::shared::discard::IgnoreClosed;
 use sqlx::SqlitePool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -132,7 +143,7 @@ impl StorageMaintenanceBroadcaster {
             }
         }
         // No connected desktop is a normal state during startup and shutdown.
-        let _ = self.tx.send(event);
+        self.tx.send(event).ignore_closed();
     }
 
     pub(super) fn try_begin_run(&self) -> Option<StorageMaintenanceRunGuard> {
@@ -183,23 +194,28 @@ fn advanced(start: i64, cursor: i64, high_water: i64) -> u64 {
     remaining(start, cursor.min(high_water))
 }
 
-/// Run every maintenance pass once.
-pub async fn run_once(pool: &SqlitePool, events: &StorageMaintenanceBroadcaster) {
-    let optimized = run_lossless_optimization(pool, Some(events)).await;
-    let compacted = run_cleanup(pool, events).await;
-    request_database_compaction(pool, optimized.saturating_add(compacted)).await;
+/// Run every maintenance pass once. Returns the cleanup's terminal event for
+/// the caller to emit once it has released the runner.
+pub(super) async fn run_once(
+    read_pool: &SqlitePool,
+    write_pool: &SqlitePool,
+    events: &StorageMaintenanceBroadcaster,
+) -> Option<StorageMaintenanceEvent> {
+    run_lossless_optimization(read_pool, write_pool, Some(events)).await;
+    run_cleanup(read_pool, write_pool, events).await
 }
 
 pub(super) async fn run_lossless_optimization(
-    pool: &SqlitePool,
+    read_pool: &SqlitePool,
+    write_pool: &SqlitePool,
     events: Option<&StorageMaintenanceBroadcaster>,
-) -> u64 {
-    let show_optimization = state::get(pool, state::INITIAL_OPTIMIZATION_COMPLETED)
+) {
+    let show_optimization = state::get(read_pool, state::INITIAL_OPTIMIZATION_COMPLETED)
         .await
         .as_deref()
         != Some("1");
     let optimization = if show_optimization {
-        match OptimizationPlan::load(pool).await {
+        match OptimizationPlan::load(read_pool).await {
             Ok(plan) => Some(plan),
             Err(error) => {
                 tracing::warn!("failed to prepare initial storage optimization: {error}");
@@ -226,7 +242,7 @@ pub(super) async fn run_lossless_optimization(
         }
     }
 
-    let stripped = tool_output_backfill::run_with_progress(pool, |cursor| {
+    let stripped = tool_output_backfill::run_with_progress(read_pool, write_pool, |cursor| {
         emit_optimization_progress(events, optimization, cursor, None);
     })
     .await;
@@ -236,8 +252,8 @@ pub(super) async fn run_lossless_optimization(
             "storage maintenance: duplicated tool output removed"
         );
     }
-    let tool_cursor = state::get_i64(pool, state::TOOL_OUTPUT_BACKFILL_CURSOR, 0).await;
-    let offloaded = image_backfill::run_with_progress(pool, |cursor| {
+    let tool_cursor = state::get_i64(read_pool, state::TOOL_OUTPUT_BACKFILL_CURSOR, 0).await;
+    let offloaded = image_backfill::run_with_progress(read_pool, write_pool, |cursor| {
         emit_optimization_progress(events, optimization, tool_cursor, Some(cursor));
     })
     .await;
@@ -247,35 +263,35 @@ pub(super) async fn run_lossless_optimization(
             "storage maintenance: inline images moved to disk"
         );
     }
-    finish_initial_optimization(pool, events, optimization).await;
-    stripped.saturating_add(offloaded)
+    finish_initial_optimization(read_pool, write_pool, events, optimization).await;
 }
 
-pub(super) async fn run_cleanup_once(
-    pool: &SqlitePool,
+/// Archived-conversation cleanup, then free-page reclaim. The cleanup's
+/// terminal event is returned rather than emitted: it reports the whole run,
+/// so it goes out only after the reclaim, once the caller released the runner.
+pub(super) async fn run_cleanup(
+    read_pool: &SqlitePool,
+    write_pool: &SqlitePool,
     events: &StorageMaintenanceBroadcaster,
-) -> u64 {
-    let compacted = run_cleanup(pool, events).await;
-    request_database_compaction(pool, compacted).await;
-    compacted
-}
-
-async fn run_cleanup(pool: &SqlitePool, events: &StorageMaintenanceBroadcaster) -> u64 {
-    let compacted = retention::run(pool, events).await;
-    if compacted > 0 {
+) -> Option<StorageMaintenanceEvent> {
+    let run = retention::run(read_pool, write_pool, events).await;
+    if run.rewritten > 0 {
         tracing::info!(
-            compacted,
+            compacted = run.rewritten,
             "storage maintenance: archived features compacted"
         );
     }
-    compacted
+    reclaim_free_pages(write_pool).await;
+    run.terminal
 }
 
-pub(super) async fn request_database_compaction(pool: &SqlitePool, changed: u64) {
-    if changed > 0 {
-        // `VACUUM` cannot run while the service is serving reads and writes.
-        // Request one for the next startup, where only the write pool exists.
-        state::set(pool, state::DATABASE_COMPACTION_REQUESTED, "1").await;
+/// Return the pages a sweep freed (or ask the next startup to), whatever
+/// freed them: maintenance passes, deleted conversations or features.
+async fn reclaim_free_pages(write_pool: &SqlitePool) {
+    if let Err(error) = free_pages::reclaim_after_sweep(write_pool).await {
+        // The pages stay on the freelist, where SQLite reuses them for new
+        // rows; the next sweep retries.
+        tracing::warn!("storage maintenance: failed to reclaim free pages: {error:#}");
     }
 }
 
@@ -298,17 +314,18 @@ fn emit_optimization_progress(
 }
 
 async fn finish_initial_optimization(
-    pool: &SqlitePool,
+    read_pool: &SqlitePool,
+    write_pool: &SqlitePool,
     events: Option<&StorageMaintenanceBroadcaster>,
     plan: Option<OptimizationPlan>,
 ) {
     let Some(plan) = plan else { return };
-    let tool_cursor = state::get_i64(pool, state::TOOL_OUTPUT_BACKFILL_CURSOR, 0).await;
-    let image_cursor = state::get_i64(pool, state::IMAGE_BACKFILL_CURSOR, 0).await;
+    let tool_cursor = state::get_i64(read_pool, state::TOOL_OUTPUT_BACKFILL_CURSOR, 0).await;
+    let image_cursor = state::get_i64(read_pool, state::IMAGE_BACKFILL_CURSOR, 0).await;
     let completed = plan.completed(tool_cursor, image_cursor);
     let total = plan.total();
     if completed >= total {
-        state::set(pool, state::INITIAL_OPTIMIZATION_COMPLETED, "1").await;
+        state::set(write_pool, state::INITIAL_OPTIMIZATION_COMPLETED, "1").await;
         if let Some(events) = events.filter(|_| total > 0) {
             events.emit(StorageMaintenanceEvent::Completed {
                 task: StorageMaintenanceTask::Optimization,

@@ -3,9 +3,39 @@ import { customInstance } from "./client";
 import {
   agentExtensionOperationTimeout,
   archiveOperationTimeout,
+  autoNameOperationTimeout,
+  isNoTimeoutPath,
   neovimOperationTimeout,
   projectUpdateOperationTimeout,
+  worktreeRemovalOperationTimeout,
 } from "./operation-timeouts";
+
+describe("auto-rename request timeout", () => {
+  it.each(["/api/features/42/auto-name", "/api/features/42/auto-name?source=title"])(
+    "waits for the service deadlines for %s",
+    async (url) => {
+      const timeout = await customInstance<number>({
+        method: "POST",
+        url,
+        adapter: async (config) => ({
+          data: config.timeout,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config,
+        }),
+      });
+      expect(timeout).toBe(180000);
+    },
+  );
+
+  it.each([
+    { method: "GET", url: "/api/features/42/auto-name" },
+    { method: "POST", url: "/api/features/42/auto-name-history" },
+  ])("keeps $method $url on its normal timeout", (config) => {
+    expect(autoNameOperationTimeout(config)).toBeUndefined();
+  });
+});
 
 describe("Neovim initialization request timeout", () => {
   it.each(["/api/neovim/start", "/api/features/7/neovim/open"])(
@@ -57,24 +87,26 @@ describe("agent extension request timeout", () => {
 });
 
 describe("archive request timeout", () => {
-  it("waits for the whole cleanup the service runs before answering", async () => {
-    const timeout = await customInstance<number>({
-      method: "POST",
-      url: "/api/features/7/archive",
-      adapter: async (config) => ({
-        data: config.timeout,
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        config,
-      }),
-    });
-    expect(timeout).toBe(600000);
-  });
+  it.each(["/api/features/7/archive", "/api/features/7/archive-cleanup/retry"])(
+    "waits for the whole cleanup the service runs before answering %s",
+    async (url) => {
+      const timeout = await customInstance<number>({
+        method: "POST",
+        url,
+        adapter: async (config) => ({
+          data: config.timeout,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config,
+        }),
+      });
+      expect(timeout).toBe(720000);
+    },
+  );
 
   it.each([
     { method: "GET", url: "/api/features/7/archive" },
-    { method: "POST", url: "/api/features/7/archive-cleanup/retry" },
     { method: "POST", url: "/api/features/7/archive-preview" },
   ])("keeps $method $url on its normal timeout", (config) => {
     expect(archiveOperationTimeout(config)).toBeUndefined();
@@ -102,5 +134,84 @@ describe("project update request timeout", () => {
     { method: "PATCH", url: "/api/projects/7/settings" },
   ])("keeps $method $url on its normal timeout", (config) => {
     expect(projectUpdateOperationTimeout(config)).toBeUndefined();
+  });
+});
+
+describe("worktree removal request timeout", () => {
+  it.each([
+    "/api/git/worktree?project_id=1&feature_id=2",
+    "/api/git/worktree/safe?project_id=1&feature_id=2&force=false",
+    "/api/git/worktree/orphan",
+  ])("waits for the project's destroy commands before %s", async (url) => {
+    const timeout = await customInstance<number>({
+      method: "DELETE",
+      url,
+      adapter: async (config) => ({
+        data: config.timeout,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        config,
+      }),
+    });
+    expect(timeout).toBe(660000);
+  });
+
+  it.each([
+    { method: "GET", url: "/api/git/worktree/info?project_id=1&feature_id=2" },
+    { method: "POST", url: "/api/git/worktree" },
+    { method: "DELETE", url: "/api/git/worktrees" },
+  ])("keeps $method $url on its normal timeout", (config) => {
+    expect(worktreeRemovalOperationTimeout(config)).toBeUndefined();
+  });
+});
+
+describe("long-running git and LSP no-timeout paths", () => {
+  it.each([
+    "/api/git/commit",
+    "/api/git/push",
+    "/api/git/update-branch",
+    "/api/git/update-branch/continue",
+    "/api/git/update-branch/abort",
+    "/api/git/merge",
+    "/api/git/fetch",
+    "/api/git/fetch?feature_id=1",
+    "/api/lsp/sessions",
+  ])("disables the 30s Axios timeout for %s", async (url) => {
+    expect(isNoTimeoutPath(url)).toBe(true);
+    const timeout = await customInstance<number>({
+      method: "POST",
+      url,
+      adapter: async (config) => ({
+        data: config.timeout,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        config,
+      }),
+    });
+    expect(timeout).toBe(0);
+  });
+
+  it.each([
+    "/api/git/merge-conflicts",
+    "/api/git/commit-log",
+    "/api/git/commit-graph",
+    "/api/git/push-input",
+    "/api/git/status",
+  ])("does not match sibling prefix path %s", async (url) => {
+    expect(isNoTimeoutPath(url)).toBe(false);
+    const timeout = await customInstance<number>({
+      method: "GET",
+      url,
+      adapter: async (config) => ({
+        data: config.timeout,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        config,
+      }),
+    });
+    expect(timeout).toBe(30000);
   });
 });

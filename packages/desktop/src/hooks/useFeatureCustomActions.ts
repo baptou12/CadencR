@@ -1,4 +1,5 @@
 import { useListCustomActions, type CustomAction } from "@/api/generated";
+import { useSettledWorkspaceActive } from "@/components/workspace-pool/workspace-activity";
 import { startingKey, useCustomActionsUiStore } from "@/stores/custom-actions-ui-store";
 
 /**
@@ -7,13 +8,35 @@ import { startingKey, useCustomActionsUiStore } from "@/stores/custom-actions-ui
  */
 const RUNNING_FALLBACK_POLL_MS = 10_000;
 
-/** The actions offered in a conversation (the project's, then the global ones). */
-export function useFeatureCustomActions(projectId: number, featureId: number) {
+interface FeatureCustomActionsOptions {
+  /** False skips the request (the list isn't shown). */
+  enabled?: boolean;
+  /**
+   * False for a reader beside the header's launcher, which owns the fallback
+   * poll: every observer runs its own interval, so a second one would poll twice.
+   */
+  poll?: boolean;
+}
+
+/**
+ * The actions offered in a conversation (the project's, then the global ones).
+ * The fallback poll runs only while the conversation is on screen: the top bar
+ * of a workspace kept mounted but hidden (`WorkspacePool`) stays mounted.
+ */
+export function useFeatureCustomActions(
+  projectId: number,
+  featureId: number,
+  { enabled = true, poll = true }: FeatureCustomActionsOptions = {},
+) {
+  const shown = useSettledWorkspaceActive();
   return useListCustomActions(
     { project_id: projectId, feature_id: featureId },
     {
       query: {
+        enabled,
         refetchInterval: (query) =>
+          poll &&
+          shown &&
           (query.state.data ?? []).some(
             (action) => action.last_run != null && action.last_run.ended_at == null,
           )

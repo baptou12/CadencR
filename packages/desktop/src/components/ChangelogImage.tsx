@@ -6,6 +6,7 @@
  * blocked before the request leaves. The Electron main process fetches the
  * bytes (`electron/main/changelog-images.ts`) and they render from a `blob:` URL.
  */
+import { useUiTranslation } from "@/lib/i18n/ui";
 import type { ReactElement } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -15,11 +16,8 @@ import {
   type MarkdownImageProps,
 } from "@/components/markdown-image";
 import { useObjectUrl } from "@/hooks/useObjectUrl";
-import { apiErrorMessage } from "@/lib/api-errors";
+import { apiErrorMessage, stripElectronIpcPrefix } from "@/lib/api-errors";
 import { desktopBridge } from "@/lib/desktop-bridge";
-
-/** Electron prefixes errors thrown by an `ipcMain.handle` handler; keep only the handler's message. */
-const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']+': (?:Error: )?/;
 
 async function changelogImageBlob(src: string): Promise<Blob> {
   const { data, mimeType } = await desktopBridge.fetchChangelogImage(src);
@@ -28,6 +26,7 @@ async function changelogImageBlob(src: string): Promise<Blob> {
 
 /** `img` renderer for markdown inside the changelog dialogs. */
 export function ChangelogImage(props: MarkdownImageProps): ReactElement {
+  const { t } = useUiTranslation();
   const src = props.src ?? "";
   const direct = isDirectSource(src);
   const query = useQuery({
@@ -45,9 +44,14 @@ export function ChangelogImage(props: MarkdownImageProps): ReactElement {
 
   if (direct) return <DecodedMarkdownImage key={src} {...props} />;
   const errorMessage = !src
-    ? "This image has no source."
+    ? t("system.changelog.noImageSource", "This image has no source.")
     : query.error
-      ? apiErrorMessage(query.error, "Could not load this image").replace(IPC_ERROR_PREFIX, "")
+      ? stripElectronIpcPrefix(
+          apiErrorMessage(
+            query.error,
+            t("system.changelog.imageError", "Could not load this image"),
+          ),
+        )
       : null;
   return <ProxiedMarkdownImage {...props} url={url} errorMessage={errorMessage} />;
 }

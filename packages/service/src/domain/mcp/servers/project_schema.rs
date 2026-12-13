@@ -1,14 +1,10 @@
 use rmcp::model::Tool;
 use serde_json::{json, Value};
 
-use crate::domain::agents::providers::valid_provider_ids;
+use crate::domain::agents::providers::{provider_alias_metadata, valid_provider_ids};
 use crate::domain::mcp::settings_tool::SettingsTool;
 
-#[path = "project_schema_descriptions.rs"]
-mod descriptions;
-
-use descriptions::{property_description, tool_description};
-const PROJECT_TOOL_NAMES: [&str; 20] = [
+pub(super) const PROJECT_TOOL_NAMES: [&str; 23] = [
     "project_list_sessions",
     "project_read_session",
     "project_read_session_tail",
@@ -27,166 +23,306 @@ const PROJECT_TOOL_NAMES: [&str; 20] = [
     "project_update_schedule",
     "project_delete_schedule",
     "project_archive_session",
+    "project_merge_session",
     "project_get_settings",
     "project_update_settings",
+    "project_get_ui_catalog",
+    "project_ask_ui",
 ];
+
 pub(super) fn tools() -> Vec<Tool> {
-    PROJECT_TOOL_NAMES
-        .into_iter()
-        .map(|name| make_tool(name, tool_description(name), tool_schema(name)))
-        .collect()
+    PROJECT_TOOL_NAMES.into_iter().map(project_tool).collect()
 }
 
-fn make_tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
+fn project_tool(name: &'static str) -> Tool {
+    let (description, schema) = match name {
+        "project_list_sessions" => (
+            "List recent sessions in this project. Check it before spawning to avoid duplicate work.",
+            list_sessions_schema(),
+        ),
+        "project_read_session" => (
+            "Read a session of this project, paginated and filtered.",
+            read_session_schema(),
+        ),
+        "project_read_session_tail" => (
+            "Recovery/debug read after a cursor. Followed gates and awaited replies arrive automatically: never poll a child's tail.",
+            read_session_tail_schema(),
+        ),
+        "project_get_session_status" => (
+            "Recovery snapshot of one session's status. Followed events arrive automatically: never poll status to wait for a child.",
+            required_session_schema(),
+        ),
+        "project_get_worktree_status" => (
+            "Worktree path, branch, and dirty-file ownership of sessions in this project.",
+            get_worktree_status_schema(),
+        ),
+        "project_find_related_sessions" => (
+            "Search this project's session history for related work before spawning or editing.",
+            find_related_sessions_schema(),
+        ),
+        "project_compare_sessions" => (
+            "Compare two sessions of this project and their worktree status.",
+            compare_sessions_schema(),
+        ),
+        "project_link_sessions" => (
+            "Record an explicit relationship between two sessions of this project.",
+            link_sessions_schema(),
+        ),
+        "project_list_agent_providers" => (
+            "List canonical provider ids, models, and each model's thinking levels for project_spawn_session. A long catalog lists only its default model unless provider or query asks for more.",
+            list_agent_providers_schema(),
+        ),
+        "project_spawn_session" => (
+            "Create a CadencR session, in your own project unless project_id or project_path selects another (see workspace_list_projects). With follow, the child's <cadencr-gate> and <cadencr-reply> events steer your current turn: do not poll status, tails, or pending gates.",
+            spawn_session_schema(),
+        ),
+        "project_send_session_message" => (
+            "Send a provenance-tracked message to another session of this project. It steers the active target turn by default.",
+            super::send_message_schema::schema(
+                "Current-project session id receiving the follow-up message.",
+            ),
+        ),
+        "project_list_pending_gates" => (
+            "Recovery only, after a missed or stale notification: list a linked child's pending gates. A live <cadencr-gate> already holds the request id, kind, options, and payload; never poll this tool.",
+            required_session_schema(),
+        ),
+        "project_respond_gate" => (
+            "Answer a linked child's gate with the session id, request id, kind, and payload of its automatically delivered <cadencr-gate>.",
+            respond_gate_schema(),
+        ),
+        "project_create_schedule"
+        | "project_list_schedules"
+        | "project_update_schedule"
+        | "project_delete_schedule" => (
+            super::project_schedule_schema::description(name),
+            super::project_schedule_schema::schema(name),
+        ),
+        "project_archive_session" => (
+            super::project_archive_schema::DESCRIPTION,
+            super::project_archive_schema::schema(),
+        ),
+        "project_merge_session" => (
+            super::project_merge_schema::DESCRIPTION,
+            super::project_merge_schema::schema(),
+        ),
+        "project_get_ui_catalog" | "project_ask_ui" => (
+            super::project_ui_schema::description(name),
+            super::project_ui_schema::schema(name),
+        ),
+        "project_get_settings" => (
+            super::settings_schema::get_description(SettingsTool::Project),
+            super::settings_schema::get_schema(SettingsTool::Project),
+        ),
+        "project_update_settings" => (
+            super::settings_schema::update_description(SettingsTool::Project),
+            super::settings_schema::update_schema(SettingsTool::Project),
+        ),
+        _ => unreachable!("unknown project tool {name}"),
+    };
     let obj: serde_json::Map<String, Value> =
         serde_json::from_value(schema).expect("schema must be an object");
     Tool::new(name, description, obj)
 }
 
-fn tool_schema(name: &str) -> Value {
-    let schema = match name {
-        "project_list_sessions" => json!({
-            "type": "object",
-            "properties": {
-                "limit": { "type": "number" },
-                "cursor": {
-                    "type": "object",
-                    "properties": {
-                        "before_session_id": { "type": "number", "description": "Session id from the previous page's next_cursor." },
-                        "before_started_at": { "type": "string", "description": "started_at value from the previous page's next_cursor." }
-                    }
-                }
-            }
-        }),
-        "project_read_session" => paginated_session_schema(true),
-        "project_read_session_tail" => json!({
-            "type": "object",
-            "properties": {
-                "session_id": { "type": "number" },
-                "after_message_id": { "type": "number" },
-                "limit": { "type": "number" },
-                "include_tool_details": { "type": "boolean" },
-                "include_metadata": { "type": "boolean" }
-            },
-            "required": ["session_id"]
-        }),
-        "project_get_session_status" => json!({
-            "type": "object",
-            "properties": { "session_id": { "type": "number" } },
-            "required": ["session_id"]
-        }),
-        "project_get_worktree_status" => json!({
-            "type": "object",
-            "properties": { "session_id": { "type": "number" } }
-        }),
-        "project_find_related_sessions" => json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string" },
-                "limit": { "type": "number" },
-                "snippet_chars": { "type": "number" }
-            },
-            "required": ["query"]
-        }),
-        "project_compare_sessions" => json!({
-            "type": "object",
-            "properties": {
-                "left_session_id": { "type": "number" },
-                "right_session_id": { "type": "number" }
-            },
-            "required": ["left_session_id", "right_session_id"]
-        }),
-        "project_link_sessions" => json!({
-            "type": "object",
-            "properties": {
-                "target_session_id": { "type": "number" },
-                "link_type": {
-                    "type": "string",
-                    "enum": ["spawned", "messaged", "referenced", "handoff"]
-                },
-                "note": { "type": "string" }
-            },
-            "required": ["target_session_id"]
-        }),
-        "project_list_agent_providers" => json!({ "type": "object", "properties": {} }),
-        "project_spawn_session" => spawn_session_schema(),
-        "project_send_session_message" => super::send_message_schema::schema(
-            "Current-project session id receiving the follow-up message.",
-        ),
-        "project_list_pending_gates" | "project_respond_gate" => {
-            super::project_gate_schema::schema(name)
-        }
-        "project_create_schedule" | "project_update_schedule" | "project_delete_schedule" => {
-            super::project_schedule_schema::schema(name)
-        }
-        "project_archive_session" => super::project_archive_schema::schema(),
-        "project_get_settings" => super::settings_schema::get_schema(SettingsTool::Project),
-        "project_update_settings" => super::settings_schema::update_schema(SettingsTool::Project),
-        _ => json!({ "type": "object", "properties": {} }),
-    };
-    document_schema(name, schema)
+fn session_id_property() -> Value {
+    json!({ "type": "number", "description": "Session id in this project." })
 }
 
-fn paginated_session_schema(include_query: bool) -> Value {
-    let mut schema = json!({
+fn limit_property() -> Value {
+    json!({ "type": "number", "description": "Maximum rows/messages (clamped)." })
+}
+
+fn include_tool_details_property() -> Value {
+    json!({ "type": "boolean", "description": "Include full tool payloads (can be large)." })
+}
+
+fn include_metadata_property() -> Value {
+    json!({ "type": "boolean", "description": "Include provenance metadata." })
+}
+
+fn after_message_id_property() -> Value {
+    json!({ "type": "number", "description": "Messages after this id. Recovery/debug only for followed children; do not poll." })
+}
+
+fn list_sessions_schema() -> Value {
+    json!({
         "type": "object",
         "properties": {
-            "session_id": { "type": "number" },
-            "roles": { "type": "array", "items": { "type": "string" } },
-            "message_types": { "type": "array", "items": { "type": "string" } },
-            "after_message_id": { "type": "number" },
-            "before_message_id": { "type": "number" },
-            "limit": { "type": "number" },
-            "include_tool_details": { "type": "boolean" },
-            "include_metadata": { "type": "boolean" }
+            "limit": limit_property(),
+            "cursor": {
+                "type": "object",
+                "properties": {
+                    "before_session_id": { "type": "number" },
+                    "before_started_at": { "type": "string" }
+                },
+                "description": "The previous page's next_cursor, unchanged."
+            }
+        }
+    })
+}
+
+fn read_session_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "session_id": session_id_property(),
+            "roles": { "type": "array", "items": { "type": "string" }, "description": "Message roles to keep, e.g. user, assistant, tool." },
+            "message_types": { "type": "array", "items": { "type": "string" }, "description": "message_type values to keep, e.g. text, tool_call, tool_result." },
+            "after_message_id": after_message_id_property(),
+            "before_message_id": { "type": "number", "description": "Messages before this id." },
+            "limit": limit_property(),
+            "include_tool_details": include_tool_details_property(),
+            "include_metadata": include_metadata_property(),
+            "query": { "type": "string", "description": "Full-text search query." }
         },
         "required": ["session_id"]
-    });
-    if include_query {
-        schema["properties"]["query"] = json!({ "type": "string" });
-    }
-    schema
+    })
+}
+
+fn read_session_tail_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "session_id": session_id_property(),
+            "after_message_id": after_message_id_property(),
+            "limit": limit_property(),
+            "include_tool_details": include_tool_details_property(),
+            "include_metadata": include_metadata_property()
+        },
+        "required": ["session_id"]
+    })
+}
+
+fn required_session_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "session_id": session_id_property() },
+        "required": ["session_id"]
+    })
+}
+
+fn get_worktree_status_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "session_id": session_id_property() }
+    })
+}
+
+fn find_related_sessions_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string", "description": "Full-text search query." },
+            "limit": limit_property(),
+            "snippet_chars": { "type": "number", "description": "Maximum characters per result snippet." }
+        },
+        "required": ["query"]
+    })
+}
+
+fn compare_sessions_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "left_session_id": session_id_property(),
+            "right_session_id": session_id_property()
+        },
+        "required": ["left_session_id", "right_session_id"]
+    })
+}
+
+fn link_sessions_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "target_session_id": session_id_property(),
+            "link_type": {
+                "type": "string",
+                "enum": ["spawned", "messaged", "referenced", "handoff"],
+                "description": "Relationship to record."
+            },
+            "note": { "type": "string", "description": "Short provenance note: why this link or session exists." }
+        },
+        "required": ["target_session_id"]
+    })
+}
+
+fn list_agent_providers_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "provider": { "type": "string", "description": "Provider id or alias: list only it, with its whole model catalog." },
+            "query": { "type": "string", "description": "Case-insensitive text: list only models whose id or label contains it (long results are cut; add provider for all)." }
+        }
+    })
+}
+
+fn respond_gate_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "session_id": session_id_property(),
+            "request_id": { "type": "string", "description": "Request id from the <cadencr-gate>." },
+            "decision": {
+                "oneOf": [
+                    {"type":"object","properties":{"type":{"const":"permission"},"action":{"type":"string","enum":["allow_once","allow_always","deny"]},"message":{"type":"string"}},"required":["type","action"]},
+                    {"type":"object","properties":{"type":{"const":"plan"},"action":{"type":"string","enum":["approve","request_changes","reject"]},"message":{"type":"string"}},"required":["type","action"]},
+                    {"type":"object","properties":{"type":{"const":"question"},"answers":{"oneOf":[{"type":"object"},{"type":"array"},{"type":"string"}]}},"required":["type","answers"]}
+                ],
+                "description": "Answer matching the gate kind: permission, plan, or question."
+            }
+        },
+        "required": ["session_id", "request_id", "decision"]
+    })
 }
 
 fn spawn_session_schema() -> Value {
     json!({
         "type": "object",
-        "description": tool_description("project_spawn_session"),
         "properties": {
-            "title": { "type": "string" }, "initial_message": { "type": "string" },
-            "project_id": { "type": "number" }, "project_path": { "type": "string" },
-            "provider": { "type": "string", "enum": valid_provider_ids() },
-            "model": { "type": "string" }, "thinking_level": { "type": "string" },
-            "permission_mode": { "type": "string" },
-            "codex_permission_mode": { "type": "string" }, "source_note": { "type": "string" },
-            "branch": { "type": "object", "properties": {
-                "mode": { "type": "string", "enum": ["none", "new_project_branch", "new_worktree", "reuse_worktree"], "description": "Worktree strategy. Prefer new_worktree for independent implementation tasks." },
-                "base": { "type": "string", "description": "Base branch for new_worktree/new_project_branch, commonly main." },
-                "reuse_branch": { "type": "string", "description": "Existing branch to reuse when mode is reuse_worktree." }
-            }},
+            "title": { "type": "string", "description": "Session title." },
+            "initial_message": { "type": "string", "description": "First user message. Pass it as structured argument data; serialize complete arguments safely instead of interpolating this message into source code." },
+            "project_id": { "type": "number", "description": "Target project id from workspace_list_projects; omit for your own project." },
+            "project_path": { "type": "string", "description": "Alternative to project_id: a registered project root path exactly as workspace_list_projects shows it. If both are given they must agree." },
+            "provider": { "type": "string", "enum": valid_provider_ids(), "description": "Canonical provider id; common aliases are normalized." },
+            "model": { "type": "string", "description": model_description() },
+            "thinking_level": { "type": "string", "description": "One of the target provider/model pair's thinking_levels from project_list_agent_providers. Omitted: the last selection for that provider/model, else its default_thinking_level (a configuration profile keeps its own level)." },
+            "permission_mode": { "type": "string", "description": "Omit for the provider default; \"inherit\" copies your own mode (same provider only)." },
+            "codex_permission_mode": { "type": "string", "description": "Legacy access mode: default, autoReview, or fullAccess." },
+            "source_note": { "type": "string", "description": "Short provenance note: why this link or session exists." },
+            "branch": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["none", "new_project_branch", "new_worktree", "reuse_worktree"], "description": "Prefer new_worktree for independent implementation tasks." },
+                    "base": { "type": "string", "description": "Base branch for new_worktree/new_project_branch, usually main." },
+                    "reuse_branch": { "type": "string", "description": "Existing branch for reuse_worktree." }
+                },
+                "description": "Worktree/branch of the new session."
+            },
             "follow": {
                 "type": "object",
                 "properties": {
-                    "gates": { "type": "boolean", "default": true, "description": "Automatically steer permission, plan, and question gates to the parent." },
-                    "completion": { "type": "boolean", "default": true, "description": "Automatically steer the child's first turn result to the parent as a <cadencr-reply>." }
-                }
+                    "gates": { "type": "boolean", "default": true, "description": "Steer the child's permission, plan, and question gates to you as <cadencr-gate>." },
+                    "completion": { "type": "boolean", "default": true, "description": "Receive one <cadencr-reply> for the initial request after background work and scheduled wakes settle. A new prompt or two-hour limit can close it with status=waiting and partial text." },
+                    "merge": { "type": "boolean", "default": false, "description": "Needs branch {mode:new_worktree, base}. CadencR adds worker rules and your task to initial_message, merges the child's branch into base when it ends, and sends one <cadencr-reply> once all such children settled." }
+                },
+                "description": "Reactive subscription; do not poll. Without follow, only gates are followed. A deliberate child stop is not a failure: completion stays armed for a later resumed result."
             },
-            "link_to_current_session": { "type": "boolean" },
-            "await_result": { "type": "boolean", "default": false }
+            "link_to_current_session": { "type": "boolean", "description": "Legacy alias of follow.gates, read only without follow." },
+            "await_result": { "type": "boolean", "default": false, "description": "Legacy alias of follow.completion, read only without follow." }
         },
         "required": ["title"]
     })
 }
-fn document_schema(tool_name: &str, mut schema: Value) -> Value {
-    let Some(properties) = schema["properties"].as_object_mut() else {
-        return schema;
-    };
-    for (property, value) in properties {
-        if value.get("description").is_none() {
-            value["description"] = Value::String(property_description(tool_name, property));
-        }
-    }
-    schema
+
+fn model_description() -> String {
+    let guidance = valid_provider_ids()
+        .into_iter()
+        .filter_map(|provider_id| provider_alias_metadata(&provider_id))
+        .map(|metadata| format!("{}: {}", metadata.provider_id, metadata.model_guidance))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("Provider-specific model id. {guidance} Call project_list_agent_providers when unsure.")
 }
 
 #[cfg(test)]
@@ -249,8 +385,11 @@ mod tests {
         // back to the caller's own project when no selector is present.
         assert!(schema.get("anyOf").is_none());
         assert_eq!(schema["required"][0], "title");
-        assert!(schema["description"]
-            .as_str()
+        // The tool description says it once; the schema does not repeat it.
+        assert!(schema.get("description").is_none());
+        assert!(tool
+            .description
+            .as_deref()
             .unwrap()
             .contains("project_id or project_path"));
         assert!(schema["properties"]["project_id"]["description"]
@@ -272,10 +411,15 @@ mod tests {
         let schema = serde_json::to_value(&tool.input_schema).expect("schema json");
 
         assert_eq!(schema["properties"]["provider"]["enum"][0], "claude_code");
-        assert!(schema["properties"]["provider"]["description"]
+        // The enum lists the canonical ids; the description does not repeat them.
+        assert!(schema["properties"]["provider"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("codex_cli")));
+        assert!(!schema["properties"]["provider"]["description"]
             .as_str()
             .unwrap()
-            .contains("codex_cli"));
+            .is_empty());
         assert!(schema["properties"]["model"]["description"]
             .as_str()
             .unwrap()
@@ -335,6 +479,16 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+    /// Clients such as OpenCode send the whole catalog with every model
+    /// request: a new tool or a longer text must fit this budget.
+    #[test]
+    fn project_catalog_stays_compact() {
+        let size: usize = tools()
+            .iter()
+            .map(|tool| serde_json::to_string(tool).unwrap().len())
+            .sum();
+        assert!(size < 25_000, "project catalog grew to {size} bytes");
+    }
     #[test]
     fn project_provider_discovery_tool_is_advertised() {
         assert!(tools()
@@ -356,6 +510,29 @@ mod tests {
         assert_eq!(schema["properties"]["delivery"]["enum"][1], "next_turn");
         let send_description = send.description.as_deref().unwrap();
         assert!(send_description.contains("steers the active target turn"));
+        let property = |name: &str| schema["properties"][name]["description"].as_str().unwrap();
+        assert!(property("delivery").contains("next_turn is the only queueing mode"));
+        assert!(property("reply").contains("never poll"));
+        // The server sends no instructions: the tool that starts orchestration
+        // names the events to wait for.
+        let spawn = tools
+            .iter()
+            .find(|tool| tool.name == "project_spawn_session")
+            .unwrap();
+        let spawn_description = spawn.description.as_deref().unwrap();
+        for phrase in ["<cadencr-gate>", "<cadencr-reply>", "do not poll"] {
+            assert!(spawn_description.contains(phrase), "spawn lacks {phrase}");
+        }
+        let spawn_schema = serde_json::to_value(&spawn.input_schema).unwrap();
+        let follow = &spawn_schema["properties"]["follow"];
+        assert!(follow["description"]
+            .as_str()
+            .unwrap()
+            .contains("do not poll"));
+        assert!(follow["properties"]["merge"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("<cadencr-reply>"));
 
         for name in [
             "project_read_session_tail",

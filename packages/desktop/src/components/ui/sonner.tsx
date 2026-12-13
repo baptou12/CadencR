@@ -1,5 +1,7 @@
+import { memo, type CSSProperties } from "react";
 import { CircleAlert, CircleCheck, Info, LoaderCircle, TriangleAlert, X } from "lucide-react";
 import { Toaster as Sonner, type ToasterProps } from "sonner";
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { useToastAnchorStore, type ToastAnchor } from "@/stores/toast-anchor-store";
 
 // Toasts stack in the sidebar, above its footer (why: DESIGN.md "Toasts");
@@ -29,15 +31,25 @@ const TOAST_ICONS: ToasterProps["icons"] = {
  * variant is carried by a tinted icon well (and a tinted rim for errors and
  * warnings). All chrome lives in `toast.css`. Per-call styling overrides at
  * the call site are forbidden — extend the styles there instead.
+ *
+ * Memoized: Sonner reads the document direction with `getComputedStyle` on
+ * every render, a forced style recalculation, so it renders only when the
+ * anchor or its accessible labels change, never because the surrounding overlays did.
  */
-function Toaster(props: ToasterProps) {
+const Toaster = memo(function Toaster({ toastOptions, ...props }: ToasterProps) {
+  const { t } = useUiTranslation();
   const anchor = useToastAnchorStore((s) => s.anchor);
   return (
     <Sonner
       {...placement(anchor)}
+      containerAriaLabel={t("system.toasts.notifications", "Notifications")}
       closeButton
       gap={8}
       icons={TOAST_ICONS}
+      toastOptions={{
+        closeButtonAriaLabel: t("system.toasts.close", "Close toast"),
+        ...toastOptions,
+      }}
       // Below 600px Sonner spans the toasts full-width at the top, under the
       // same safe-area inset.
       mobileOffset={{ top: "calc(env(safe-area-inset-top) + 12px)" }}
@@ -47,11 +59,11 @@ function Toaster(props: ToasterProps) {
           "--normal-bg": "var(--popover)",
           "--normal-text": "var(--popover-foreground)",
           "--normal-border": "var(--border)",
-        } as React.CSSProperties
+        } as CSSProperties
       }
       {...props}
     />
   );
-}
+});
 
 export { Toaster };

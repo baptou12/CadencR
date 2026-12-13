@@ -130,7 +130,9 @@ pub fn workspace_spec(key: &str) -> Option<SettingSpec> {
         | "notch_default_applied"
         | "claude_bypass_permissions_enabled"
         | "codex_full_access_enabled"
-        | "onboarding_intro_shown" => SettingSpec::new(BOOL, Some("false")),
+        | "onboarding_intro_shown"
+        | "layout_fullscreen_keep_on_switch"
+        | "ui_language_initialized" => SettingSpec::new(BOOL, Some("false")),
         // These default on.
         "editor_auto_save"
         | "sidebar_provider_logos"
@@ -140,10 +142,15 @@ pub fn workspace_spec(key: &str) -> Option<SettingSpec> {
         | "browser_mcp_enabled"
         | "project_mcp_enabled"
         | "agent_restart_resume_enabled" => SettingSpec::new(BOOL, Some("true")),
+        "ui_language" => SettingSpec::new(
+            ValueKind::Enum(super::interface_language::VALUES),
+            Some("system"),
+        ),
         "workspace_mcp_enabled" => SettingSpec::new(BOOL, Some("true")),
         "workspace_mcp_max_result_chars" => SettingSpec::new(NUMBER, Some("100000")),
-        // Storage retention is the only lossy maintenance pass, so users must
-        // explicitly opt in even though its scope matches read-time truncation.
+        // Storage retention is the only lossy maintenance pass (it drops tool
+        // output images and shortens large tool outputs), so users must
+        // explicitly opt in.
         "retention_compact_archived_enabled" => SettingSpec::new(BOOL, Some("false")),
         "retention_compact_archived_days" => {
             SettingSpec::new(ValueKind::IntegerRange { min: 1, max: 365 }, Some("30"))
@@ -214,6 +221,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ui_language_accepts_a_catalog_or_the_system_preference() {
+        let spec = workspace_spec("ui_language").unwrap();
+        assert_eq!(spec.default, Some("system"));
+        for value in [
+            "system", "en-US", "es-ES", "de-DE", "ja-JP", "fr-FR", "pt-BR", "en", "fr",
+        ] {
+            assert!(spec.is_valid(value));
+        }
+        assert!(spec.is_valid("legacy-english"));
+        assert!(!spec.is_valid("unavailable"));
+    }
+
+    #[test]
     fn bool_spec_validates() {
         let spec = workspace_spec("editor_auto_save").unwrap();
         assert!(spec.is_valid("true"));
@@ -239,6 +259,12 @@ mod tests {
             workspace_spec("layout_auto_mode_default").unwrap().default,
             Some("true")
         );
+    }
+
+    #[test]
+    fn fullscreen_ends_on_conversation_switch_by_default() {
+        let spec = workspace_spec("layout_fullscreen_keep_on_switch").unwrap();
+        assert_eq!(spec.default, Some("false"));
     }
 
     #[test]

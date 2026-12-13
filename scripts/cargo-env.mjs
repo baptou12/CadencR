@@ -1,4 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { availableParallelism, loadavg } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -7,9 +8,45 @@ const scriptPath = fileURLToPath(import.meta.url);
 const repoRoot = dirname(dirname(scriptPath));
 export const CARGO_LAST_USED_FILE = ".cadencr-last-used";
 
+/**
+ * libtest runs one test per CPU. Many of our tests spawn processes and bound
+ * how long a child may take, so on a machine other sessions already load a
+ * full-width suite starves its own children. The default keeps every CPU while
+ * they are idle and drops to half of them (at least four, libtest's own default
+ * on a 4-CPU CI runner) as the load average takes them. Measured on a 14-core
+ * Mac: 14 threads ran the service suite in 114 s idle against 192 s with 7,
+ * while under a load average of 70+ a 14-thread run passed 30 minutes.
+ */
+export function defaultRustTestThreads({
+  cpus = availableParallelism(),
+  load = loadavg()[0],
+} = {}) {
+  const floor = Math.max(Math.min(cpus, 4), Math.floor(cpus / 2));
+  return Math.max(floor, Math.min(cpus, Math.floor(cpus - load)));
+}
+
+/** The thread count Cargo test runs get, and where it comes from. */
+export function rustTestThreads(env, machine) {
+  return env.RUST_TEST_THREADS
+    ? { value: env.RUST_TEST_THREADS, source: "RUST_TEST_THREADS" }
+    : { value: String(defaultRustTestThreads(machine)), source: "machine default" };
+}
+
+/**
+ * The oldest macOS the Rust binaries target: the app's own minimum (Electron's
+ * `LSMinimumSystemVersion`). Without it rustc targets macOS 11, and each
+ * `cadencr-service` process keeps a few MB more resident memory. A target the
+ * caller sets wins; Linux builds get none.
+ */
+export const MACOS_DEPLOYMENT_TARGET = "12.0";
+
 export function createCargoEnv(baseEnv, options = {}) {
   const env = { ...baseEnv };
   const root = options.repoRoot ?? repoRoot;
+  env.RUST_TEST_THREADS = rustTestThreads(env, options.machine).value;
+  if ((options.platform ?? process.platform) === "darwin") {
+    env.MACOSX_DEPLOYMENT_TARGET ??= MACOS_DEPLOYMENT_TARGET;
+  }
 
   // Keep artifacts isolated per worktree without accumulating incremental caches.
   env.CARGO_TARGET_DIR = join(root, "target");
@@ -24,6 +61,40 @@ export function createCargoEnv(baseEnv, options = {}) {
   }
 
   return env;
+}
+
+/** The `channel` a rust-toolchain.toml pins, or null when it pins none. */
+export function pinnedRustChannel(toml) {
+  return toml.match(/^\s*channel\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+}
+
+/**
+ * rust-toolchain.toml only applies through rustup. Without it, the `cargo` on
+ * PATH (Homebrew's, say) runs a newer clippy whose new lints fail
+ * `-D warnings` on code outside the change. Returns why clippy must not run,
+ * or null when `rustc --version` matches the pinned channel. A channel that is
+ * not a version number (`stable`, `nightly-…`) is not checked.
+ */
+export function rustToolchainMismatch(channel, rustcVersionOutput) {
+  if (!/^\d+\.\d+(\.\d+)?$/.test(channel)) return null;
+  const found = rustcVersionOutput.match(/^rustc (\S+)/)?.[1];
+  if (found === channel || found?.startsWith(`${channel}.`)) return null;
+  return [
+    `cargo clippy needs Rust ${channel}, pinned by rust-toolchain.toml, but rustc is ${found ?? `unusable (${rustcVersionOutput.trim()})`}.`,
+    "rust-toolchain.toml only applies through rustup; another clippy reports lints outside your change.",
+    "Install rustup (https://rustup.rs), put its proxies ahead of any other Rust in PATH, then run `rustup toolchain install` in the repo root.",
+  ].join("\n");
+}
+
+function checkClippyToolchain(env) {
+  const channel = pinnedRustChannel(readFileSync(join(repoRoot, "rust-toolchain.toml"), "utf8"));
+  if (channel === null) return;
+  const rustc = spawnSync("rustc", ["--version"], { env, encoding: "utf8" });
+  const output = rustc.error ? rustc.error.message : `${rustc.stdout}${rustc.stderr}`;
+  const mismatch = rustToolchainMismatch(channel, output);
+  if (mismatch === null) return;
+  console.error(mismatch);
+  process.exit(1);
 }
 
 export function markCargoUse(targetDir) {
@@ -42,6 +113,7 @@ function main() {
   }
 
   const env = createCargoEnv(process.env);
+  if (command === "cargo" && args[0] === "clippy") checkClippyToolchain(env);
   markCargoUse(env.CARGO_TARGET_DIR);
 
   const result = spawnSync(command, args, {

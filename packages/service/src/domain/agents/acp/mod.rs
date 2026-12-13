@@ -20,11 +20,16 @@ mod client_spawn;
 pub mod error;
 pub mod event_hub;
 pub mod incoming;
+mod process_exit;
 pub(crate) mod process_tree;
+#[cfg(windows)]
+mod process_tree_windows;
 pub mod runtime;
 pub mod types;
+pub mod wire_transform;
 
 pub use client::{AcpClient, AcpSpawnOptions, AcpStderrPolicy};
 pub use error::AcpError;
+pub use process_exit::AcpExit;
 pub use process_tree::{AcpProcessTreeLimits, AcpProcessTreePolicy};
 pub use types::{AcpClientInfo, AcpEvent};

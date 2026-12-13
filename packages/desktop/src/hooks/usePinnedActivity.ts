@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useEffect, useMemo } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -10,13 +11,15 @@ import {
   type FeatureWorktreeInfo,
 } from "@/api/generated";
 import { NO_PORTS } from "@/hooks/useFeaturePorts";
+import { useSidebarCollapsed } from "@/components/SidebarContext";
 import { apiErrorMessage } from "@/lib/api-errors";
 import {
   FEATURE_ACTIVITY_ERROR_TOAST_ID,
-  FEATURE_ACTIVITY_POLL_MS,
   FEATURE_WORKTREES_STALE_MS,
   featureActivityParams,
+  sidebarPollInterval,
 } from "@/lib/sidebar-queries";
+import { useSidebarLiveSources } from "@/hooks/useSidebarLiveSources";
 
 interface QueryResult<T> {
   data?: T;
@@ -58,14 +61,19 @@ export interface PinnedActivity {
  * `withShells`, only worktrees: no activity polling.
  */
 export function usePinnedActivity(pinned: readonly Feature[], withShells = true): PinnedActivity {
+  const { collapsed } = useSidebarCollapsed();
+  const live = useSidebarLiveSources();
   const projectIds = useMemo(
     () => [...new Set(pinned.map((feature) => feature.project_id))].sort((a, b) => a - b),
     [pinned],
   );
   const activity = useQueries({
-    queries: (withShells ? projectIds : []).map((projectId) =>
+    queries: (withShells && !collapsed ? projectIds : []).map((projectId) =>
       getListFeatureActivityQueryOptions(featureActivityParams(projectId), {
-        query: { refetchInterval: FEATURE_ACTIVITY_POLL_MS },
+        query: {
+          refetchInterval: (query) =>
+            sidebarPollInterval(live, (query.state.data?.length ?? 0) > 0),
+        },
       }),
     ),
     combine: combineActivity,
@@ -82,15 +90,27 @@ export function usePinnedActivity(pinned: readonly Feature[], withShells = true)
 
   useEffect(() => {
     if (!activity.error) return;
-    toast.error(apiErrorMessage(activity.error, "Failed to load sidebar activity"), {
-      id: FEATURE_ACTIVITY_ERROR_TOAST_ID,
-    });
+    toast.error(
+      apiErrorMessage(
+        activity.error,
+        translateUi("sidebar.activity.loadError", "Failed to load sidebar activity"),
+      ),
+      {
+        id: FEATURE_ACTIVITY_ERROR_TOAST_ID,
+      },
+    );
   }, [activity.error]);
   useEffect(() => {
     if (!worktrees.error) return;
-    toast.error(apiErrorMessage(worktrees.error, "Failed to load worktrees"), {
-      id: "sidebar-worktrees-load-error",
-    });
+    toast.error(
+      apiErrorMessage(
+        worktrees.error,
+        translateUi("sidebar.activity.worktreesError", "Failed to load worktrees"),
+      ),
+      {
+        id: "sidebar-worktrees-load-error",
+      },
+    );
   }, [worktrees.error]);
 
   return useMemo(

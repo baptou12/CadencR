@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import {
   memo,
   useContext,
@@ -17,7 +18,7 @@ import {
 import {
   effectiveGateKind,
   PENDING_KIND_TEXT_CLASS,
-  PLAN_READY_LABEL,
+  planReadyLabel,
   triggerPendingKind,
 } from "@/components/sidebar-pending-gate";
 import { useFeaturePendingGate } from "@/hooks/useFeaturePendingGate";
@@ -61,7 +62,7 @@ export const SidebarPendingGatePopover = memo(function SidebarPendingGatePopover
   const mode = useSidebarOption("gatePopover");
   const { kind: livePendingKind } = useFeatureStatus(featureId);
   // Shares its query with the request line: a plan is only known once fetched.
-  const { gate } = useFeaturePendingGate({
+  const { gate, conversationOnly } = useFeaturePendingGate({
     featureId,
     enabled: mode !== "off",
   });
@@ -73,7 +74,10 @@ export const SidebarPendingGatePopover = memo(function SidebarPendingGatePopover
   }, [requestId, isPlan]);
   const kind = triggerPendingKind(livePendingKind, gateKind);
 
-  if (isPlan || mode === "off") return <PlainStatusIcon kind={kind} isPlan={isPlan} />;
+  // An interactive UI ask (`project_ask_ui`) is answered in the conversation only.
+  if (isPlan || mode === "off" || conversationOnly) {
+    return <PlainStatusIcon kind={kind} isPlan={isPlan} />;
+  }
   return (
     <QuickReply
       featureId={featureId}
@@ -98,15 +102,16 @@ function KindIcon({ kind }: { kind: PendingKind }): ReactElement {
 
 /** The icon without a quick reply behind it: clicks fall through to the row. */
 function PlainStatusIcon({ kind, isPlan }: { kind: PendingKind; isPlan: boolean }): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <span
       role="img"
       aria-label={
         isPlan
-          ? PLAN_READY_LABEL
+          ? planReadyLabel()
           : kind === "permission"
-            ? "Pending permission"
-            : "Pending question"
+            ? t("sidebar.pendingGatePopover.pendingPermission", "Pending permission")
+            : t("sidebar.pendingGatePopover.pendingQuestion", "Pending question")
       }
       className={cn(ICON_CLASS, PENDING_KIND_TEXT_CLASS[kind])}
     >
@@ -237,11 +242,16 @@ function GateTrigger({
   onToggle: () => void;
   hoverHandlers: ReturnType<typeof usePendingGatePopoverOpen>["hoverHandlers"];
 }): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <button
       ref={ref}
       type="button"
-      aria-label={kind === "permission" ? "Pending permission" : "Pending question"}
+      aria-label={
+        kind === "permission"
+          ? t("sidebar.pendingGatePopover.pendingPermission", "Pending permission")
+          : t("sidebar.pendingGatePopover.pendingQuestion", "Pending question")
+      }
       aria-haspopup="dialog"
       aria-expanded={expanded}
       {...{
@@ -254,7 +264,7 @@ function GateTrigger({
         "relative hover:bg-sidebar-accent",
         // The icon stays 14px; its target grows without moving the row's layout.
         "before:absolute before:content-['']",
-        roomy ? "before:-inset-[13px]" : "before:-inset-[5px]",
+        roomy ? "before:-inset-[15px]" : "before:-inset-[5px]",
         "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         PENDING_KIND_TEXT_CLASS[kind],
       )}

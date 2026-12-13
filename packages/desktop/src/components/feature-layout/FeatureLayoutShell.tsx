@@ -12,10 +12,18 @@ import {
   selectFeatureLayout,
   useFeatureLayoutStore,
 } from "@/stores/feature-layout-store";
-import { flatLayoutState } from "@/stores/feature-layout-schema";
-import { getPluginTabs, restrictLayoutToTabs } from "@/stores/feature-layout-tree";
+import { ROOT_LEAF_ID, flatLayoutState } from "@/stores/feature-layout-schema";
+import { useLayoutFullscreenStore } from "@/stores/layout-fullscreen-store";
+import {
+  getPluginTabs,
+  getTopEdgeLeafIds,
+  restrictLayoutToTabs,
+} from "@/stores/feature-layout-tree";
 
 import { DragChip } from "./DragChip";
+import { FullscreenToggle } from "./FullscreenToggle";
+import { LayoutShortcutBindings } from "./LayoutShortcutBindings";
+import type { TabPlacement } from "./PaneChrome";
 import { useStableTabIds } from "./feature-tabs";
 import { SplitTreeRenderer } from "./SplitTreeRenderer";
 import { TabContentRegistry } from "./TabContentRegistry";
@@ -33,6 +41,8 @@ interface FeatureLayoutShellProps extends FeatureTabActivationHandlers {
    * layout toggle (the custom-tab "+" menu).
    */
   rootStripActions?: ReactNode;
+  /** Where the root pane's tabs sit: the phone layout puts them in a bottom bar. */
+  tabPlacement?: TabPlacement;
 }
 
 /**
@@ -42,6 +52,9 @@ interface FeatureLayoutShellProps extends FeatureTabActivationHandlers {
  *   - Layout hydration on mount (`useFeatureLayoutHydration`).
  *   - Keyboard shortcuts (preserves Mod+Shift+A/T/G/E).
  *   - Auto layout registration (splits only) and the agent browser listener.
+ *   - Fullscreen mode (splits only): the flat view of the focused tab, as
+ *     with splits off, over a stored layout left untouched.
+ *   - The saved layouts' user-bound shortcuts.
  *   - The split-tree renderer.
  *
  * Renders from a *view* of the stored layout limited to the tabs `tabs`
@@ -58,6 +71,7 @@ export function FeatureLayoutShell({
   hotkeysEnabled = true,
   mountInactiveTabs = true,
   rootStripActions,
+  tabPlacement,
 }: FeatureLayoutShellProps): ReactNode {
   useFeatureLayoutHydration(featureId, { enabled: splitsEnabled });
   useFeatureLayoutPersistence(featureId, { enabled: splitsEnabled });
@@ -67,7 +81,8 @@ export function FeatureLayoutShell({
     enabled: hotkeysEnabled,
   });
   const shellRef = useRef<HTMLDivElement>(null);
-  useAutoLayoutTarget(featureId, shellRef, splitsEnabled);
+  const { fullscreen, viewSplits } = useFullscreenView(splitsEnabled);
+  useAutoLayoutTarget(featureId, shellRef, viewSplits);
   useAgentBrowserActivityListener();
 
   const layoutState = useFeatureLayoutStore(selectFeatureLayout(featureId));
@@ -79,13 +94,13 @@ export function FeatureLayoutShell({
   // mobile "Maximum update depth exceeded" (#185) crash. See that component.
   const effectiveLayout = useMemo(
     () =>
-      splitsEnabled
+      viewSplits
         ? layoutState
         : flatLayoutState(
             getFocusedTab(layoutState) ?? "agent",
             getPluginTabs(layoutState.splitRoot),
           ),
-    [layoutState, splitsEnabled],
+    [layoutState, viewSplits],
   );
   // Same #185 rule: the ids are identity-stable (callers rebuild `tabs` every
   // render), and the view is `effectiveLayout` itself when nothing is hidden.
@@ -98,6 +113,15 @@ export function FeatureLayoutShell({
   // The agent alone on screen, its pop panes folded: it gets margins (see
   // `[data-agent-solo]` in feature-panes.css). Any open split keeps every pixel.
   const agentSolo = isAgentAlone(visibleLayout);
+  const topEdge = getTopEdgeLeafIds(splitRoot);
+  // The root pane sits in the page's top-left corner and paints it itself, so
+  // the rail chassis need not clip the page to its rounded corner (see
+  // rail-page-corner.css).
+  const rootPaneInCorner = topEdge[0] === ROOT_LEAF_ID;
+  // A floating card shares the top edge with the root pane: the root's tab
+  // strip lines up with the card's, under the card's top gutter
+  // (feature-panes.css).
+  const rootBesideTopCard = topEdge.length > 1 && topEdge.includes(ROOT_LEAF_ID);
 
   const [activeSource, setActiveSource] = useState<DragSource | null>(null);
   const dnd = useFeatureDnd({
@@ -125,6 +149,9 @@ export function FeatureLayoutShell({
         data-feature-layout-shell
         data-has-floating-pane={splitRoot.type === "split" ? "true" : undefined}
         data-agent-solo={agentSolo || undefined}
+        data-layout-fullscreen={fullscreen || undefined}
+        data-root-pane-corner={rootPaneInCorner || undefined}
+        data-root-beside-top-card={rootBesideTopCard || undefined}
         className="relative h-full min-h-0 flex-1 overflow-hidden"
       >
         <SplitTreeRenderer
@@ -134,13 +161,37 @@ export function FeatureLayoutShell({
           tabs={tabs}
           onTerminalActivate={onTerminalActivate}
           onEditorActivate={onEditorActivate}
-          splitsEnabled={splitsEnabled}
-          rootStripActions={rootStripActions}
+          splitsEnabled={viewSplits}
+          rootStripActions={
+            splitsEnabled ? withFullscreenToggle(rootStripActions, fullscreen) : rootStripActions
+          }
+          tabPlacement={tabPlacement}
         />
       </div>
+      {splitsEnabled && hotkeysEnabled && <LayoutShortcutBindings featureId={featureId} />}
       <DragOverlay dropAnimation={null}>
         {activeSource ? <DragChip tab={activeSource.tab} tabs={tabs} /> : null}
       </DragOverlay>
     </DndContext>
+  );
+}
+
+/**
+ * Fullscreen mode (splits only) shows the flat view of the focused tab, as with
+ * splits off. Hydration and persistence keep running on the stored layout,
+ * which the view never edits; auto layout stands down (`viewSplits`) so the
+ * layout found on leaving is the one left.
+ */
+function useFullscreenView(splitsEnabled: boolean): { fullscreen: boolean; viewSplits: boolean } {
+  const fullscreen = useLayoutFullscreenStore((s) => s.active) && splitsEnabled;
+  return { fullscreen, viewSplits: splitsEnabled && !fullscreen };
+}
+
+function withFullscreenToggle(actions: ReactNode, fullscreen: boolean): ReactNode {
+  return (
+    <>
+      {actions}
+      <FullscreenToggle active={fullscreen} />
+    </>
   );
 }

@@ -1,6 +1,7 @@
 use super::policy::{self, ManagedTabPolicyStatus, PolicySnapshot, PolicySubject};
 use super::{invalid, service, InstallManagedTabRequest, ManagedTabInventoryEntry};
 use crate::domain::plugin_tabs::consent;
+use crate::shared::discard::IgnoreClosed;
 use crate::{
     app_state::AppState,
     domain::marketplace::{
@@ -213,11 +214,12 @@ pub async fn discard_managed_tab_update(
     Ok(Json(true))
 }
 fn notify(state: &AppState, id: &str) {
-    let _ = state
+    state
         .plugin_tab_events_tx
         .send(super::super::PluginTabChangedEvent {
             plugin_id: id.to_string(),
-        });
+        })
+        .ignore_closed();
 }
 
 #[cfg(test)]
@@ -247,7 +249,7 @@ mod tests {
         let mut index = merged(&[&foreign.receipt.index, &native.receipt.index, &ui.index]);
         let mut future = native.receipt.index.signed.packages[0].clone();
         future["package"]["tab"]["id"] = "future".into();
-        future["package"]["tab"]["backend"]["protocol"] = serde_json::json!(2);
+        future["package"]["tab"]["backend"]["protocol"] = serde_json::json!(3);
         index.signed.packages.push(future);
         let review = review(&index, None);
         assert_eq!(

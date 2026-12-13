@@ -1,11 +1,15 @@
-import { forwardRef, useId, type ReactNode } from "react";
-import { KbdShortcut } from "@/components/KbdShortcut";
+import { Children, forwardRef, useId, type ReactNode } from "react";
+import { CircleAlertIcon } from "lucide-react";
+import { KBD_HINT_PROPS, KbdShortcut } from "@/components/KbdShortcut";
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { cn } from "@/lib/utils";
 
 /** DOM id of option `index` inside the listbox `listId` (for aria-activedescendant). */
 export function composerOptionId(listId: string, index: number): string {
   return `${listId}-opt-${index}`;
 }
+
+type KeyHint = readonly [keys: readonly string[], label: string];
 
 /** Tallest a typeahead list grows; less when the room above the prompt is short. */
 export const COMPOSER_POPOVER_MAX_HEIGHT = 300;
@@ -18,18 +22,20 @@ interface ComposerPopoverProps {
   maxHeight?: number;
   /** Status row shown instead of options (loading, empty, error). */
   status?: ReactNode;
-  /** Alert shown above the options, which stay usable (a partial failure). */
-  notice?: ReactNode;
-  /** Keyboard hints in the footer; defaults to navigate · insert · close. */
-  hints?: ReadonlyArray<readonly [keys: readonly string[], label: string]>;
+  /** Why the options failed to load, as a red alert above them; the ones shown stay usable. */
+  notice?: string | null;
+  /**
+   * Quiet lines above the options saying what they may be missing (not an
+   * alert), rendered as given: the caller styles them.
+   */
+  note?: ReactNode;
+  /**
+   * Keyboard hints in the footer; defaults to navigate · insert · close, or
+   * close alone while no option shows (Enter and Tab then do nothing).
+   */
+  hints?: ReadonlyArray<KeyHint>;
   children?: ReactNode;
 }
-
-const DEFAULT_HINTS = [
-  [["up", "down"], "navigate"],
-  [["enter"], "insert"],
-  [["escape"], "close"],
-] as const;
 
 /**
  * Shared shell for the composer's typeahead popovers (`@` files, `@@`
@@ -48,11 +54,26 @@ export const ComposerPopover = forwardRef<HTMLDivElement, ComposerPopoverProps>(
       maxHeight = COMPOSER_POPOVER_MAX_HEIGHT,
       status,
       notice,
-      hints = DEFAULT_HINTS,
+      note,
+      hints,
       children,
     },
     ref,
   ) {
+    const { t } = useUiTranslation();
+    const closeHint: KeyHint = [["escape"], t("conversation.composer.typeahead.close", "close")];
+    // A status row, or an empty list under a failure: nothing to move to or
+    // insert, so the footer offers only Esc.
+    const hasOptions = !status && Children.toArray(children).length > 0;
+    const displayedHints: ReadonlyArray<KeyHint> =
+      hints ??
+      (hasOptions
+        ? [
+            [["up", "down"], t("conversation.composer.typeahead.navigate", "navigate")],
+            [["enter"], t("conversation.composer.typeahead.insert", "insert")],
+            closeHint,
+          ]
+        : [closeHint]);
     return (
       <div
         data-composer-popover
@@ -64,9 +85,11 @@ export const ComposerPopover = forwardRef<HTMLDivElement, ComposerPopoverProps>(
             role="alert"
             className="flex shrink-0 items-start gap-2 border-b border-border/60 px-3 py-2 text-xs text-destructive"
           >
-            {notice}
+            <CircleAlertIcon className="mt-px size-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{notice}</span>
           </div>
         ) : null}
+        {note}
         <div
           ref={ref}
           id={listId}
@@ -87,11 +110,12 @@ export const ComposerPopover = forwardRef<HTMLDivElement, ComposerPopoverProps>(
         </div>
         {/* Keyboard hints mean nothing to a finger: the room goes to the list. */}
         <div
+          {...KBD_HINT_PROPS}
           aria-hidden
-          className="flex shrink-0 items-center gap-3 border-t border-border/60 px-3 py-1.5 text-[11px] text-muted-foreground pointer-coarse:hidden"
+          className="flex shrink-0 items-center gap-3 border-t border-border/60 px-3 py-1.5 text-[11px] text-muted-foreground"
         >
-          {hints.map(([keys, hintLabel]) => (
-            <span key={hintLabel} className="inline-flex items-center gap-1">
+          {displayedHints.map(([keys, hintLabel]) => (
+            <span key={keys.join("+")} className="inline-flex items-center gap-1">
               <KbdShortcut keys={[...keys]} variant="hint" />
               {hintLabel}
             </span>

@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator } from "@/lib/i18n/ui";
 import { lspListings } from "./marketplace-lsp-listings";
 import type { LspCatalog, LspInventory } from "./lsp/marketplace";
 import type {
@@ -17,6 +18,7 @@ import { z } from "zod";
 import { groupPackages, installedRevision, providerCatalogPackages } from "./marketplace";
 import { groupTabPackages } from "./marketplace-catalog";
 import { pluginListings } from "./marketplace-plugin-listings";
+import { catalogMedia, mediaKey, type ListingMedia } from "./marketplace-media";
 import { matchesSidebarFilter } from "./sidebar-filter";
 import {
   baseListing,
@@ -179,7 +181,7 @@ function tabVersion(item: TabMarketplacePackage, catalog?: ManagedThemeCatalogRe
   } satisfies ListingVersion;
 }
 
-function tabListings(sources: ListingSources): MarketplaceListing[] {
+function tabListings(sources: ListingSources, t: UiTranslator): MarketplaceListing[] {
   const groups = groupTabPackages(sources.tabCatalog);
   const entries = new Map((sources.tabInventory ?? []).map((item) => [item.id, item]));
   return [...new Set([...groups.keys(), ...entries.keys()])].map((id) => {
@@ -204,7 +206,9 @@ function tabListings(sources: ListingSources): MarketplaceListing[] {
               error: installed.error,
               blocked:
                 installed.blocked ??
-                (runtime?.status === "blocked" ? (runtime.blocked_reason ?? "Blocked") : null),
+                (runtime?.status === "blocked"
+                  ? (runtime.blocked_reason ?? t("marketplace.pluginBits.blocked", "Blocked"))
+                  : null),
             }
           : undefined,
       ),
@@ -235,7 +239,10 @@ interface ListingSources {
 }
 
 /** One list across kinds: every catalog package plus anything installed but no longer listed. */
-export function buildListings(sources: ListingSources): MarketplaceListing[] {
+export function buildListings(
+  sources: ListingSources,
+  t: UiTranslator = translateUi,
+): MarketplaceListing[] {
   const providerGroups = new Map(
     groupPackages(providerCatalogPackages(sources.providerCatalog?.index)).map((group) => [
       group[0].agent.id,
@@ -250,7 +257,7 @@ export function buildListings(sources: ListingSources): MarketplaceListing[] {
   const providerIds = new Set([...providerGroups.keys(), ...providerEntries.keys()]);
   const themeIds = new Set([...themeGroups.keys(), ...themeEntries.keys()]);
   const members = [
-    ...tabListings(sources),
+    ...tabListings(sources, t),
     ...lspListings(sources.lspCatalog, sources.lspInventory),
     ...[...providerIds].map((id) =>
       providerListing(
@@ -282,6 +289,7 @@ export function buildListings(sources: ListingSources): MarketplaceListing[] {
       ),
     ),
   );
+  const media = catalogMedia(pluginCatalogs(sources));
   // A provider inventory row without a revision is a failed install, not an installation.
   return [
     ...members.map((listing) => {
@@ -290,8 +298,24 @@ export function buildListings(sources: ListingSources): MarketplaceListing[] {
     }),
     ...plugins,
   ]
+    .map((listing) => withMedia(listing, media))
     .filter((listing) => listing.inCatalog || listing.installed)
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Each version's signed icon and gallery; listings without any are returned as is. */
+function withMedia(
+  listing: MarketplaceListing,
+  media: ReadonlyMap<string, ListingMedia>,
+): MarketplaceListing {
+  if (media.size === 0) return listing;
+  let found = false;
+  const versions = listing.versions.map((entry) => {
+    const signed = media.get(mediaKey(listing.kind, listing.id, entry.version));
+    found ||= signed !== undefined;
+    return signed ? { ...entry, media: signed } : entry;
+  });
+  return found ? { ...listing, versions } : listing;
 }
 
 /** Every signed package list that can carry plugin entries (schema 2). */
@@ -316,7 +340,11 @@ export function spotlightListings(listings: MarketplaceListing[], limit = 5): Ma
 }
 
 /** Every search term must appear in the name, id, description, publisher or a kind. */
-export function matchesListing(listing: MarketplaceListing, terms: readonly string[]): boolean {
+export function matchesListing(
+  listing: MarketplaceListing,
+  terms: readonly string[],
+  kindLabels: readonly string[] = [],
+): boolean {
   return matchesSidebarFilter(terms, [
     listing.name,
     listing.id,
@@ -324,5 +352,6 @@ export function matchesListing(listing: MarketplaceListing, terms: readonly stri
     listing.publisher,
     listing.kind,
     ...listing.contributes,
+    ...kindLabels,
   ]);
 }

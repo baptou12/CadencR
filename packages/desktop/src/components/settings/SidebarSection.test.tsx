@@ -48,11 +48,19 @@ describe("SidebarSection", () => {
     expect(screen.getByRole("checkbox", { name: "Pull request" })).toBeChecked();
   });
 
+  it("is a season-mode snow surface, the way the boxes it previews are", () => {
+    render(<SidebarSection />, { queryClient: seededClient() });
+    expect(screen.getByRole("region", { name: "Sidebar preview" })).toHaveAttribute(
+      "data-season-surface",
+      "sidebar-preview",
+    );
+  });
+
   it("writes changes and resets from its own rows", async () => {
     const { user } = render(<SidebarSection />, { queryClient: seededClient() });
     await user.click(screen.getByRole("switch", { name: /Type to filter/ }));
     await waitFor(() =>
-      expect(mocks.writes).toEqual([{ key: "sidebar_type_to_filter", value: "false" }]),
+      expect(mocks.writes).toEqual([{ key: "sidebar_type_to_filter", value: "true" }]),
     );
 
     await user.click(screen.getByRole("button", { name: /Reset/ }));

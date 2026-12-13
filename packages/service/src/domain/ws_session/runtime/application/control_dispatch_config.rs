@@ -2,8 +2,8 @@ use crate::domain::ws_session::runtime::session_runtime_config::RuntimeSettingsC
 use std::sync::Arc;
 
 use crate::app_state::AppState;
-use crate::domain::agents::adapter::RuntimeSpawnConfig;
-use crate::domain::agents::permission_modes::effective_permission_mode;
+use crate::domain::agents::adapter::{PromptReceipts, RuntimeSpawnConfig};
+use crate::domain::agents::permission_modes::permission_mode_wire;
 use crate::domain::agents::{default_provider_id, resolve_effective_provider, runtime_adapter};
 use crate::domain::settings;
 use crate::domain::workflow::worktree;
@@ -15,17 +15,35 @@ use crate::domain::ws_session::runtime::state::{QueryState, SdkHandle, SessionCo
 pub(in crate::domain::ws_session) async fn build_pending_handle(
     app_state: &AppState,
     project_id: i64,
-    row: SessionRow,
+    mut row: SessionRow,
+    user_prompt: bool,
 ) -> Result<SdkHandle, AppError> {
     let runtime_cwd = worktree::resolve_feature_cwd(&app_state.read_pool, row.feature_id)
         .await
         .map(std::path::PathBuf::from)
         .map_err(|error| AppError::internal(error))?;
-    let provider = effective_provider(app_state, project_id, &runtime_cwd, &row).await;
-    persist_resolved_provider(app_state, &row, &provider).await?;
-    let (options, claude_profile) =
-        runtime_options(app_state, project_id, runtime_cwd, &provider, &row).await?;
-    let config = SessionConfig::from_runtime(&options, claude_profile.clone());
+    let inherited = user_prompt
+        && row
+            .inherit_last_prompt(&app_state.read_pool, &runtime_cwd)
+            .await?;
+    let provider = effective_provider(app_state, project_id, &runtime_cwd, &row).await?;
+    let (options, claude_profile, receipts) = runtime_options(
+        app_state,
+        project_id,
+        runtime_cwd,
+        &provider,
+        &row,
+        inherited,
+    )
+    .await?;
+    if inherited {
+        row.permission_mode = options.permission_mode.as_ref().map(permission_mode_wire);
+        row.persist_inherited_controls(&app_state.write_pool)
+            .await?;
+    } else {
+        persist_resolved_provider(app_state, &row, &provider).await?;
+    }
+    let config = SessionConfig::from_runtime(&options, claude_profile.clone(), receipts);
     Ok(SdkHandle {
         identity: crate::domain::ws_session::runtime::state::RuntimeHandleIdentity::default(),
         state: QueryState::Pending(options),
@@ -73,9 +91,9 @@ async fn effective_provider(
     project_id: i64,
     cwd: &std::path::Path,
     row: &SessionRow,
-) -> String {
+) -> Result<String, AppError> {
     if let Some(provider) = row.runtime_provider.as_ref() {
-        return provider.clone();
+        return Ok(provider.clone());
     }
     let configured = settings::resolve_setting(
         &app_state.read_pool,
@@ -84,15 +102,15 @@ async fn effective_provider(
         Some(project_id),
         Some(default_provider_id()),
     )
-    .await
+    .await?
     .unwrap_or_else(|| default_provider_id().to_string());
-    resolve_effective_provider(
+    Ok(resolve_effective_provider(
         &app_state.read_pool,
         Some(cwd),
         configured,
         row.model.as_deref(),
     )
-    .await
+    .await)
 }
 
 async fn runtime_options(
@@ -101,13 +119,13 @@ async fn runtime_options(
     cwd: std::path::PathBuf,
     provider: &str,
     row: &SessionRow,
-) -> Result<(RuntimeSpawnConfig, Option<String>), AppError> {
+    inherited: bool,
+) -> Result<(RuntimeSpawnConfig, Option<String>, PromptReceipts), AppError> {
     let mut options = RuntimeSpawnConfig {
         cwd,
         model: row.model.clone(),
         thinking_effort: row.thinking_effort.clone(),
         fast_mode: row.fast_mode,
-        permission_mode: effective_permission_mode(provider, row.permission_mode.as_deref()),
         resume_session_id: row.runtime_session_id.clone(),
         ..Default::default()
     };
@@ -126,7 +144,16 @@ async fn runtime_options(
         // Keep the missing provider for resolve_adapter_or_report: its canonical
         // dispatch rejection pauses the session and closes the failed receipt.
         // Returning options here does not authorize a runtime or choose a fallback.
-        return Ok((options, None));
+        return Ok((options, None, PromptReceipts::Unsupported));
+    };
+    let capabilities = adapter
+        .workspace_capabilities(&options.cwd)
+        .await
+        .map_err(|error| AppError::internal(error.to_string()))?;
+    options.permission_mode = if inherited {
+        capabilities.initial_permission_mode(row.permission_mode.as_deref())
+    } else {
+        capabilities.permission_mode(row.permission_mode.as_deref())
     };
     if row.runtime_overrides.is_none() && adapter.supports_profile_config_inheritance() {
         crate::domain::ws_session::persistence::WsSessionPersistence::update_runtime_overrides_static(
@@ -134,52 +161,58 @@ async fn runtime_options(
             row.id,
             &options.overrides,
         )
-        .await
-        .map_err(|error| AppError::database(error.to_string()))?;
+        .await?;
     }
-    options.access_mode = runtime_access_mode(app_state, provider, row).await;
+    options.access_mode = runtime_access_mode(app_state, provider, row, &capabilities).await?;
     let selected_profile =
         crate::domain::ws_session::runtime::session_runtime_config::persisted_profile_selection(
             provider,
             row.profile.as_deref(),
             row.runtime_session_id.as_deref(),
-            &options.cwd,
-        )
-        .await
-        .map_err(AppError::BadRequest)?;
+        )?;
+    let context = RuntimeSettingsContext::builder()
+        .read_pool(&app_state.read_pool)
+        .write_pool(&app_state.write_pool)
+        .build();
     let claude_profile =
         crate::domain::ws_session::runtime::session_runtime_config::apply_provider_settings(
-            &RuntimeSettingsContext::builder()
-                .read_pool(&app_state.read_pool)
-                .write_pool(&app_state.write_pool)
-                .build(),
-            project_id,
-            row.feature_id,
+            &context,
             row.id,
             provider,
             selected_profile.as_deref(),
             &mut options,
         )
-        .await
-        .map_err(AppError::BadRequest)?;
-    Ok((options, claude_profile))
+        .await?;
+    crate::domain::ws_session::runtime::session_runtime_config::apply_bypass_opt_in(
+        &context,
+        project_id,
+        row.feature_id,
+        row.id,
+        provider,
+        &mut options,
+    )
+    .await?;
+    Ok((options, claude_profile, capabilities.receipts))
 }
 
 async fn runtime_access_mode(
     app_state: &AppState,
     provider: &str,
     row: &SessionRow,
-) -> Option<crate::domain::agents::adapter::RuntimeAccessMode> {
-    let configured = crate::domain::ws_session::runtime::access::configured_access_mode(
-        provider,
-        &app_state.read_pool,
-    )
-    .await;
-    crate::domain::ws_session::runtime::access::runtime_access_mode(
-        provider,
-        row.codex_permission_mode.as_deref(),
-        configured,
-    )
+    capabilities: &crate::domain::agents::adapter::RuntimeCapabilities,
+) -> Result<Option<crate::domain::agents::adapter::RuntimeAccessMode>, AppError> {
+    use crate::domain::ws_session::runtime::access::configured_access_mode;
+
+    let stored = row.codex_permission_mode.as_deref();
+    let configured = if stored
+        .and_then(crate::domain::agents::adapter::parse_access_mode_wire)
+        .is_some()
+    {
+        None
+    } else {
+        configured_access_mode(provider, &app_state.read_pool).await?
+    };
+    Ok(capabilities.access_mode(stored, configured))
 }
 
 #[cfg(test)]
@@ -214,12 +247,13 @@ mod tests {
         };
         for stored_json in [None, Some(r#"{"model":"explicit-model"}"#)] {
             row.runtime_overrides = stored_json.map(str::to_owned);
-            let (options, profile) = runtime_options(
+            let (options, profile, _) = runtime_options(
                 &app_state,
                 1,
                 PathBuf::from("/tmp"),
                 "missing_provider",
                 &row,
+                false,
             )
             .await
             .expect("missing adapters are rejected by the ordinary dispatch cleanup");
@@ -240,6 +274,7 @@ mod tests {
             PathBuf::from("/tmp"),
             "missing_provider",
             &row,
+            false,
         )
         .await
         .err()
@@ -272,9 +307,16 @@ mod tests {
             runtime_overrides: None,
         };
 
-        let (options, _) = runtime_options(&app_state, 1, PathBuf::from("/tmp"), "opencode", &row)
-            .await
-            .unwrap();
+        let (options, _, _) = runtime_options(
+            &app_state,
+            1,
+            PathBuf::from("/tmp"),
+            "opencode",
+            &row,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(options.permission_mode.is_none());
     }
 
@@ -282,7 +324,7 @@ mod tests {
     async fn reconstructed_claude_handle_restores_profile_environment() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::raw_sql(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT NOT NULL);
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'test', path TEXT NOT NULL);
              CREATE TABLE features (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
              CREATE TABLE feature_settings (feature_id INTEGER, key TEXT, value TEXT);
              INSERT INTO projects (id, path) VALUES (1, '/tmp/test');
@@ -325,7 +367,9 @@ mod tests {
             runtime_overrides: None,
         };
 
-        let handle = build_pending_handle(&app_state, 1, row).await.unwrap();
+        let handle = build_pending_handle(&app_state, 1, row, false)
+            .await
+            .unwrap();
         assert_eq!(
             handle.desired_claude_profile.as_deref(),
             Some("control-routing-proxy")

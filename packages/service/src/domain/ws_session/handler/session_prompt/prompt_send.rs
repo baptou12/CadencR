@@ -12,15 +12,19 @@ use super::super::session_profile::{
     validate_resume_profile_state, SessionProfileUpdate,
 };
 use super::super::{send_error, QueryState, SdkHandle, SdkSessions, WsSender};
-use super::prompt_send_entry::{report_prompt_result, PromptedSelection};
+use super::prompt_send_entry::report_prompt_result;
+use super::prompt_send_refusal::report_settings_refusal;
 use super::prompt_validation;
+use super::user_shell::user_shell_command;
 use crate::domain::ws_session::runtime::prompt::prompt_followup::{
-    handle_followup_prompt, FollowupPromptContext,
+    handle_followup_prompt, DeliveryWait, FollowupPromptContext,
 };
 use crate::domain::ws_session::runtime::prompt::prompt_runtime_config::{
     apply_respawn_if_needed, dispatch_changes, log_dispatch_decision, notify_deferred_respawn,
 };
 use crate::domain::ws_session::runtime::prompt::prompt_selection_sync::{self, StoredSelection};
+use crate::domain::ws_session::runtime::prompt::user_selection::PromptedSelection;
+use crate::domain::ws_session::runtime::prompt::McpSettings;
 
 pub(in crate::domain::ws_session) struct PreparedPrompt {
     pub payload: PromptSendPayload,
@@ -39,6 +43,23 @@ pub(in crate::domain::ws_session) async fn prepare_prompt(
     if let Err(message) = prompt_validation::normalize_message_uuid(&mut payload) {
         send_error(sender, &envelope.id, "INVALID_MESSAGE_UUID", &message);
         return None;
+    }
+    // Reused runtimes bypass MCP attachment. Check before accepting a new
+    // provider prompt, including one that would be deferred by compaction.
+    if user_shell_command(&payload).is_none() {
+        if let Err(error) = McpSettings::read() {
+            report_settings_refusal()
+                .sender(sender)
+                .correlation_id(&envelope.id)
+                .app_state(app_state)
+                .sdk_sessions(sdk_sessions)
+                .session_id(db_session_id)
+                .payload(&payload)
+                .error(&error)
+                .call()
+                .await;
+            return None;
+        }
     }
     let profile_update = match resolve_prompt_profile_update(
         app_state,
@@ -91,8 +112,9 @@ pub(in crate::domain::ws_session) async fn dispatch_local_phase(
     notify_deferred_respawn(sender, &envelope.id, &changes);
 
     if let QueryState::Active { query, .. } = &handle.state {
-        let selection = PromptedSelection::of(handle);
+        let selection = PromptedSelection::active(handle);
         let context = build_followup_context()
+            .selection(selection)
             .query(query.clone())
             .delivery_lease(handle.identity.begin_delivery())
             .feature_id(handle.feature_id)
@@ -105,7 +127,7 @@ pub(in crate::domain::ws_session) async fn dispatch_local_phase(
             .call();
         drop(sessions);
         let result = handle_followup_prompt(context, payload).await;
-        report_prompt_result(sender, &envelope.id, selection, result);
+        report_prompt_result(sender, &envelope.id, result);
         return None;
     }
     drop(sessions);
@@ -138,9 +160,9 @@ pub(in crate::domain::ws_session) async fn dispatch_owner_phase(
         .await
         {
             match target {
-                OwnerPromptTarget::Followup(context, selection) => {
+                OwnerPromptTarget::Followup(context) => {
                     let result = handle_followup_prompt(context, payload).await;
-                    report_prompt_result(sender, &envelope.id, selection, result);
+                    report_prompt_result(sender, &envelope.id, result);
                 }
                 OwnerPromptTarget::Pending(owner_sessions) => {
                     spawn_pending_prompt(
@@ -167,6 +189,7 @@ pub(in crate::domain::ws_session) async fn dispatch_owner_phase(
 #[bon::builder]
 pub(super) fn build_followup_context(
     query: RuntimeSessionHandle,
+    selection: PromptedSelection,
     delivery_lease: crate::domain::ws_session::runtime::state::RuntimeDeliveryLease,
     feature_id: i64,
     db_session_id: i64,
@@ -178,6 +201,7 @@ pub(super) fn build_followup_context(
 ) -> FollowupPromptContext {
     FollowupPromptContext {
         query,
+        user_selection: Some(selection),
         delivery_lease: Some(delivery_lease),
         feature_id,
         db_session_id,
@@ -191,7 +215,10 @@ pub(super) fn build_followup_context(
         active_turns: app_state.active_turns.clone(),
         provider_id,
         internal_replay: false,
-        wait_for_delivery: false,
+        delivery_wait: DeliveryWait::None,
+        ui_asks: app_state.ui_asks.clone(),
+        cancels_ui_asks: true,
+        resume_admission: None,
     }
 }
 
@@ -204,7 +231,7 @@ pub(super) fn build_followup_context(
               common case, so boxing it would only add an allocation"
 )]
 enum OwnerPromptTarget {
-    Followup(FollowupPromptContext, PromptedSelection),
+    Followup(FollowupPromptContext),
     Pending(SdkSessions),
 }
 
@@ -238,7 +265,7 @@ async fn owner_prompt_target(
                 handle.identity.begin_delivery(),
                 handle.feature_id,
                 handle.runtime_provider.clone(),
-                PromptedSelection::of(handle),
+                PromptedSelection::active(handle),
             ),
             QueryState::Pending(_) => {
                 drop(sessions);
@@ -256,6 +283,7 @@ async fn owner_prompt_target(
     Some(OwnerPromptTarget::Followup(
         build_followup_context()
             .query(query)
+            .selection(selection)
             .delivery_lease(delivery_lease)
             .feature_id(feature_id)
             .db_session_id(db_session_id)
@@ -265,7 +293,6 @@ async fn owner_prompt_target(
             .app_state(app_state)
             .envelope_id(envelope_id.to_string())
             .call(),
-        selection,
     ))
 }
 
@@ -306,7 +333,7 @@ async fn resolve_prompt_profile_update(
     // the one the session runs; that provider has no profile to apply.
     let Some(update) = resolve_supported_profile(&provider, profile_name, &cwd)
         .await
-        .map_err(profile_error)?
+        .map_err(|error| (error.coded_error_or("PROFILE_ERROR"), error.to_string()))?
     else {
         tracing::debug!(db_session_id, provider = %provider, "ignoring a prompt profile the session's provider does not support");
         return Ok(None);

@@ -1,11 +1,8 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useCallback, useMemo } from "react";
 import { useGetWorkspaceSetting } from "@/api/generated";
 import { useSettingWriter } from "@/hooks/useSetting";
-import { useCatalogProviderMetadata } from "@/hooks/useCatalogProviderMetadata";
-import {
-  providerAccessModeConfig,
-  type ProviderAccessModeConfig,
-} from "@/lib/provider-access-modes";
+import type { ProviderAccessModeConfig } from "@/lib/provider-access-modes";
 import { parseAccessMode, type AccessMode } from "@/types/access-mode";
 import { toast } from "sonner";
 
@@ -18,15 +15,10 @@ interface UseAccessModeSettingResult {
   handleAccessModeChange: (mode: AccessMode) => void;
 }
 
-/** {@link providerAccessModeConfig}, re-rendering when the provider's catalog entry changes. */
-export function useProviderAccessModeConfig(
-  providerId: string | undefined,
-): ProviderAccessModeConfig | null {
-  return providerAccessModeConfig(providerId, useCatalogProviderMetadata(providerId));
-}
-
-export function useAccessModeSetting(providerId: string): UseAccessModeSettingResult {
-  const config = useProviderAccessModeConfig(providerId);
+/** Use the caller's workspace controls, including when another tab publishes its catalog. */
+export function useAccessModeSetting(
+  config: ProviderAccessModeConfig | null,
+): UseAccessModeSettingResult {
   const settingKey = config?.settingKey ?? "codex_permission_mode";
   const setting = useGetWorkspaceSetting(settingKey, { query: { enabled: config != null } });
   const { setValue, isSaving: isPending } = useSettingWriter(settingKey);
@@ -36,7 +28,14 @@ export function useAccessModeSetting(providerId: string): UseAccessModeSettingRe
     (mode: AccessMode): void => {
       if (!providerLabel || mode === globalAccessMode) return;
       void setValue(mode).then((saved) => {
-        if (saved) toast.success(`${providerLabel} access default updated`);
+        if (saved)
+          toast.success(
+            translateUi(
+              "settings.providers.useAccessModeSetting.updated",
+              "{{provider}} access default updated",
+              { provider: providerLabel },
+            ),
+          );
       });
     },
     [globalAccessMode, providerLabel, setValue],

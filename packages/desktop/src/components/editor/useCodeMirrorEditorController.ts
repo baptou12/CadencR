@@ -1,9 +1,11 @@
+import type { UiTranslator } from "@/lib/i18n/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compartment, type Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { useGetBlame, useGetFeatureWorkingDir, useReadFile } from "@/api/generated";
 import { useSetting } from "@/hooks/useSetting";
 import { useEditorLanguage } from "@/hooks/useEditorLanguage";
+import { useQueryErrorToast } from "@/hooks/useQueryErrorToast";
 import { useScopedShortcut } from "@/hooks/useShortcut";
 import { setGitGutterBaseline } from "@/lib/editor/git-gutter/git-gutter-extension";
 import { useGitGutter } from "@/lib/editor/git-gutter/useGitGutter";
@@ -11,14 +13,16 @@ import { getPreviewKind } from "@/lib/file-language";
 import { useLsp } from "@/lib/lsp/useLsp";
 import { useEditorStore } from "@/stores/editor-store";
 import { scrollToEditorLine } from "./editor-lines";
-import { registerSave, unregisterSave } from "./editorSaveRegistry";
+import { registerSave } from "./editorSaveRegistry";
 import { gitBlameExtension } from "./git-blame-extension";
 import { getLanguageExtension } from "./language-extensions";
 import { useEditorFormat } from "./useEditorFormat";
+import { useEditorTabPosition } from "./useEditorTabPosition";
 import { useEditorSave } from "./useEditorSave";
 import { useLargeFileMode } from "./useLargeFileMode";
 
 export interface CodeMirrorEditorProps {
+  background?: boolean;
   filePath: string;
   projectId: number;
   paneId: string;
@@ -35,6 +39,13 @@ export interface CodeMirrorEditorProps {
 }
 
 const AUTO_SAVE_DELAY_MS = 1500;
+
+function blameUnavailable(t: UiTranslator): string {
+  return t(
+    "workspace.editor.useCodeMirrorEditorController.blameUnavailable",
+    "Git blame unavailable",
+  );
+}
 
 function useEditorFileData(props: CodeMirrorEditorProps) {
   const language = useEditorLanguage(props.projectId, props.filePath);
@@ -94,6 +105,7 @@ function useEditorFileData(props: CodeMirrorEditorProps) {
       },
     },
   );
+  useQueryErrorToast(blame, blameUnavailable, `git-blame:${props.featureId}:${props.filePath}`);
   const gitGutter = useGitGutter({
     projectId: props.projectId,
     featureId: props.featureId,
@@ -152,15 +164,14 @@ interface BufferLifecycleInput {
   save: ReturnType<typeof useEditorSave>["save"];
   clearPendingGoToLine: ReturnType<typeof useEditorStore.getState>["clearPendingGoToLine"];
   pendingGoToLine: number | undefined;
-  setDirty: ReturnType<typeof useEditorStore.getState>["setDirty"];
+  pendingGoToColumn: number | undefined;
 }
 
 function useBufferLifecycle(input: BufferLifecycleInput) {
   const { props } = input;
   useEffect(() => {
-    registerSave(props.paneId, props.filePath, input.save);
-    return () => unregisterSave(props.paneId, props.filePath);
-  }, [input.save, props.filePath, props.paneId]);
+    return registerSave(props, input.save);
+  }, [input.save, props.featureId, props.filePath, props.paneId]);
   useEffect(
     () => () => {
       if (input.autoSaveTimerRef.current) clearTimeout(input.autoSaveTimerRef.current);
@@ -168,17 +179,15 @@ function useBufferLifecycle(input: BufferLifecycleInput) {
     [input.autoSaveTimerRef],
   );
   useEffect(() => {
-    input.setDirty(props.featureId, props.paneId, props.filePath, false);
-  }, [input.setDirty, props.featureId, props.filePath, props.paneId]);
-  useEffect(() => {
     if (!input.editorView || !input.data.fileQuery.data || input.pendingGoToLine == null) return;
-    scrollToEditorLine(input.editorView, input.pendingGoToLine);
+    scrollToEditorLine(input.editorView, input.pendingGoToLine, input.pendingGoToColumn);
     input.clearPendingGoToLine(props.featureId, props.paneId, props.filePath);
   }, [
     input.clearPendingGoToLine,
     input.data.fileQuery.data,
     input.editorView,
     input.pendingGoToLine,
+    input.pendingGoToColumn,
     props.featureId,
     props.filePath,
     props.paneId,
@@ -193,21 +202,9 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
   autoSaveEnabledRef.current = data.isAutoSaveEnabled;
   const blameCompartment = useRef(new Compartment());
   const lspCompartment = useRef(new Compartment());
-  const setDirty = useEditorStore((state) => state.setDirty);
   const setCursorPosition = useEditorStore((state) => state.setCursorPosition);
   const clearPendingGoToLine = useEditorStore((state) => state.clearPendingGoToLine);
-  const cursorPosition = useEditorStore(
-    (state) =>
-      state.features[props.featureId]?.panes[props.paneId]?.tabs.find(
-        (candidate) => candidate.filePath === props.filePath,
-      )?.cursorPosition,
-  );
-  const pendingGoToLine = useEditorStore(
-    (state) =>
-      state.features[props.featureId]?.panes[props.paneId]?.tabs.find(
-        (candidate) => candidate.filePath === props.filePath,
-      )?.pendingGoToLine,
-  );
+  const { cursorPosition, pendingGoToLine, pendingGoToColumn } = useEditorTabPosition(props);
   const { beforeWrite, isFormatting } = useEditorFormat({
     projectId: props.projectId,
     featureId: props.featureId,
@@ -221,6 +218,7 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
     paneId: props.paneId,
     filePath: props.filePath,
     content: data.fileQuery.data?.content,
+    revision: data.fileQuery.data?.revision,
     viewRef,
     beforeWrite,
   });
@@ -264,7 +262,7 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
     save: saveState.saveForClose,
     clearPendingGoToLine,
     pendingGoToLine,
-    setDirty,
+    pendingGoToColumn,
   });
   return {
     autoSavedVisible: saveState.autoSavedVisible,
@@ -309,7 +307,7 @@ function useEditorPreview(
       toggle();
     },
     "editor",
-    { enabled: supported },
+    { enabled: supported && !props.background },
   );
   return useMemo(
     () => ({

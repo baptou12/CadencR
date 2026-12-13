@@ -1,3 +1,4 @@
+import { bindWorkspaceModes } from "@/lib/workspace-provider";
 import { queryClient } from "@/lib/queryClient";
 import { getWorkspaceSettingsQueryKey } from "@/api/settings";
 import { parseEffortPayload } from "./ws-envelope-payload";
@@ -9,7 +10,7 @@ import {
 } from "./ws-envelope-payload";
 import { parseAccessMode } from "@/types/access-mode";
 import { parsePermissionMode } from "@/types/permission-mode";
-import { providerAcceptsMode } from "@/lib/provider-modes";
+import { acceptsConfirmedMode } from "@/lib/provider-modes";
 import { createSessionConfigState } from "./ws-session-types";
 import { updateSession } from "./ws-session-types";
 
@@ -57,11 +58,25 @@ export function handleRuntimeSessionId(
 ): void {
   const p = parseRuntimeSessionIdPayload(payload);
   const sessionIdValue = p?.runtime_session_id;
-  if (sessionIdValue && sessionIdValue !== ctx.getSession(sessionId).runtimeSessionId) {
+  if (sessionIdValue) {
+    const session = ctx.getSession(sessionId);
+    if (p.session_id !== undefined && p.session_id !== session.serverSessionId) return;
+    const runtimeChanged = sessionIdValue !== session.runtimeSessionId;
+    const becameReady = p.config_ready && !session.runtimeConfigReady;
+    if (!runtimeChanged && p.config_ready === session.runtimeConfigReady) return;
     ctx.set(
       updateSession(ctx.get(), sessionId, {
         runtimeSessionId: sessionIdValue,
-        ...createSessionConfigState(),
+        runtimeConfigReady: p.config_ready,
+        ...(becameReady || (runtimeChanged && session.runtimeSessionId !== "")
+          ? createSessionConfigState()
+          : {}),
+        boundModes: p.config_ready
+          ? bindWorkspaceModes(
+              session.worktreePath ?? session.cwd,
+              session.currentSelection?.providerId,
+            )
+          : null,
       }),
     );
   }
@@ -110,7 +125,7 @@ export function handleModeChanged(ctx: StoreAccessors, sessionId: string, payloa
   if (!parsedMode || !session) return;
   const providerId = session.currentSelection?.providerId;
   if (providerId == null) return;
-  if (providerAcceptsMode(providerId, parsedMode)) {
+  if (acceptsConfirmedMode(providerId, parsedMode)) {
     ctx.set(updateSession(ctx.get(), sessionId, { permissionMode: parsedMode }));
   }
 }

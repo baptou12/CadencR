@@ -5,18 +5,19 @@ import {
 } from "./ws-envelope-payload";
 import { blocksPatchWithDerived } from "./ws-message-processing";
 import type { SessionEntry } from "./ws-session-types";
-import { updateSession } from "./ws-session-types";
+import { sameTranscript, updateSession } from "./ws-session-types";
 import { transitionTurn, type TurnTerminalReason } from "./ws-turn-lifecycle";
 import {
   markPendingPromptsUnknown,
   markPromptsReceived,
   trimTailPromptTurnBoundary,
 } from "./ws-pending-prompts";
+import { isNetworkError } from "./ws-session-history-recovery";
 import { repairPersistedBlocksAfterTurn } from "./ws-session-resync";
 import { repairRecoveredPersistence } from "./ws-persistence-resync";
 import type { StoreAccessors } from "./ws-envelope-types";
 import { normalizeContextWindow, type ContextUsageState } from "@/types/agent";
-import { toast } from "sonner";
+import { showInvalidTurn, showTailRepairFailure } from "./ws-session-presentation";
 
 /**
  * `session.stream_status` envelope handler. The backend emits this when
@@ -84,9 +85,7 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
   const ended = parseEndedPayload(payload);
   if (!ended) {
     console.warn("[ws-session] dropped malformed session.ended envelope", payload);
-    toast.error(
-      "The agent sent an invalid turn-complete update. The conversation was not changed.",
-    );
+    showInvalidTurn();
     return;
   }
   const state = session.streamingState;
@@ -102,8 +101,11 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
     // never retry the repair and the truncated blocks stay lost.
     state.tailRepairNeeded = false;
     repairPersistedBlocksAfterTurn(ctx, sessionId).catch((err: unknown) => {
+      if (!sameTranscript(ctx.get().sessions[sessionId], session)) return;
       state.tailRepairNeeded = true;
-      console.warn("[ws-session] post-turn transcript repair failed; will retry", err);
+      // The reconnect owns a network failure once the socket is gone.
+      if (isNetworkError(err) && !ctx.transport.get(sessionId)?.conn?.isOpen()) return;
+      showTailRepairFailure(ctx.presentation, sessionId, session.featureId, err);
     });
   }
   // The turn only ends once every subagent — foreground and background — has
@@ -136,7 +138,15 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
   });
   // A retry the provider never reported recovering from ends with the turn.
   const streamRecovered = session.streamHealth.state === "degraded";
-  if (blocks === session.blocks && lifecycle === session.lifecycle && !streamRecovered) {
+  // A manual compaction whose turn ended (completed, interrupted, or stream
+  // closed) without a compact_boundary must not leave the UI stuck compacting.
+  const clearingCompacting = session.pendingManualCompact;
+  if (
+    blocks === session.blocks &&
+    lifecycle === session.lifecycle &&
+    !streamRecovered &&
+    !clearingCompacting
+  ) {
     repairRecoveredPersistence(ctx, sessionId);
     return;
   }
@@ -145,6 +155,7 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
       ...(blocks === session.blocks ? {} : blocksPatchWithDerived(state, blocks)),
       lifecycle,
       ...(streamRecovered ? { streamHealth: { state: "ok", since: Date.now() } } : {}),
+      ...(clearingCompacting ? { pendingManualCompact: false } : {}),
     }),
   );
   repairRecoveredPersistence(ctx, sessionId);

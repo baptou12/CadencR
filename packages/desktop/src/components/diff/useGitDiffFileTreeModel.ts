@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator, useUiTranslation } from "@/lib/i18n/ui";
 import { useCallback, useMemo, useRef } from "react";
 import type {
   FileTree,
@@ -15,6 +16,8 @@ import {
 } from "@/api/generated";
 import { useCadencrFileTree } from "@/components/file-tree/CadencrFileTree";
 import { expandFileTreeAncestors } from "@/components/file-tree/revealInFileTree";
+import { displayGitTreePath, parseGitTreePath } from "@/lib/git-display-path";
+import { gitDiffTreeFiles, realPathNavigation } from "./gitDiffTreePath";
 import {
   useGitDiffTreeDisplaySetting,
   type GitDiffTreeDisplayMode,
@@ -106,24 +109,27 @@ export function sortChangedFilesForDiff(files: readonly ChangedFile[]): ChangedF
   return ordered;
 }
 
-export function conflictKindLabel(kind: ConflictKindValue | null | undefined): string {
+export function conflictKindLabel(
+  kind: ConflictKindValue | null | undefined,
+  t: UiTranslator = translateUi,
+): string {
   switch (kind) {
     case ConflictKind.dd:
-      return "both deleted";
+      return t("workspace.git.useGitDiffFileTreeModel.bothDeleted", "both deleted");
     case ConflictKind.au:
-      return "added by us";
+      return t("workspace.git.useGitDiffFileTreeModel.addedByUs", "added by us");
     case ConflictKind.ud:
-      return "deleted by them";
+      return t("workspace.git.useGitDiffFileTreeModel.deletedByThem", "deleted by them");
     case ConflictKind.ua:
-      return "added by them";
+      return t("workspace.git.useGitDiffFileTreeModel.addedByThem", "added by them");
     case ConflictKind.du:
-      return "deleted by us";
+      return t("workspace.git.useGitDiffFileTreeModel.deletedByUs", "deleted by us");
     case ConflictKind.aa:
-      return "both added";
+      return t("workspace.git.useGitDiffFileTreeModel.bothAdded", "both added");
     case ConflictKind.uu:
-      return "both modified";
+      return t("workspace.git.useGitDiffFileTreeModel.bothModified", "both modified");
     default:
-      return "unmerged";
+      return t("workspace.git.useGitDiffFileTreeModel.unmerged", "unmerged");
   }
 }
 
@@ -133,25 +139,48 @@ export function isUnavailableDeleteConflict(file: ChangedFile): boolean {
   );
 }
 
-export function gitDiffTreeConflictDecoration(file: ChangedFile): FileTreeRowDecoration | null {
+export function gitDiffTreeConflictDecoration(
+  file: ChangedFile,
+  t: UiTranslator = translateUi,
+): FileTreeRowDecoration | null {
   if (resolvedStageState(file) !== FileStageState.conflicted) return null;
-  const label = `Conflict: ${conflictKindLabel(file.conflict_kind)}`;
-  return { text: "Conflict", title: label };
+  const label = t("workspace.git.useGitDiffFileTreeModel.conflictKind", "Conflict: {{kind}}", {
+    kind: conflictKindLabel(file.conflict_kind, t),
+  });
+  return { text: t("workspace.git.useGitDiffFileTreeModel.conflict", "Conflict"), title: label };
 }
 
 function reviewDecoration(
   count: number,
   conflict: FileTreeRowDecoration | null,
+  t: UiTranslator,
 ): FileTreeRowDecoration | null {
   if (count === 0) return conflict;
-  const reviewLabel = `${count} open review ${count === 1 ? "thread" : "threads"}`;
+  const reviewLabel = t(
+    "workspace.git.useGitDiffFileTreeModel.openReviewThreads",
+    "{{count, number}} open review threads",
+    { count, defaultValue_one: "{{count, number}} open review thread" },
+  );
   if (conflict) {
     return {
-      text: `Conflict · ${count}`,
-      title: `${conflict.title}; ${reviewLabel}`,
+      text: t(
+        "workspace.git.useGitDiffFileTreeModel.conflictAndCount",
+        "Conflict · {{count, number}}",
+        {
+          count,
+        },
+      ),
+      title: t(
+        "workspace.git.useGitDiffFileTreeModel.conflictAndReview",
+        "{{conflict}}; {{review}}",
+        { conflict: conflict.title, review: reviewLabel },
+      ),
     };
   }
-  return { text: `${count} open`, title: reviewLabel };
+  return {
+    text: t("workspace.git.useGitDiffFileTreeModel.openCount", "{{count, number}} open", { count }),
+    title: reviewLabel,
+  };
 }
 
 function selectGitDiffTreePath(model: FileTree, filePath: string): boolean {
@@ -298,15 +327,18 @@ function useConflictSort(files: readonly ChangedFile[]) {
 }
 
 export function useGitDiffFileTreeModel({
-  files,
+  files: changedFiles,
   onSelectionChange,
   reviewCountsByFile,
 }: UseGitDiffFileTreeModelOptions): GitDiffFileTreeModelResult {
+  const { t } = useUiTranslation();
   const {
     displayMode,
     setDisplayMode,
     isPending: isDisplayModePending,
   } = useGitDiffTreeDisplaySetting();
+  // The tree names a file by its escaped path; everything handed out is real.
+  const files = useMemo(() => gitDiffTreeFiles(changedFiles), [changedFiles]);
   const paths = useMemo(() => buildGitDiffTreePaths(files), [files]);
   const gitStatus = useMemo(() => buildGitDiffTreeStatus(files), [files]);
   const fileByPath = useMemo(() => new Map(files.map((file) => [file.file, file])), [files]);
@@ -314,27 +346,33 @@ export function useGitDiffFileTreeModel({
   // Mirrors `DiffContent`'s render order so keyboard navigation moves down the
   // diff pane rather than down the tree.
   const orderedPaths = useMemo(
-    () => sortChangedFilesForDiff(files).map((file) => file.file),
-    [files],
+    () => sortChangedFilesForDiff(changedFiles).map((file) => displayGitTreePath(file.file)),
+    [changedFiles],
   );
   const conflictSort = useConflictSort(files);
   const handleSelectionChange = useCallback(
     (selectedPaths: readonly string[]): void => {
       const selectedPath = selectedPaths.findLast((path) => filePaths.has(path));
-      if (selectedPath) onSelectionChange(selectedPath);
+      if (selectedPath) onSelectionChange(parseGitTreePath(selectedPath));
     },
     [filePaths, onSelectionChange],
   );
+  const hasLocalizedDecorations =
+    conflictSort.version.length > 0 ||
+    (displayMode === "filenames" && (reviewCountsByFile?.size ?? 0) > 0);
+  const decorationTranslator = hasLocalizedDecorations ? t : translateUi;
   const renderRowDecoration = useCallback(
     ({ item }: { item: { kind: "directory" | "file"; path: string } }) => {
       if (item.kind === "directory") return null;
       const file = fileByPath.get(item.path);
-      const conflict = file ? gitDiffTreeConflictDecoration(file) : null;
+      const conflict = file ? gitDiffTreeConflictDecoration(file, decorationTranslator) : null;
       const reviewCount =
-        displayMode === "filenames" ? (reviewCountsByFile?.get(item.path) ?? 0) : 0;
-      return reviewDecoration(reviewCount, conflict);
+        displayMode === "filenames"
+          ? (reviewCountsByFile?.get(parseGitTreePath(item.path)) ?? 0)
+          : 0;
+      return reviewDecoration(reviewCount, conflict, decorationTranslator);
     },
-    [displayMode, fileByPath, reviewCountsByFile],
+    [decorationTranslator, displayMode, fileByPath, reviewCountsByFile],
   );
   const { model } = useCadencrFileTree({
     paths,
@@ -356,10 +394,12 @@ export function useGitDiffFileTreeModel({
     renderRowDecoration,
     rowDecorationVersion: renderRowDecoration,
   });
-  const activePath = useActivePath(model, filePaths);
-  const navigation = useNavigationAdapter(model, filePaths, orderedPaths);
+  const activeTreePath = useActivePath(model, filePaths);
+  const activePath = activeTreePath == null ? null : parseGitTreePath(activeTreePath);
+  const treeNavigation = useNavigationAdapter(model, filePaths, orderedPaths);
+  const navigation = useMemo(() => realPathNavigation(treeNavigation), [treeNavigation]);
   const resolveFilePath = useCallback(
-    (treePath: string) => (filePaths.has(treePath) ? treePath : null),
+    (path: string) => (filePaths.has(path) ? parseGitTreePath(path) : null),
     [filePaths],
   );
 

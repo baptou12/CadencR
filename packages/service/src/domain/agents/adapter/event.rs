@@ -31,6 +31,14 @@ impl RuntimeStreamScope {
     pub fn for_event(event: &RuntimeEvent) -> Self {
         Self::new(event.session_id(), event.parent_tool_use_id())
     }
+
+    pub fn runtime_session_id(&self) -> Option<&str> {
+        self.runtime_session_id.as_deref()
+    }
+
+    pub fn parent_tool_use_id(&self) -> Option<&str> {
+        self.parent_tool_use_id.as_deref()
+    }
 }
 
 impl RuntimeEvent {
@@ -70,7 +78,7 @@ impl RuntimeEvent {
     }
 
     /// Attach a [`BackgroundAgentSignal`] to this event. Used by adapters that
-    /// model run-in-background agents (today only Claude Code) so the shared
+    /// report work continuing across turns so the shared
     /// stream reader can track which agents are still alive.
     pub fn with_background_agent(mut self, signal: Option<BackgroundAgentSignal>) -> Self {
         self.background_agent = signal;
@@ -82,10 +90,17 @@ impl RuntimeEvent {
     }
 
     /// Attach a snapshot of how many background tasks the runtime still runs.
-    /// Used by adapters whose provider reports them (today only Claude Code).
+    /// Used by adapters whose provider reports them.
     pub fn with_background_task_count(mut self, live: Option<usize>) -> Self {
         self.background_tasks = live;
         self
+    }
+
+    /// A standalone snapshot of the runtime's background tasks, with no
+    /// transcript block of its own.
+    pub fn background_work_signal(live: usize) -> Self {
+        Self::new(RuntimeEventMetadata::default(), RuntimeEventKind::Other)
+            .with_background_task_count(Some(live))
     }
 
     pub fn background_task_count(&self) -> Option<usize> {
@@ -152,11 +167,22 @@ impl RuntimeEvent {
     }
 
     pub fn is_result(&self) -> bool {
-        matches!(self.kind, RuntimeEventKind::Result)
+        matches!(
+            self.kind,
+            RuntimeEventKind::Result | RuntimeEventKind::DetachedReplyEnded
+        )
+    }
+
+    pub fn is_detached_reply_end(&self) -> bool {
+        matches!(self.kind, RuntimeEventKind::DetachedReplyEnded)
     }
 
     pub fn raw_json(&self) -> &Value {
         &self.metadata.raw
+    }
+
+    pub fn mcp_servers_changed(&self) -> bool {
+        matches!(self.kind, RuntimeEventKind::McpServersChanged)
     }
 
     pub fn init(&self) -> Option<&RuntimeInitEvent> {

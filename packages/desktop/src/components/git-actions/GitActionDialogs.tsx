@@ -1,26 +1,36 @@
-import { lazy, Suspense, type ReactElement } from "react";
-import { Loader2 } from "lucide-react";
+import type { ReactElement } from "react";
 
 import type { GitStatusSnapshot } from "@/api/generated";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import { LazyBoundary } from "@/components/lazy/LazyBoundary";
+import { lazyChunk } from "@/components/lazy/lazy-chunk";
 import type { GitAction } from "./useGitAction";
 import type { CommitSubmissionController } from "./useCommitSubmission";
 import type { PushSubmissionController } from "./usePushSubmission";
+import type { MergeSubmissionController } from "./useMergeSubmission";
+import type { UpdateSubmissionController } from "./useUpdateSubmission";
 
-const CommitDialog = lazy(() => import("./CommitDialog"));
-const StashChangesDialog = lazy(() => import("./StashChangesDialog"));
-const PushDialog = lazy(() => import("./PushDialog"));
-const MergeDialog = lazy(() => import("./MergeDialog"));
-const UpdateBranchDialog = lazy(() => import("./UpdateBranchDialog"));
+const CommitDialog = lazyChunk(() => import("./CommitDialog").then((module) => module.default));
+const StashChangesDialog = lazyChunk(() =>
+  import("./StashChangesDialog").then((module) => module.default),
+);
+const PushDialog = lazyChunk(() => import("./PushDialog").then((module) => module.default));
+const MergeDialog = lazyChunk(() => import("./MergeDialog").then((module) => module.default));
+const UpdateBranchDialog = lazyChunk(() =>
+  import("./UpdateBranchDialog").then((module) => module.default),
+);
 
 export type GitActionDialog = Exclude<GitAction, "pr"> | null;
 
-interface GitActionDialogsProps {
+export interface GitActionDialogsProps {
   activeDialog: GitActionDialog;
   featureId: number;
   snapshot: GitStatusSnapshot | undefined;
   updateDisabledReason: string | null;
   commitSubmission: CommitSubmissionController;
   pushSubmission: PushSubmissionController;
+  mergeSubmission: MergeSubmissionController;
+  updateSubmission: UpdateSubmissionController;
   onOpenChange: (open: boolean) => void;
 }
 
@@ -32,10 +42,20 @@ export function GitActionDialogs({
   updateDisabledReason,
   commitSubmission,
   pushSubmission,
+  mergeSubmission,
+  updateSubmission,
   onOpenChange,
-}: GitActionDialogsProps): ReactElement {
+}: GitActionDialogsProps): ReactElement | null {
+  const { t } = useUiTranslation();
+  if (activeDialog === null) return null;
   return (
-    <Suspense fallback={<GitActionDialogLoading />}>
+    // Keyed by dialog: a failure shown for one is gone once it is dismissed.
+    <LazyBoundary
+      key={activeDialog}
+      label={t("lazy.labels.gitAction", "Git action")}
+      variant="overlay"
+      onDismiss={() => onOpenChange(false)}
+    >
       {activeDialog === "commit" && (
         <CommitDialog featureId={featureId} open submission={commitSubmission} />
       )}
@@ -46,7 +66,7 @@ export function GitActionDialogs({
         <PushDialog featureId={featureId} open submission={pushSubmission} />
       )}
       {activeDialog === "merge" && (
-        <MergeDialog featureId={featureId} open onOpenChange={onOpenChange} />
+        <MergeDialog featureId={featureId} open submission={mergeSubmission} />
       )}
       {activeDialog === "update" && snapshot && (
         <UpdateBranchDialog
@@ -54,21 +74,9 @@ export function GitActionDialogs({
           open
           snapshot={snapshot}
           disabledReason={updateDisabledReason}
-          onOpenChange={onOpenChange}
+          submission={updateSubmission}
         />
       )}
-    </Suspense>
-  );
-}
-
-function GitActionDialogLoading(): ReactElement {
-  return (
-    <div
-      role="status"
-      className="fixed left-1/2 top-1/2 z-50 flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-md border border-border bg-background px-4 py-3 text-sm shadow-lg"
-    >
-      <Loader2 className="size-4 animate-spin" />
-      Loading Git action…
-    </div>
+    </LazyBoundary>
   );
 }

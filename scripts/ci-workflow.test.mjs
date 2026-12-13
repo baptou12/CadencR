@@ -26,13 +26,21 @@ test("PR runs cancel superseded runs; branch pushes never do", () => {
   assert.equal(ci.concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}");
 });
 
-test("every Node setup uses the repo's pinned Node version", () => {
+test("Node setup follows the repo pin and preserves the LSP runtime qualification baseline", () => {
   for (const name of readdirSync(workflowsDir).filter((file) => file.endsWith(".yml"))) {
     for (const [jobId, job] of Object.entries(read(name).jobs)) {
-      for (const step of job.steps ?? []) {
-        if (!step.uses?.startsWith("actions/setup-node@")) continue;
-        assert.equal(step.with?.["node-version"], undefined, `${name}#${jobId} pins node-version`);
-        assert.equal(step.with?.["node-version-file"], ".nvmrc", `${name}#${jobId}`);
+      const steps = (job.steps ?? []).filter((step) =>
+        step.uses?.startsWith("actions/setup-node@"),
+      );
+      const qualifiesLspRuntime = name === "lsp-catalog-qualification.yml" && jobId === "runtime";
+      if (qualifiesLspRuntime) assert.equal(steps.length, 1, "setup Node for LSP qualification");
+      const expected = qualifiesLspRuntime
+        ? { "node-version": "22.19.0" }
+        : { "node-version-file": ".nvmrc" };
+      for (const step of steps) {
+        for (const key of ["node-version", "node-version-file"]) {
+          assert.equal(step.with?.[key], expected[key], `${name}#${jobId} ${key}`);
+        }
       }
     }
   }
@@ -87,6 +95,20 @@ test("the Web job excludes packages whose checks belong to the Rust workspace", 
   }
 });
 
+test("the scripts job checks complexity against the PR base and retains failed reports", () => {
+  const { steps } = ci.jobs.scripts;
+  const checkout = steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+  assert.ok(checkout.with["fetch-depth"] >= 200);
+  const check = steps.find((step) => step.run?.includes("python scripts/complexity --check"));
+  assert.match(check.env.BASE_SHA, /github\.event\.pull_request\.base\.sha/);
+  assert.match(check.run, /--base "\$BASE_SHA"/);
+  assert.match(check.run, /--require-hashes/);
+  assert.match(check.run, /unittest discover -s scripts\/complexity/);
+  const report = steps.find((step) => step.with?.name === "complexity");
+  assert.equal(report.if, "!cancelled()");
+  assert.match(report.with.path, /complexity\.json$/);
+});
+
 test("only branch pushes save the Turbo cache", () => {
   for (const jobId of ["web", "vitest"]) {
     const steps = ci.jobs[jobId].steps;
@@ -134,4 +156,26 @@ test("official plugins have a separate read-only job included in the required ga
     JSON.stringify(job),
     /secrets\.|contents:write|upload-artifact|CADENCR_MANAGED_/,
   );
+});
+
+test("Electron exercises both PR platforms and checks the macOS-only process test ran", () => {
+  const job = ci.jobs.electron;
+  assert.deepEqual(job.strategy.matrix.os, ["ubuntu-latest", "macos-latest"]);
+  assert.equal(job["runs-on"], "${{ matrix.os }}");
+  assert.equal(job.strategy["fail-fast"], false);
+  assert.equal(job.if, undefined);
+  const mac = job.steps.find((step) => step.if === "runner.os == 'macOS'");
+  assert.match(mac.run, /--lib shared::process_table::tests/);
+  assert.match(
+    mac.run,
+    /grep -F 'a_failed_group_listing_is_an_error_not_an_empty_group \.\.\. ok'/,
+  );
+  const run = job.steps.find((step) => step.run?.includes("pnpm qa:electron"));
+  assert.match(run.run, /xvfb-run .*dbus-run-session -- pnpm qa:electron/);
+  assert.match(run.run, /else\s+pnpm qa:electron/);
+  assert.ok(run["timeout-minutes"] > 0);
+  assert.ok(!job["continue-on-error"] && !run["continue-on-error"]);
+  const upload = job.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
+  assert.equal(upload.if, "failure()");
+  assert.doesNotMatch(upload.with.path, /state\.json|\.db|\.env|\.log|\*\*/);
 });

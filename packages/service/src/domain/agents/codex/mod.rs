@@ -3,6 +3,7 @@ mod async_questions;
 mod branching;
 mod command_decisions;
 mod commands;
+mod config_fingerprint;
 mod event_command_actions;
 mod event_command_execution;
 mod event_inputs;
@@ -41,6 +42,7 @@ mod live_catalog;
 mod mcp;
 mod mcp_status;
 mod model;
+mod naming;
 mod native_config;
 mod permission_details;
 mod permission_options;
@@ -56,10 +58,12 @@ pub(crate) mod relocation;
 mod responses;
 mod revision_cache;
 pub mod routes;
-mod runtime_error;
+pub(crate) mod runtime_error;
+mod runtime_start;
 mod server_request_method;
 mod session;
 mod session_permissions;
+mod spawn_options;
 mod thread_params;
 mod timeouts;
 mod trusted_mcp;
@@ -73,15 +77,13 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use codex_app_server_sdk_rs::{CodexAppServerClient, CodexModel};
+use codex_app_server_sdk_rs::CodexModel;
 use serde_json::Value;
 
 use self::live_catalog::live_catalog;
-use self::mcp::mcp_server_names;
-use self::mcp_status::mcp_server_statuses;
 pub(crate) use self::model::{canonical_access_mode_wire, configured_access_mode};
 pub(crate) use self::raw_tool_names::function_tool_name;
-use self::session::CodexSession;
+use self::runtime_start::ThreadStart;
 use super::adapter::{
     static_config_paths, AgentRuntimeAdapter, AgentRuntimeSession, ResolvedRuntimeProfile,
     RuntimeAccessMode, RuntimeCompactionStrategy, RuntimeConfigOverrides, RuntimeEffectiveConfig,
@@ -130,6 +132,7 @@ fn access_mode_catalog() -> Vec<super::runtime::ProviderModeCatalogEntry> {
         super::runtime::ProviderModeCatalogEntry {
             id: "default".to_string(),
             label: "Default".to_string(),
+            accent: None,
             description: Some(
                 "Runs in the workspace-write sandbox. Codex asks you to review command, network, or file access when approval is needed."
                     .to_string(),
@@ -138,6 +141,7 @@ fn access_mode_catalog() -> Vec<super::runtime::ProviderModeCatalogEntry> {
         super::runtime::ProviderModeCatalogEntry {
             id: "fullAccess".to_string(),
             label: "Full Access".to_string(),
+            accent: None,
             description: Some(
                 "Disables sandboxing and approval prompts. Codex can run commands and access files or network without asking first."
                     .to_string(),
@@ -146,6 +150,7 @@ fn access_mode_catalog() -> Vec<super::runtime::ProviderModeCatalogEntry> {
         super::runtime::ProviderModeCatalogEntry {
             id: "autoReview".to_string(),
             label: "Auto Review".to_string(),
+            accent: None,
             description: Some(
                 "Keeps the workspace-write sandbox, but lets Codex automatically review approval requests instead of routing each one to you."
                     .to_string(),
@@ -193,7 +198,7 @@ include!("adapter_impl.rs");
 
 #[cfg(test)]
 mod tests {
-    use super::{catalog_from_models, model_entry, profile_runtime, CodexAdapter};
+    use super::{catalog_from_models, model_entry, CodexAdapter};
     use crate::domain::agents::adapter::{AgentRuntimeAdapter, RuntimeUserShellStrategy};
     use codex_app_server_sdk_rs::{CodexModel, CodexServiceTier};
     use serde_json::Value;
@@ -305,7 +310,7 @@ mod tests {
     #[test]
     fn advertises_prompt_receipts_for_steering_messages() {
         let adapter = CodexAdapter;
-        assert!(adapter.supports_prompt_receipts());
+        assert!(adapter.provider_capabilities().receipts.supported());
     }
 
     #[test]
@@ -325,20 +330,6 @@ mod tests {
             adapter.canonicalize_model_id("gpt-5.6-sol", &catalog.models),
             "gpt-5.6-sol"
         );
-    }
-
-    #[test]
-    fn enables_request_user_input_in_default_mode() {
-        let options = profile_runtime::app_server_spawn_options(None, Vec::new(), None);
-        assert!(options
-            .enable_features
-            .contains(&"default_mode_request_user_input".to_string()));
-    }
-
-    #[test]
-    fn leaves_live_request_timeout_to_sdk_default() {
-        let options = profile_runtime::app_server_spawn_options(None, Vec::new(), None);
-        assert!(options.request_timeout.is_none());
     }
 
     #[test]

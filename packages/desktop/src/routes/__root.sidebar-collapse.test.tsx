@@ -46,15 +46,19 @@ vi.mock("@tanstack/react-router", () => ({
   useRouterState: (options?: {
     select?: (state: {
       location: { pathname: string; search?: Record<string, unknown> };
+      matches: { pathname: string }[];
     }) => unknown;
   }) => {
-    const state = { location: { pathname: "/" } };
+    const state = { location: { pathname: "/" }, matches: [{ pathname: "/" }] };
     return options?.select ? options.select(state) : state;
   },
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
 
 vi.mock("@tanstack/react-hotkeys", () => ({ useHotkeys: vi.fn() }));
+// Launch dialogs read the calendar and localStorage and need the language
+// provider; the layout under test does not depend on them.
+vi.mock("@/components/LaunchDialogs", () => ({ LaunchDialogs: () => null }));
 
 vi.mock("@/hooks/useSetting", () => ({
   useSetting: (key: string) => {
@@ -89,18 +93,9 @@ vi.mock("@/components/Sidebar", () => ({
 vi.mock("@/components/CommandPalette", () => ({ CommandPalette: () => null }));
 
 import { Route } from "./__root";
-import { cleanup } from "@testing-library/react";
-import { installSessionIntegration } from "@/lib/session-integration";
+import { setupRootLayout } from "@/test/root-layout";
 
-// These fixtures mount the route without main.tsx's application composition.
-let disposeSessionIntegration: () => void;
-beforeEach(() => {
-  disposeSessionIntegration = installSessionIntegration();
-});
-afterEach(() => {
-  cleanup();
-  disposeSessionIntegration();
-});
+beforeEach(setupRootLayout);
 
 const GROUP_WIDTH = 800;
 const GROUP_HEIGHT = 600;

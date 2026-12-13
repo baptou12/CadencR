@@ -10,6 +10,13 @@ use super::store::{self, QueuedPrompt};
 use super::{acceptance, delivery};
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct EnqueuePromptRequest {
+    pub content: String,
+    /// Stable across retries of one user intent. Omit for a new legacy request.
+    pub message_uuid: Option<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct QueuePromptRequest {
     pub content: String,
 }
@@ -31,14 +38,20 @@ pub async fn list_session_prompt_queue(
 
 #[utoipa::path(post, path = "/api/sessions/{session_id}/prompt-queue",
     params(("session_id" = i64, Path,)),
-    request_body = QueuePromptRequest,
+    request_body = EnqueuePromptRequest,
     responses((status = 200, body = QueuedPrompt)))]
 pub async fn enqueue_session_prompt(
     State(state): State<AppState>,
     Path(session_id): Path<i64>,
-    Json(body): Json<QueuePromptRequest>,
+    Json(body): Json<EnqueuePromptRequest>,
 ) -> Result<Json<QueuedPrompt>, AppError> {
-    let prompt = acceptance::enqueue(&state, session_id, &body.content).await?;
+    let prompt = acceptance::enqueue(
+        &state,
+        session_id,
+        &body.content,
+        body.message_uuid.as_deref(),
+    )
+    .await?;
     Ok(Json(prompt))
 }
 
@@ -51,7 +64,7 @@ pub async fn update_session_queued_prompt(
     Path((session_id, id)): Path<(i64, i64)>,
     Json(body): Json<QueuePromptRequest>,
 ) -> Result<Json<QueuedPrompt>, AppError> {
-    let prompt = store::update_content(
+    let row = store::update_content(
         &state.write_pool,
         session_id,
         id,
@@ -59,6 +72,16 @@ pub async fn update_session_queued_prompt(
     )
     .await?;
     super::notify_changed(&state, session_id);
+    // An agent message waits only for the session to be free, and an edit
+    // can make a failed one pending again.
+    if row.origin_kind == store::QueueOrigin::Session {
+        super::sweep::wake();
+    }
+    // Listed, it carries its sender's conversation; a row delivered since
+    // the edit is no longer listed and answers as edited.
+    let prompt = store::get_open(&state.read_pool, session_id, row.id)
+        .await?
+        .unwrap_or_else(|| row.into());
     Ok(Json(prompt))
 }
 

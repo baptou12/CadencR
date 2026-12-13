@@ -8,6 +8,7 @@
  * one is left out, so it can never take a key Cadencr uses.
  */
 import type { TabShortcut } from "@/api/generated";
+import { translateUi, type UiTranslator } from "@/lib/i18n/ui";
 import { findOverride, type ShortcutOverride } from "@/lib/shortcuts/overrides";
 import { SHORTCUTS, type ShortcutKey, type ShortcutScopeId } from "@/lib/shortcuts/registry";
 import type { PluginTabShortcutBinding } from "@/shared/plugin-tab-host";
@@ -22,6 +23,7 @@ const SCOPES_OVER_A_TAB: ReadonlySet<ShortcutScopeId> = new Set([
 const MENU_SHORTCUTS: ReadonlySet<string> = new Set(["quit"]);
 /** One of these must be held; a bare key belongs to whatever the tab is typing into. */
 const COMMAND_MODIFIERS: ReadonlySet<string> = new Set(["mod", "ctrl", "alt"]);
+const EDITOR_HOST_SHORTCUTS = new Set(["editor-fuzzy", "editor-toggle-sidebar"]);
 
 /** A Cadencr shortcut a focused tab gives way to. */
 export interface AppShortcutBinding extends PluginTabShortcutBinding {
@@ -39,10 +41,17 @@ function isCommandChord(keys: readonly ShortcutKey[]): boolean {
  */
 export function appShortcutBindings(
   overrides: Readonly<Record<string, ShortcutOverride>>,
+  surface: "tab" | "editor" = "tab",
+  t: UiTranslator = translateUi,
 ): AppShortcutBinding[] {
   const bindings: AppShortcutBinding[] = [];
   for (const shortcut of SHORTCUTS) {
-    if (!SCOPES_OVER_A_TAB.has(shortcut.scope) || MENU_SHORTCUTS.has(shortcut.id)) continue;
+    const editorOnly = EDITOR_HOST_SHORTCUTS.has(shortcut.id);
+    if (
+      (!SCOPES_OVER_A_TAB.has(shortcut.scope) && !(surface === "editor" && editorOnly)) ||
+      MENU_SHORTCUTS.has(shortcut.id)
+    )
+      continue;
     const bound: ShortcutOverride = findOverride(overrides, shortcut.id) ?? shortcut;
     const combos = [bound.keys, bound.altKeys].filter(
       (keys): keys is ShortcutKey[] =>
@@ -52,8 +61,9 @@ export function appShortcutBindings(
     if (!keys) continue;
     bindings.push({
       id: shortcut.id,
-      description: shortcut.description,
+      description: shortcut.describe(t),
       keys,
+      ...(editorOnly ? { surface: "editor" as const } : {}),
       ...(altKeys ? { altKeys } : {}),
     });
   }

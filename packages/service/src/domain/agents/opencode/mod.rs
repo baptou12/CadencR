@@ -11,6 +11,7 @@ mod tool_names;
 pub mod updates;
 mod worktree_config;
 use async_trait::async_trait;
+use opencode_sdk_rs::OpenCodeGeneration;
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -43,6 +44,11 @@ impl AgentRuntimeAdapter for OpenCodeAdapter {
     }
 
     fn user_shell_strategy(&self) -> RuntimeUserShellStrategy {
+        // 2.x keeps its server private: the native shell route is out of reach,
+        // so Cadencr runs the command and hands the record to the next prompt.
+        if opencode_sdk_rs::cached_generation().is_some_and(OpenCodeGeneration::is_v2) {
+            return RuntimeUserShellStrategy::CadencrManaged;
+        }
         RuntimeUserShellStrategy::ProviderNative
     }
 
@@ -100,16 +106,31 @@ impl AgentRuntimeAdapter for OpenCodeAdapter {
         entry
     }
 
+    /// Status and models need no project agent list (`opencode agent list`).
+    async fn model_snapshot(
+        &self,
+        _read_pool: &sqlx::SqlitePool,
+        _cwd: Option<&std::path::Path>,
+        _profile: Option<&str>,
+    ) -> Result<crate::domain::agents::adapter::CatalogSnapshot, RuntimeError> {
+        Ok(crate::domain::agents::adapter::CatalogSnapshot {
+            entry: self.catalog_entry_live().await,
+            capabilities: Some(self.provider_capabilities()),
+            prompt_capabilities: None,
+        })
+    }
+
     async fn context_window_for_model(&self, model_id: &str) -> Option<u64> {
         super::providers::opencode::context_window_for_model(model_id).await
     }
 
     fn supports_thinking_effort_level(&self, model_id: &str, effort: &str) -> Option<bool> {
+        // 2.x negotiates effort per model over ACP (its `effort` option lists
+        // the model's variants); only the 1.x name table is known up front.
+        if opencode_sdk_rs::cached_generation().is_some_and(OpenCodeGeneration::is_v2) {
+            return None;
+        }
         Some(super::providers::opencode::supports_effort_level_for_model_ref(model_id, effort))
-    }
-
-    fn supports_prompt_receipts(&self) -> bool {
-        true
     }
 
     async fn default_model_id(&self) -> Option<String> {
@@ -177,23 +198,27 @@ impl AgentRuntimeAdapter for OpenCodeAdapter {
         Some(RuntimeCompactionStrategy::LiveRuntime)
     }
 
-    fn supports_permission_mode(
-        &self,
-        mode: &crate::domain::agents::adapter::RuntimePermissionMode,
-    ) -> bool {
-        // OpenCode primary agents are `build` (default/acceptEdits) and `plan`.
-        // Auto / Bypass / DontAsk have no equivalent.
-        use crate::domain::agents::adapter::RuntimePermissionMode;
-        matches!(
-            mode,
-            RuntimePermissionMode::Default
-                | RuntimePermissionMode::AcceptEdits
-                | RuntimePermissionMode::Plan
-                | RuntimePermissionMode::OpenCodeAgent(_)
-        )
+    fn provider_capabilities(&self) -> crate::domain::agents::adapter::RuntimeCapabilities {
+        use crate::domain::agents::adapter::{
+            PermissionModes, PromptReceipts, RuntimeCapabilities,
+        };
+        RuntimeCapabilities {
+            permissions: PermissionModes::Fixed(|mode| {
+                // OpenCode primary agents are `build` (default/acceptEdits) and `plan`.
+                // Auto / Bypass / DontAsk have no equivalent.
+                use crate::domain::agents::adapter::RuntimePermissionMode;
+                matches!(
+                    mode,
+                    RuntimePermissionMode::Default
+                        | RuntimePermissionMode::AcceptEdits
+                        | RuntimePermissionMode::Plan
+                        | RuntimePermissionMode::OpenCodeAgent(_)
+                )
+            }),
+            receipts: PromptReceipts::OnDelivery,
+            ..Default::default()
+        }
     }
-    // Default `default_permission_mode_wire` ("acceptEdits") maps to OpenCode's
-    // `build` agent in the adapter — see `permission_mode_agent` in model.rs.
 
     async fn session_finished(&self, runtime_session_id: &str) -> bool {
         // ACP signals subprocess exit through `AcpEvent::ProcessExited` on
@@ -209,6 +234,13 @@ impl AgentRuntimeAdapter for OpenCodeAdapter {
         config: RuntimeSpawnConfig,
     ) -> Result<Box<dyn AgentRuntimeSession>, RuntimeError> {
         acp::spawn_acp_session(content, config).await
+    }
+
+    async fn prewarm(
+        &self,
+        config: RuntimeSpawnConfig,
+    ) -> Option<Result<Box<dyn AgentRuntimeSession>, RuntimeError>> {
+        acp::prewarm_acp_session(config).await
     }
 }
 
@@ -231,7 +263,7 @@ mod tests {
     fn acp_reuses_non_empty_resume_session_ids() {
         let adapter = OpenCodeAdapter;
         assert!(adapter.is_valid_resume_session_id("ses_stale"));
-        assert!(adapter.supports_prompt_receipts());
+        assert!(adapter.provider_capabilities().receipts.supported());
         assert_eq!(
             adapter.resolve_resume_session_id(Some("  ses_stale  ")),
             Some("ses_stale".to_string())

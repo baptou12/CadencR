@@ -1,14 +1,45 @@
 // @vitest-environment happy-dom
 import { history, undo } from "@codemirror/commands";
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
 import { applyConflictChoice, buildConflictHunks } from "./conflict-resolution-adapter";
 import { conflictResolutionControls } from "./conflict-resolution-extension";
 
 const result = "before\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\nafter\n";
 
 describe("conflictResolutionControls", () => {
+  it("keeps all choices readable in a light editor with dark code blocks", () => {
+    const view = new EditorView({
+      parent: document.body,
+      doc: result,
+      extensions: [
+        conflictResolutionControls({
+          hunks: buildConflictHunks(result),
+          currentLabel: "Current",
+          incomingLabel: "Incoming",
+          onApply: vi.fn(),
+        }),
+      ],
+    });
+    try {
+      view.dom.style.setProperty("--code-bg", "#08090b");
+      view.dom.style.setProperty("--editor-bg", "#f4f5f7");
+      view.dom.style.setProperty("--editor-fg", "#222429");
+      view.dom.style.setProperty("--acc-cyan", "#007f9b");
+      view.dom.style.setProperty("--acc-purple", "#6f42c1");
+      for (const choice of ["current", "incoming", "both"]) {
+        const action = view.dom.querySelector(`[data-choice="${choice}"]`);
+        assert(action);
+        const style = getComputedStyle(action);
+        expect(style.color).toBe("#222429");
+        if (choice === "both") expect(style.backgroundColor).toBe("#f4f5f7");
+      }
+    } finally {
+      view.destroy();
+    }
+  });
+
   it("renders operation-aware actions inside CodeMirror and keeps them one-step undoable", () => {
     const hunks = buildConflictHunks(result);
     let view: EditorView;
@@ -98,4 +129,32 @@ describe("conflictResolutionControls", () => {
     expect(view.dom.querySelector(".cm-conflictActionsReason")?.textContent).toMatch(/ambiguous/);
     view.destroy();
   });
+});
+
+it("reconfigures conflict action labels without touching the document or its undo history", () => {
+  const compartment = new Compartment();
+  const hunks = buildConflictHunks(result);
+  const onApply = vi.fn();
+  const currentControls = (currentLabel: string) =>
+    conflictResolutionControls({ hunks, currentLabel, incomingLabel: "Incoming branch", onApply });
+  const view = new EditorView({
+    state: EditorState.create({
+      doc: result,
+      extensions: [history(), compartment.of(currentControls("Current branch"))],
+    }),
+  });
+  try {
+    view.dispatch({ changes: { from: 0, insert: "unsaved\n" } });
+    const edited = view.state.doc;
+    view.dispatch({ effects: compartment.reconfigure(currentControls("Branche actuelle")) });
+    expect(view.state.doc).toBe(edited);
+    const current = view.dom.querySelector("[data-choice=current]");
+    expect(current).toHaveTextContent("Accept Branche actuelle");
+    current?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(onApply).toHaveBeenCalledWith(expect.objectContaining({ from: 15 }), "current");
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe(result);
+  } finally {
+    view.destroy();
+  }
 });

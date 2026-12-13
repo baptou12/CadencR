@@ -15,13 +15,14 @@ pub(super) fn defs() -> Value {
                                     raised card with a rounded top-left corner, \
                                     sharing one continuous header band. `flat` \
                                     sits full-bleed under its own header. \
-                                    Desktop only — narrow windows are always flat.",
+                                    Only desktop uses the rail. `terminal` adds a \
+                                    monospace UI, compact frames and a block caret.",
                 },
                 "tabs": {
                     "enum": names(ThemeTabs::ALL),
                     "default": "underline",
                     "description": "How the active pane tab is drawn: a hairline \
-                                    indicator, or a raised pill in a recessed track.",
+                                    indicator, a raised pill or an inverse block.",
                 },
                 "texture": { "$ref": "#/$defs/texture" },
             },
@@ -58,6 +59,21 @@ fn texture() -> Value {
                      each one is a full-screen layer the compositor repaints.",
                 ),
             },
+            "motion": {
+                "oneOf": [{ "enum": names(ThemeMotion::ALL) }, { "type": "null" }],
+                "description": "Optional animation mode shared by all halos. `null` is the \
+                                same as omitting it. Without a mode, moving halos drift near \
+                                their authored anchors. `circular` makes them orbit the \
+                                viewport center. `still` holds them in place. `lava` morphs \
+                                them organically. `glow` pulses their opacity.",
+            },
+            "drift": {
+                "type": ["number", "null"],
+                "minimum": HALO_DRIFT.0,
+                "maximum": HALO_DRIFT.1,
+                "description": "Duration in seconds shared by all halos. Zero keeps them \
+                                still. If omitted, older themes keep their per-halo durations.",
+            },
             "image": {
                 "oneOf": [{ "$ref": "#/$defs/image" }, { "type": "null" }],
             },
@@ -71,6 +87,15 @@ fn texture() -> Value {
                                 background so the UI above it stays legible. \
                                 Worth turning on for anything lively.",
             },
+            "intensity": {
+                "type": "number",
+                "default": 1.0,
+                "minimum": INTENSITY.0,
+                "maximum": INTENSITY.1,
+                "description": "Multiplier applied to every halo's opacity. \
+                                1.0 keeps the authored opacity; 0.0 hides all \
+                                halos; 2.0 doubles them.",
+            },
         },
         "additionalProperties": false,
     })
@@ -79,7 +104,7 @@ fn texture() -> Value {
 fn halo() -> Value {
     json!({
         "type": "object",
-        "required": ["color", "size", "x", "y", "blur", "opacity", "drift"],
+        "required": ["color", "size", "x", "y", "blur", "opacity"],
         "properties": {
             "color": { "type": "string", "description": COLOR },
             "size": number(HALO_SIZE, "Diameter, in `vw`."),
@@ -89,8 +114,14 @@ fn halo() -> Value {
             "blur": number(HALO_BLUR, "Blur radius, in px. Large is the point — \
                                        a halo should read as a field, not a circle."),
             "opacity": number(OPACITY, "0–1."),
-            "drift": number(HALO_DRIFT, "Seconds for one drift cycle. `0` holds \
-                                         the halo still."),
+            "drift": {
+                "type": ["number", "null"],
+                "minimum": HALO_DRIFT.0,
+                "maximum": HALO_DRIFT.1,
+                "deprecated": true,
+                "description": "Legacy per-halo duration, used only when \
+                                `chrome.texture.drift` is omitted.",
+            },
         },
         "additionalProperties": false,
     })

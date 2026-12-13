@@ -9,17 +9,18 @@ use sqlx::SqlitePool;
 use std::path::Path;
 use std::time::Duration;
 
-use super::adapter::AgentRuntimeAdapter;
+use super::adapter::{AgentRuntimeAdapter, RuntimeError};
 use super::runtime::{
-    AgentCatalogResponse, ModelCatalogEntry, ProviderCatalogResponseEntry, ProviderStatus,
+    AgentCatalogResponse, ModelCatalogEntry, ProviderCatalogEntry, ProviderCatalogResponseEntry,
+    ProviderStatus,
 };
 
 const LEGACY_OWNERSHIP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use model_validation::{
     canonical_provider_or_error, model_supports_thinking_level, provider_alias_metadata,
-    provider_aliases, provider_model_catalog_entry, resolve_model_or_error_for_profile,
-    valid_provider_ids, validate_thinking_level_or_error,
+    provider_model_catalog_entry, resolve_model_or_error_for_profile, valid_provider_ids,
+    validate_thinking_level_or_error,
 };
 pub(crate) use registry::{builtin_provider_identifiers, provider_identifier_key};
 pub use registry::{
@@ -175,50 +176,60 @@ async fn provider_catalog_entries_with_origin_live_for_cwd(
         let selected_profile = profile.filter(|_| {
             profile_provider.is_some_and(|provider_id| provider_id == adapter.catalog_entry().id)
         });
-        let provider = provider_catalog_entry_live_for_settings(
-            read_pool,
-            cwd,
-            selected_profile,
-            adapter.as_adapter(),
-        )
-        .await;
-        let profile_capability = match adapter.profile_catalog(cwd).await {
-            Ok(catalog) => catalog.map(|catalog| super::runtime::ProviderProfileCapability {
-                active_profile: catalog.active_profile,
-                default_profile: catalog.default_profile,
-                supports_config_inheritance: adapter.supports_profile_config_inheritance(),
-            }),
+        let snapshot = adapter.catalog_snapshot(read_pool, cwd, selected_profile).await;
+        let (provider, steering_acknowledged, prompt_capabilities) = match snapshot {
+            Ok(snapshot) => (
+                complete_live_entry(read_pool, adapter.as_adapter(), snapshot.entry).await,
+                snapshot.capabilities.is_some_and(|caps| caps.receipts.supported()),
+                snapshot.prompt_capabilities,
+            ),
             Err(error) => {
-                tracing::warn!(
-                    provider = %provider.id,
-                    %error,
-                    "failed to load provider profile metadata"
-                );
-                None
+                let entry = adapter.catalog_entry();
+                (ProviderCatalogEntry::unavailable(entry.id, entry.label, error.to_string()), false, None)
             }
         };
+        let profile_capability = adapter.default_profile_id().and_then(|default| {
+            match adapter.active_profile_id() {
+                Ok(active) => Some(super::runtime::ProviderProfileCapability {
+                    active_profile: active.unwrap_or_else(|| default.to_string()),
+                    default_profile: default.to_string(),
+                    supports_config_inheritance: adapter.supports_profile_config_inheritance(),
+                }),
+                Err(error) => {
+                    tracing::warn!(provider = %provider.id, %error, "failed to load active provider profile");
+                    None
+                }
+            }
+        });
         ProviderCatalogResponseEntry {
             provider,
             origin: registered.origin(),
             profile_capability,
-            steering_acknowledged: adapter.supports_prompt_receipts(),
+            steering_acknowledged,
             compact_action: adapter.compaction_strategy().is_some(),
             resume_command: adapter.resume_command(),
-            prompt_capabilities: adapter.prompt_capabilities(),
+            prompt_capabilities,
         }
     }))
     .await
 }
 
-pub(super) async fn provider_catalog_entry_live_for_settings(
+/// The live entry for callers that read only its status and models.
+pub(super) async fn provider_catalog_entry_live_for_models(
     read_pool: &SqlitePool,
     cwd: Option<&Path>,
     profile: Option<&str>,
     adapter: &dyn AgentRuntimeAdapter,
-) -> super::runtime::ProviderCatalogEntry {
-    let mut entry = adapter
-        .catalog_entry_live_for_settings(read_pool, cwd, profile)
-        .await;
+) -> Result<ProviderCatalogEntry, RuntimeError> {
+    let entry = adapter.model_snapshot(read_pool, cwd, profile).await?.entry;
+    Ok(complete_live_entry(read_pool, adapter, entry).await)
+}
+
+pub(crate) async fn complete_live_entry(
+    read_pool: &SqlitePool,
+    adapter: &dyn AgentRuntimeAdapter,
+    mut entry: ProviderCatalogEntry,
+) -> ProviderCatalogEntry {
     let extra = adapter.extra_models(read_pool).await;
     if !extra.is_empty() {
         entry.models = merge_extra_models(entry.models, extra);
@@ -245,44 +256,53 @@ fn enforce_available_catalog_invariant(entry: &mut super::runtime::ProviderCatal
     );
 }
 
-pub async fn provider_default_model(read_pool: &SqlitePool, provider_id: &str) -> Option<String> {
+pub async fn provider_default_model(
+    read_pool: &SqlitePool,
+    provider_id: &str,
+) -> Result<Option<String>, crate::error::AppError> {
     if let Some(adapter) = runtime_adapter(provider_id) {
         return adapter.default_model_id_for_settings(read_pool).await;
     }
 
-    None
+    Ok(None)
 }
 
-/// Resolves the catalog entry of the model to use for `provider_id`. Prefers
-/// `requested_model` when it belongs to that provider's catalog; falls back to
-/// the provider's default (e.g. when the requested model is absent, belongs to
-/// a different provider's catalog, or was never set). Returning the entry lets
-/// a caller read the model's capabilities, such as its thinking levels,
-/// without probing the catalog a second time.
-///
-/// Both branches read the same `cwd`/`profile`-scoped catalog, so the fallback
-/// can never come from a different scope than the one the request was
-/// validated against.
+/// Resolve the requested model or its default from the same snapshot as the controls.
+pub(crate) fn requested_or_default(
+    adapter: &dyn AgentRuntimeAdapter,
+    catalog: &ProviderCatalogEntry,
+    requested: Option<&str>,
+) -> Option<ModelCatalogEntry> {
+    if let Some(model) = requested {
+        if let Some(entry) = model_validation::model_from_catalog(adapter, catalog, Some(model)) {
+            return Some(entry);
+        }
+        tracing::info!(requested_model = %model, provider_id = %catalog.id,
+            "requested model does not belong to the provider; falling back to provider default");
+    }
+    model_validation::model_from_catalog(adapter, catalog, None)
+}
+
+/// Resolve a model and its fallback from a single profile-scoped catalog.
 pub async fn resolve_requested_model_entry_or_provider_default(
     read_pool: &SqlitePool,
     cwd: Option<&Path>,
     provider_id: &str,
     requested_model: Option<&str>,
     profile: Option<&str>,
-) -> Option<ModelCatalogEntry> {
-    if let Some(model) = requested_model {
-        if let Some(entry) =
-            provider_model_catalog_entry(read_pool, cwd, provider_id, Some(model), profile).await
-        {
-            return Some(entry);
-        }
-        tracing::info!(
-            requested_model = %model,
-            provider_id = %provider_id,
-            "requested model does not belong to the provider; falling back to provider default"
-        );
-    }
-    provider_model_catalog_entry(read_pool, cwd, provider_id, None, profile).await
+) -> Result<Option<ModelCatalogEntry>, crate::error::AppError> {
+    let Some(adapter) = runtime_adapter(provider_id) else {
+        return Ok(None);
+    };
+    let catalog =
+        provider_catalog_entry_live_for_models(read_pool, cwd, profile, adapter.as_adapter())
+            .await
+            .map_err(|error| error.into_profile_error())?;
+    Ok(requested_or_default(
+        adapter.as_adapter(),
+        &catalog,
+        requested_model,
+    ))
 }
 
 pub fn spawn_runtime_startup_warmups() {

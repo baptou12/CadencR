@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use portable_pty::CommandBuilder;
 use sqlx::SqlitePool;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::domain::terminal::cwd::resolve_cwd;
 use crate::domain::terminal::service::{PtyKind, PtyManager};
@@ -13,6 +13,7 @@ use crate::error::AppError;
 #[cfg(test)]
 use nvim_rs::rpc::handler::Dummy;
 
+use super::migration::{current_backend, NEOVIM_PLUGIN_EDITOR_ID};
 use super::protocol::NeovimStartResponse;
 
 mod file;
@@ -39,7 +40,8 @@ pub struct NeovimManager {
     processes: Arc<Mutex<HashMap<i64, NeovimHandle>>>,
     /// Serializes the spawn sequence across features so Cadencr never triggers
     /// two simultaneous first-time plugin installs into the same shared
-    /// plugin directory.
+    /// plugin directory. Also keeps the migration check and settings write
+    /// ordered against startup.
     spawn_lock: Arc<Mutex<()>>,
     pty_manager: PtyManager,
     /// Resolves each feature's worktree path before spawning, so plugins that
@@ -73,12 +75,19 @@ impl NeovimManager {
             return Ok(());
         }
 
-        let _spawn_guard = self.spawn_lock.lock().await;
+        let _spawn_guard = self.lock_startup().await;
 
         // Re-check under the lock: another task may have spawned this feature
         // while we waited.
         if self.is_running(feature_id).await {
             return Ok(());
+        }
+        if current_backend()?.as_deref() == Some(NEOVIM_PLUGIN_EDITOR_ID) {
+            return Err(AppError::coded(
+                axum::http::StatusCode::CONFLICT,
+                "NEOVIM_EDITOR_MIGRATED",
+                "select Full Neovim in editor settings to start a built-in Neovim session",
+            ));
         }
 
         let socket_dir = tempfile::tempdir().map_err(|e| AppError::NeovimSpawnError {
@@ -106,14 +115,31 @@ impl NeovimManager {
 
         let project_id = project_id_for_feature(&self.read_pool, feature_id).await?;
         let cwd = resolve_cwd(&self.read_pool, feature_id, project_id).await?;
-        let (pty_id, pty_handle) = self
-            .pty_manager
-            .create_pty_with_command(feature_id, cmd, &cwd, 120, 40, PtyKind::Neovim)
-            .map_err(|e| AppError::NeovimSpawnError {
-                detail: e.to_string(),
-            })?;
+        let pty_manager = self.pty_manager.clone();
+        let spawn_cwd = cwd.clone();
+        // The kill-on-drop guard is armed inside the blocking task: if this
+        // future is dropped while the spawn runs, Tokio drops the task's
+        // output when it lands, and the guard kills the orphaned Neovim.
+        let (pty_id, pty_handle, mut startup) = tokio::task::spawn_blocking(move || {
+            let (pty_id, handle) = pty_manager.create_pty_with_command(
+                feature_id,
+                cmd,
+                &spawn_cwd,
+                120,
+                40,
+                PtyKind::Neovim,
+            )?;
+            let startup = StartupPty::new(pty_manager, pty_id.clone());
+            anyhow::Ok((pty_id, handle, startup))
+        })
+        .await
+        .map_err(|e| AppError::NeovimSpawnError {
+            detail: format!("neovim spawn task failed: {e}"),
+        })?
+        .map_err(|e| AppError::NeovimSpawnError {
+            detail: e.to_string(),
+        })?;
 
-        let mut startup = StartupPty::new(self.pty_manager.clone(), pty_id.clone());
         let mut alive = pty_handle.alive.subscribe();
         wait_for_socket(&control_socket, &mut alive).await?;
 
@@ -169,6 +195,18 @@ impl NeovimManager {
 
     pub(crate) async fn is_running(&self, feature_id: i64) -> bool {
         self.processes.lock().await.contains_key(&feature_id)
+    }
+
+    pub(super) async fn lock_startup(&self) -> OwnedMutexGuard<()> {
+        self.spawn_lock.clone().lock_owned().await
+    }
+
+    /// Feature ids with a Neovim process registered right now, sorted. The
+    /// plugin-migration guard refuses to switch editors while this is non-empty.
+    pub(crate) async fn running_features(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self.processes.lock().await.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// PTY id backing this feature's Neovim, so the WS layer can attach to the
@@ -412,6 +450,20 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(manager.pty_id(1).await.as_deref(), Some(first.as_str()));
         }
+    }
+
+    #[tokio::test]
+    async fn running_features_lists_started_sessions_until_stopped() {
+        if !nvim_available_test().await {
+            eprintln!("SKIP: nvim binary not found in test environment");
+            return;
+        }
+        let manager = test_manager().await;
+        assert!(manager.running_features().await.is_empty());
+        manager.ensure_started(14).await.unwrap();
+        assert_eq!(manager.running_features().await, vec![14]);
+        manager.stop(14).await.unwrap();
+        assert!(manager.running_features().await.is_empty());
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import { format } from "date-fns";
+import { uiI18n, useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 import {
   ArrowUpCircle,
   Ban,
@@ -8,41 +8,66 @@ import {
   RotateCw,
   ShieldAlert,
 } from "lucide-react";
-import type { MarketplaceListing } from "@/lib/marketplace-listings";
+import { displayVersion, type MarketplaceListing } from "@/lib/marketplace-listings";
+import { versionMedia } from "@/lib/marketplace-media";
 import { Badge } from "@/components/ui/badge";
 import { ProviderIconGraphic, useProviderMetadata } from "@/lib/provider-icons";
 import { cn } from "@/lib/utils";
 import { KINDS, type MarketplaceKind } from "./kinds";
+import { ListingIcon } from "./ListingImages";
+
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
 
 export function formatDay(iso?: string | null): string | null {
   if (!iso) return null;
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : format(date, "MMM d, yyyy");
+  if (Number.isNaN(date.getTime())) return iso;
+  const language = uiI18n.language;
+  let formatter = dayFormats.get(language);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(language, {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    });
+    dayFormats.set(language, formatter);
+  }
+  return formatter.format(date);
 }
 
 /** Description with the one honest fallback, shared by every surface. */
-export function describe(listing: MarketplaceListing): string {
-  return listing.description || "No description in the catalog.";
+export function describe(listing: MarketplaceListing, t: UiTranslator): string {
+  return (
+    listing.description ||
+    t("marketplace.pluginBits.noDescription", "No description in the catalog.")
+  );
 }
 
-export function byline(listing: MarketplaceListing): string {
-  return listing.publisher ? `by ${listing.publisher}` : listing.id;
+export function byline(listing: MarketplaceListing, t: UiTranslator): string {
+  return listing.publisher
+    ? t("marketplace.pluginBits.byPublisher", "by {{publisher}}", { publisher: listing.publisher })
+    : listing.id;
 }
 
 function KindChip({ kind }: { kind: MarketplaceKind }): React.JSX.Element {
+  const { t } = useUiTranslation();
   const meta = KINDS[kind];
   const Icon = meta.icon;
   return (
     <span className={cn("mp-kind-chip", meta.tone)}>
       <Icon aria-hidden="true" className="size-3" />
-      {meta.label}
+      {meta.label(t)}
     </span>
   );
 }
 
 export function KindChips({ kinds }: { kinds: readonly MarketplaceKind[] }): React.JSX.Element {
+  const { t } = useUiTranslation();
   return (
-    <span className="flex flex-wrap items-center gap-1" aria-label="Adds">
+    <span
+      className="flex flex-wrap items-center gap-1"
+      aria-label={t("marketplace.pluginBits.adds", "Adds")}
+    >
       {kinds.map((kind) => (
         <KindChip key={kind} kind={kind} />
       ))}
@@ -57,9 +82,11 @@ export function initials(name: string): string {
 }
 
 /**
- * The plugin's identity mark: its own package icon once Cadencr has it (an
- * installed provider, resolved like every other provider icon), else a
- * monogram in the kind's tone. Catalog entries serve no icon before install.
+ * The plugin's identity mark: the icon its signed listing media carries for
+ * the version it stands for, else its own package icon once Cadencr has it
+ * (an installed provider, resolved like every other provider icon), else a
+ * monogram in the kind's tone. The fallback stays underneath the media icon,
+ * hidden once that loads (a transparent icon never shows it).
  */
 export function PluginMark({
   listing,
@@ -70,17 +97,21 @@ export function PluginMark({
 }): React.JSX.Element {
   const installedProvider = listing.kind === "provider" && !!listing.installed;
   const metadata = useProviderMetadata(installedProvider ? listing.id : null);
+  const media = versionMedia(listing.versions, displayVersion(listing));
   return (
     <span
       aria-hidden="true"
       className={cn("mp-mark", KINDS[listing.kind].tone)}
       style={{ width: size, height: size, fontSize: Math.round(size * 0.36) }}
     >
-      {installedProvider && metadata?.iconSrc ? (
-        <ProviderIconGraphic providerId={listing.id} metadata={metadata} alt="" className="" />
-      ) : (
-        initials(listing.name)
-      )}
+      <span className="mp-mark-fallback">
+        {installedProvider && metadata?.iconSrc ? (
+          <ProviderIconGraphic providerId={listing.id} metadata={metadata} alt="" className="" />
+        ) : (
+          initials(listing.name)
+        )}
+      </span>
+      {media?.icon && <ListingIcon media={media} />}
     </span>
   );
 }
@@ -99,55 +130,72 @@ interface ListingState {
 }
 
 /** The one state that matters most for a listing, most actionable first. */
-function stateOf(listing: MarketplaceListing): ListingState | null {
+function stateOf(listing: MarketplaceListing, t: UiTranslator): ListingState | null {
   const installed = listing.installed;
   if (installed?.blocked)
-    return { tone: STATE_TONES.error, icon: <Ban aria-hidden="true" />, label: "Blocked" };
+    return {
+      tone: STATE_TONES.error,
+      icon: <Ban aria-hidden="true" />,
+      label: t("marketplace.pluginBits.blocked", "Blocked"),
+    };
   if (installed?.error)
     return {
       tone: STATE_TONES.error,
       icon: <CircleAlert aria-hidden="true" />,
-      label: "Needs attention",
+      label: t("marketplace.pluginBits.needsAttention", "Needs attention"),
     };
   if (listing.pendingVersion && listing.pendingBlocked)
     return {
       tone: STATE_TONES.error,
       icon: <Ban aria-hidden="true" />,
-      label: `Update ${listing.pendingVersion} blocked`,
+      label: t("marketplace.pluginBits.updateBlocked", "Update {{version}} blocked", {
+        version: listing.pendingVersion,
+      }),
     };
   if (listing.pendingVersion)
     return {
       tone: STATE_TONES.restart,
       icon: <ShieldAlert aria-hidden="true" />,
-      label: `Review update ${listing.pendingVersion}`,
+      label: t("marketplace.pluginBits.reviewUpdate", "Review update {{version}}", {
+        version: listing.pendingVersion,
+      }),
     };
   if (installed?.restartRequired)
     return {
       tone: STATE_TONES.restart,
       icon: <RotateCw aria-hidden="true" />,
-      label: "Restart to apply",
+      label: t("marketplace.pluginBits.restartToApply", "Restart to apply"),
     };
   // A plugin whose members are not all in, at one release: the install panel finishes it.
   if (installed?.partial)
     return {
       tone: STATE_TONES.restart,
       icon: <CircleDashed aria-hidden="true" />,
-      label: "Partly installed",
+      label: t("marketplace.pluginBits.partlyInstalled", "Partly installed"),
     };
   if (listing.update)
     return {
       tone: STATE_TONES.primary,
       icon: <ArrowUpCircle aria-hidden="true" />,
-      label: `Update ${listing.update}`,
+      label: t("marketplace.pluginBits.updateVersion", "Update {{version}}", {
+        version: listing.update,
+      }),
     };
   if (installed?.active)
     return {
       tone: STATE_TONES.primary,
       icon: <span className="size-1.5 rounded-full bg-primary" />,
-      label: listing.kind === "theme" ? "In use" : "Active",
+      label:
+        listing.kind === "theme"
+          ? t("marketplace.pluginBits.inUse", "In use")
+          : t("marketplace.pluginBits.active", "Active"),
     };
   if (installed)
-    return { tone: STATE_TONES.muted, icon: <Check aria-hidden="true" />, label: "Installed" };
+    return {
+      tone: STATE_TONES.muted,
+      icon: <Check aria-hidden="true" />,
+      label: t("marketplace.pluginBits.installed", "Installed"),
+    };
   return null;
 }
 
@@ -158,7 +206,8 @@ export function PluginStateBadge({
   listing: MarketplaceListing;
   className?: string;
 }): React.JSX.Element | null {
-  const state = stateOf(listing);
+  const { t } = useUiTranslation();
+  const state = stateOf(listing, t);
   if (!state) return null;
   return (
     <Badge variant="ghost" className={cn("h-5 px-2 text-[11px]", state.tone, className)}>

@@ -8,13 +8,15 @@
  *
  *   - Rejected onSend → typed text restored, user can retry.
  *   - Resolved onSend → input cleared.
- *   - In-flight onSend → send button shows busy state and is disabled.
+ *   - In-flight onSend → send button shows busy state and is disabled, while
+ *     the editor stays typeable (a send can wait for a socket to reopen).
  *
  * Mock setup mirrors the sibling test file.
  */
 import { forwardRef, useImperativeHandle, useRef, useState, type ForwardedRef } from "react";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@/test-utils";
+import type { EnqueueSessionPromptMutationVariables } from "@/api/generated";
 import userEvent from "@testing-library/user-event";
 
 const attachmentMocks = vi.hoisted(() => ({
@@ -31,6 +33,15 @@ const attachmentMocks = vi.hoisted(() => ({
 
 vi.mock("@tanstack/react-hotkeys", () => ({
   useHotkeys: vi.fn(),
+}));
+
+const enqueue = vi.hoisted(() =>
+  vi.fn<(request: EnqueueSessionPromptMutationVariables) => Promise<void>>(),
+);
+vi.mock("@/api/generated", async (original) => ({
+  ...(await original<typeof import("@/api/generated")>()),
+  useEnqueueSessionPrompt: () => ({ mutateAsync: enqueue, isPending: false }),
+  useListSessionPromptQueue: () => ({ data: [] }),
 }));
 
 const draftMocks = vi.hoisted(() => ({ saveDraft: vi.fn() }));
@@ -126,7 +137,8 @@ vi.mock("./prompt-editor/PromptEditor", () => {
         },
         setText: (text: string) => {
           setValue(text);
-          onChange?.(text);
+          // Lexical reports an imperative restore after the send runner settles.
+          queueMicrotask(() => onChange?.(text));
         },
         getText: () => value,
       }),
@@ -179,6 +191,94 @@ describe("AgentPromptBar async onSend", () => {
     vi.useRealTimers();
   });
 
+  it("retries an unconfirmed queue request even after the turn ends, then starts a new intent", async () => {
+    const user = userEvent.setup();
+    const direct = vi.fn();
+    const bar = (status: "agent" | "idle") => (
+      <AgentPromptBar
+        sessionId={42}
+        steeringAcknowledged={false}
+        onSend={direct}
+        onStop={onStop}
+        status={status}
+      />
+    );
+    enqueue
+      .mockReset()
+      .mockRejectedValueOnce(new Error("response lost"))
+      .mockResolvedValue(undefined);
+    const view = render(bar("agent"));
+    const editor = screen.getByRole("textbox");
+    await user.type(editor, "again{Enter}");
+    await waitFor(() => expect(editor).toHaveValue("again"));
+    expect(enqueue).toHaveBeenCalledWith({
+      sessionId: 42,
+      data: { content: "again", message_uuid: expect.stringMatching(/^[0-9a-f-]{36}$/) },
+    });
+    view.rerender(bar("idle"));
+    await user.click(screen.getByLabelText("Send message"));
+    expect(editor).toHaveValue("");
+    expect(direct).not.toHaveBeenCalled();
+    expect(enqueue.mock.calls[1]).toEqual(enqueue.mock.calls[0]);
+    view.rerender(bar("agent"));
+    await user.type(editor, "again{Enter}");
+    expect(enqueue).toHaveBeenCalledTimes(3);
+    expect(enqueue.mock.calls[2][0].data.message_uuid).not.toBe(
+      enqueue.mock.calls[0][0].data.message_uuid,
+    );
+  });
+
+  it("keeps the original identity when a retry is refused after a timeout", async () => {
+    const user = userEvent.setup();
+    enqueue
+      .mockReset()
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 504 } })
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 401 } })
+      .mockResolvedValue(undefined);
+    render(
+      <AgentPromptBar
+        sessionId={44}
+        steeringAcknowledged={false}
+        onSend={vi.fn()}
+        onStop={onStop}
+        status="agent"
+      />,
+    );
+    const editor = screen.getByRole("textbox");
+    await user.type(editor, "retry{Enter}");
+    await user.keyboard("{Enter}");
+    await user.keyboard("{Enter}");
+    expect(enqueue).toHaveBeenCalledTimes(3);
+    expect(enqueue.mock.calls[2]).toEqual(enqueue.mock.calls[0]);
+    expect(editor).toHaveValue("");
+  });
+
+  it("starts a fresh queue intent after a deliberate edit, even for identical text", async () => {
+    const user = userEvent.setup();
+    enqueue
+      .mockReset()
+      .mockRejectedValueOnce(new Error("response lost"))
+      .mockResolvedValue(undefined);
+    render(
+      <AgentPromptBar
+        sessionId={43}
+        steeringAcknowledged={false}
+        onSend={vi.fn()}
+        onStop={onStop}
+        status="agent"
+      />,
+    );
+    const editor = screen.getByRole("textbox");
+    await user.type(editor, "again{Enter}");
+    await waitFor(() => expect(editor).toHaveValue("again"));
+    await user.clear(editor);
+    await user.type(editor, "again{Enter}");
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(enqueue.mock.calls[1][0].data.message_uuid).not.toBe(
+      enqueue.mock.calls[0][0].data.message_uuid,
+    );
+  });
+
   it("restores the draft when async onSend rejects (so the user can retry)", async () => {
     const user = userEvent.setup();
     const failingOnSend = vi.fn().mockRejectedValue(new Error("save failed"));
@@ -224,7 +324,7 @@ describe("AgentPromptBar async onSend", () => {
     const btn = screen.getByLabelText("Send message");
     expect(btn).toHaveAttribute("aria-busy", "true");
     expect(btn).toBeDisabled();
-    expect(screen.getByRole("textbox")).toBeDisabled();
+    expect(screen.getByRole("textbox")).toBeEnabled();
 
     resolveSend();
     await waitFor(() =>
@@ -255,6 +355,62 @@ describe("AgentPromptBar async onSend", () => {
     resolveSend();
     await waitFor(() => expect(draftMocks.saveDraft).toHaveBeenCalledWith(null));
     expect(draftMocks.saveDraft).not.toHaveBeenCalledWith("");
+  });
+
+  it("keeps text typed during an in-flight send as the next draft", async () => {
+    const user = userEvent.setup();
+    let resolveSend: () => void = () => {};
+    const slowOnSend = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+
+    render(<AgentPromptBar onSend={slowOnSend} onStop={onStop} status="idle" />);
+    await user.type(screen.getByRole("textbox"), "first");
+    await user.click(screen.getByLabelText("Send message"));
+    await user.type(screen.getByRole("textbox"), "next idea");
+    // Enter must not send a second prompt while the first one waits.
+    await user.keyboard("{Enter}");
+    expect(slowOnSend).toHaveBeenCalledTimes(1);
+
+    resolveSend();
+    await waitFor(() => expect(draftMocks.saveDraft).toHaveBeenCalledWith("next idea"));
+    expect(draftMocks.saveDraft).not.toHaveBeenCalledWith(null);
+    expect(screen.getByRole("textbox")).toHaveValue("next idea");
+  });
+
+  it("restores a failed send ahead of the text typed while it waited", async () => {
+    const user = userEvent.setup();
+    let rejectSend: (error: Error) => void = () => {};
+    const slowOnSend = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSend = reject;
+        }),
+    );
+
+    render(<AgentPromptBar onSend={slowOnSend} onStop={onStop} status="idle" />);
+    await user.type(screen.getByRole("textbox"), "first");
+    await user.click(screen.getByLabelText("Send message"));
+    await user.type(screen.getByRole("textbox"), "second");
+
+    await act(async () => rejectSend(new Error("socket closed")));
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue("first\n\nsecond"));
+  });
+
+  it("stays typeable but cannot send while the access mode is pending", async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn();
+
+    render(<AgentPromptBar onSend={onSend} onStop={onStop} status="idle" disabled />);
+    await user.type(screen.getByRole("textbox"), "typed early");
+
+    expect(screen.getByRole("textbox")).toHaveValue("typed early");
+    expect(screen.getByLabelText("Send message")).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(onSend).not.toHaveBeenCalled();
   });
 
   it("restores image attachments when async onSend rejects", async () => {

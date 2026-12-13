@@ -48,6 +48,18 @@ pub struct NewProjectBranchPayload {
     pub base: Option<String>,
 }
 
+/// A new worktree chosen for a conversation's first prompt, sent with
+/// `use_worktree`. The service records the choice (`worktree_mode = new`, and
+/// `worktree_base_branch` when one is picked) before provisioning reads it, so
+/// the prompt does not wait on a separate settings write. `base_branch` of
+/// `None` keeps a base stored earlier, else forks from the project's current
+/// HEAD.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NewWorktreePayload {
+    #[serde(default)]
+    pub base_branch: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PromptSendPayload {
     pub session_id: String,
@@ -63,6 +75,8 @@ pub struct PromptSendPayload {
     pub use_worktree: Option<bool>,
     #[serde(default)]
     pub new_project_branch: Option<NewProjectBranchPayload>,
+    #[serde(default)]
+    pub new_worktree: Option<NewWorktreePayload>,
     /// Stable Cadencr-owned identity for this logical user message. The backend
     /// persists it under a per-session unique constraint and echoes it on the
     /// canonical `session.user_message` event.
@@ -70,6 +84,21 @@ pub struct PromptSendPayload {
     pub message_uuid: Option<String>,
     #[serde(default)]
     pub track_prompt_receipt: bool,
+    /// What produced the prompt when the person did not type it; absent for
+    /// a prompt written in the composer. The provider receives the text alike.
+    #[serde(default)]
+    pub source: Option<PromptSource>,
+}
+
+/// What produced a prompt the person did not type. The service records such
+/// a prompt as Cadencr-generated (`agent_message_origins`): the transcript
+/// and the prompt history leave it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSource {
+    /// The state of an interactive `cadencr-ui` widget whose submit button
+    /// the user pressed.
+    UiSubmission,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -95,6 +124,7 @@ pub struct PermissionRespondPayload {
 pub enum GateCloseReason {
     Sleep,
     Escape,
+    Quit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -167,4 +197,37 @@ pub struct FastModeSetPayload {
 pub struct ProfileSetPayload {
     pub session_id: String,
     pub profile: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(extra: serde_json::Value) -> Result<PromptSendPayload, serde_json::Error> {
+        let mut payload = serde_json::json!({ "session_id": "s1", "text": "hi" });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(payload)
+    }
+
+    #[test]
+    fn prompt_source_is_optional_and_closed() {
+        let submitted = prompt(serde_json::json!({ "source": "ui_submission" })).unwrap();
+        assert_eq!(submitted.source, Some(PromptSource::UiSubmission));
+        assert_eq!(prompt(serde_json::json!({})).unwrap().source, None);
+        assert_eq!(
+            prompt(serde_json::json!({ "source": null }))
+                .unwrap()
+                .source,
+            None
+        );
+        let unknown = prompt(serde_json::json!({ "source": "composer" })).unwrap_err();
+        assert!(unknown.to_string().contains("unknown variant"), "{unknown}");
+        assert_eq!(
+            serde_json::to_value(PromptSource::UiSubmission).unwrap(),
+            "ui_submission"
+        );
+    }
 }

@@ -7,25 +7,29 @@ import {
   parseMcpServersPayload,
   parsePermissionPayload,
   parsePromptReceivedPayload,
+  parsePromptSteeringPayload,
   parseCanonicalUserMessagePayload,
   parseTranscriptBlockPayload,
 } from "./ws-envelope-payload";
 import {
   messageDbIdFromBlockId,
   upsertCanonicalUserMessage,
+  orderPendingPrompts,
 } from "./ws-user-message-reconciliation";
 import type { AgentBlockData } from "@/types/agent-block";
 import { buildClearedGatePatch } from "./ws-gate-state";
 import { blocksPatchWithDerived, createStreamingState } from "./ws-message-processing";
 import { normalizeContextWindow } from "@/types/agent";
 import { parseAccessMode } from "@/types/access-mode";
-import { parsePermissionMode, type PermissionMode } from "@/types/permission-mode";
-import { providerAcceptsMode } from "@/lib/provider-modes";
+import { bindWorkspaceModes } from "@/lib/workspace-provider";
 import type { SessionEntry } from "./ws-session-types";
-import { createStreamHealth, updateSession } from "./ws-session-types";
+import { createSessionConfigState, createStreamHealth, updateSession } from "./ws-session-types";
 import { transitionTurn } from "./ws-turn-lifecycle";
 import { upsertPendingPermission } from "@/lib/pending-permission-queue";
-import { appendErrorBlockPatch } from "./ws-session-store-helpers";
+import {
+  appendClientTranscriptErrorPatch,
+  initializedPermissionMode,
+} from "./ws-session-store-helpers";
 import { markPromptDeliveryFailed, markPromptReceived } from "./ws-pending-prompts";
 import type { StoreAccessors } from "./ws-envelope-types";
 
@@ -47,11 +51,7 @@ export function handleTranscriptBlock(
       updateSession(
         ctx.get(),
         sessionId,
-        appendErrorBlockPatch(
-          session,
-          "A transcript line could not be displayed because its live event was malformed. Reconnect to reload the conversation.",
-          { code: "MALFORMED_TRANSCRIPT_BLOCK" },
-        ),
+        appendClientTranscriptErrorPatch(session, "MALFORMED_TRANSCRIPT_BLOCK"),
       ),
     );
     return;
@@ -87,30 +87,10 @@ export function handleGateClosed(ctx: StoreAccessors, sessionId: string, payload
       ...gatePatch,
       lifecycle: transitionTurn(session.lifecycle, {
         type: "turn_ended",
-        reason: p.reason === "sleep" ? "streamClosed" : "denied",
+        reason: p.reason === "escape" ? "denied" : "streamClosed",
       }),
     }),
   );
-}
-
-/**
- * The mode to hold once the backend has picked the session's provider. New
- * entries are seeded with the default provider's mode (Claude's `auto`), which
- * a Codex or installed-provider session can't run; the backend then falls back to its
- * provider default and reports it. Adopt that report only when the local mode
- * doesn't fit the provider — a valid local mode may be a chip change made
- * while `session.init` was in flight, which the init replay still has to send.
- */
-function initializedPermissionMode(
-  session: SessionEntry,
-  provider: string | undefined,
-  reported: string | undefined,
-): PermissionMode | null {
-  const providerId = provider ?? session.currentSelection?.providerId;
-  if (!reported || !providerId || providerAcceptsMode(providerId, session.permissionMode)) {
-    return null;
-  }
-  return parsePermissionMode(reported);
 }
 
 export function handleInitialized(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
@@ -119,26 +99,50 @@ export function handleInitialized(ctx: StoreAccessors, sessionId: string, payloa
   const session = ctx.getSession(sessionId);
   const updates: Partial<SessionEntry> = {
     serverSessionId: p.session_id ?? "",
+    runtimeConfigReady: p.config_ready,
+    ...(p.runtime_session_id ? { runtimeSessionId: p.runtime_session_id } : {}),
     lifecycle: transitionTurn(session.lifecycle, { type: "initialized" }),
     mcpServers: null,
+    mcpServersError: null,
     supportsPromptReceipts: p.supports_prompt_receipts ?? false,
+    ...promptPlacement(session, p.prompt_receipts_at_submission ?? false),
     initRequestId: null,
-    // `session.init` carried the chip's mode, and the init replay resends it.
-    pendingInitPermissionMode: null,
     // A fresh stream: a retry reported on the previous connection (whose
     // recovery or turn end may have been missed) no longer applies.
     streamHealth: createStreamHealth(),
   };
+  if (
+    (p.config_ready && !session.runtimeConfigReady) ||
+    (p.runtime_session_id && p.runtime_session_id !== session.runtimeSessionId)
+  ) {
+    Object.assign(updates, createSessionConfigState());
+  }
   if (p.sessionDbId != null) updates.sessionDbId = p.sessionDbId;
   // Empty models are valid for providers that negotiate models at runtime.
   // Older initialization payloads also omit the model; never retain another
   // provider's model when accepting their authoritative provider.
   if (p.provider) {
     updates.currentSelection = { providerId: p.provider, modelId: p.model ?? "" };
+    if (p.provider !== session.currentSelection?.providerId) {
+      Object.assign(updates, createSessionConfigState());
+    }
   }
+  const providerId = p.provider ?? session.currentSelection?.providerId;
+  const sameBinding =
+    session.serverSessionId === p.session_id &&
+    session.runtimeSessionId === p.runtime_session_id &&
+    session.boundModes?.id === providerId;
+  updates.boundModes = p.config_ready
+    ? sameBinding
+      ? session.boundModes
+      : bindWorkspaceModes(session.worktreePath ?? session.cwd, providerId)
+    : null;
   if (p.profile) updates.currentProfile = p.profile;
   const permissionMode = initializedPermissionMode(session, p.provider, p.permission_mode);
   if (permissionMode) updates.permissionMode = permissionMode;
+  if (p.permission_mode === session.pendingInitPermissionMode) {
+    updates.pendingInitPermissionMode = null;
+  }
   if (p.runtime_overrides) updates.runtimeOverrides = p.runtime_overrides;
   const accessMode = p.access_mode ?? p.codex_permission_mode;
   if (accessMode) {
@@ -162,14 +166,54 @@ export function handleInitialized(ctx: StoreAccessors, sessionId: string, payloa
   ctx.set(updateSession(ctx.get(), sessionId, updates));
 }
 
+function promptPlacement(session: SessionEntry, atSubmission: boolean): Partial<SessionEntry> {
+  if (atSubmission !== session.promptReceiptsAtSubmission) {
+    const ordered = orderPendingPrompts(session.blocks, atSubmission);
+    if (ordered !== session.blocks) {
+      return {
+        promptReceiptsAtSubmission: atSubmission,
+        ...blocksPatchWithDerived(session.streamingState, ordered),
+      };
+    }
+  }
+  return { promptReceiptsAtSubmission: atSubmission };
+}
+
+export function handlePromptSteering(
+  ctx: StoreAccessors,
+  sessionId: string,
+  payload: unknown,
+): void {
+  const parsed = parsePromptSteeringPayload(payload);
+  if (!parsed) return;
+  const session = ctx.getSession(sessionId);
+  const { supported, session_id } = parsed;
+  if (session.sessionDbId == null || String(session.sessionDbId) !== session_id) return;
+  if (
+    session.supportsPromptReceipts === supported &&
+    session.promptReceiptsAtSubmission === supported
+  )
+    return;
+  ctx.set(
+    updateSession(ctx.get(), sessionId, {
+      supportsPromptReceipts: supported,
+      ...promptPlacement(session, supported),
+    }),
+  );
+}
+
 export function handleMcpServers(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
   const p = parseMcpServersPayload(payload);
   if (!p) return;
-  const current = ctx.getSession(sessionId).mcpServers;
-  if (mcpServersEqual(current, p.mcpServers)) return;
+  const session = ctx.getSession(sessionId);
+  if (session.sessionDbId == null || String(session.sessionDbId) !== p.sessionId) return;
+  if (session.mcpServersError === p.error && mcpServersEqual(session.mcpServers, p.mcpServers)) {
+    return;
+  }
   ctx.set(
     updateSession(ctx.get(), sessionId, {
       mcpServers: p.mcpServers,
+      mcpServersError: p.error,
     }),
   );
 }
@@ -216,7 +260,14 @@ export function handlePermissionRequest(
     );
   } else if (p.tool_name === "AskUserQuestion") {
     const toolInput = p.tool_input ?? {};
-    const questions: AgentQuestion[] = parseAskUserQuestions(toolInput);
+    // A reconnect re-sends the waiting question under the same request id: keep
+    // the stored list so its identity (which names the request for the phone
+    // "Later" state) holds and a question put off stays put off.
+    const resent =
+      session?.pendingQuestions?.length && session.pendingRequestId === p.request_id
+        ? session.pendingQuestions
+        : null;
+    const questions: AgentQuestion[] = resent ?? parseAskUserQuestions(toolInput);
     ctx.set(
       updateSession(ctx.get(), sessionId, {
         pendingRequestId: p.request_id,
@@ -271,17 +322,13 @@ export function handleCanonicalUserMessage(
       updateSession(
         ctx.get(),
         sessionId,
-        appendErrorBlockPatch(
-          session,
-          "A persisted user message could not be displayed because its live event was malformed. Reconnect to reload the canonical transcript.",
-          { code: "MALFORMED_USER_MESSAGE" },
-        ),
+        appendClientTranscriptErrorPatch(session, "MALFORMED_USER_MESSAGE"),
       ),
     );
     return;
   }
   const session = ctx.getSession(sessionId);
-  const blocks = upsertCanonicalUserMessage(session.blocks, p);
+  const blocks = upsertCanonicalUserMessage(session.blocks, p, session.promptReceiptsAtSubmission);
   if (blocks !== session.blocks) {
     ctx.set(
       updateSession(ctx.get(), sessionId, blocksPatchWithDerived(session.streamingState, blocks)),
@@ -329,7 +376,9 @@ export function handleCleared(ctx: StoreAccessors, sessionId: string, payload: u
         type: "turn_cleared",
       }),
       streamingState: freshState,
-      historyPrependDisplayOffset: 0,
+      // The rows above stay where they are: `historyPrependDisplayOffset`
+      // keeps counting them, or Virtuoso would read its first index moving
+      // down as rows dropped from the top and shift the view.
       pendingPermission: null,
       pendingPermissionQueue: [],
       pendingRequestId: "",
@@ -337,7 +386,9 @@ export function handleCleared(ctx: StoreAccessors, sessionId: string, payload: u
       pendingPlanApproval: null,
       hasFileChanges: false,
       runtimeSessionId: "",
+      runtimeConfigReady: false,
       mcpServers: null,
+      mcpServersError: null,
     }),
   );
 }

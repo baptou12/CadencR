@@ -81,12 +81,9 @@ async fn validate_profile_state_transition(
     let Some(next_profile) = pins.profile.as_deref() else {
         return Ok(());
     };
-    let row: (Option<String>, Option<String>, Option<String>, String) = sqlx::query_as(
-        "SELECT s.runtime_provider, s.profile, s.runtime_session_id, p.path
-         FROM agent_sessions s
-         JOIN features f ON f.id = s.feature_id
-         JOIN projects p ON p.id = f.project_id
-         WHERE s.id = ?",
+    let row: (Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT runtime_provider, profile, runtime_session_id, feature_id
+         FROM agent_sessions WHERE id = ?",
     )
     .bind(session_id)
     .fetch_one(&state.read_pool)
@@ -99,23 +96,22 @@ async fn validate_profile_state_transition(
         .ok_or_else(|| AppError::BadRequest("profile pin requires a resolved provider".into()))?;
     let adapter = crate::domain::agents::providers::runtime_adapter(&provider)
         .ok_or_else(|| AppError::BadRequest(format!("provider '{provider}' is unavailable")))?;
-    let cwd = std::path::Path::new(&row.3);
+    let path = crate::domain::workflow::worktree::resolve_feature_cwd(&state.read_pool, row.3)
+        .await
+        .map_err(AppError::BadRequest)?;
+    let cwd = std::path::Path::new(&path);
     let previous_selection = match row.1 {
         Some(profile) => Some(profile),
-        None => adapter
-            .profile_catalog(Some(cwd))
-            .await
-            .map_err(|error| AppError::BadRequest(error.to_string()))?
-            .map(|catalog| catalog.default_profile),
+        None => adapter.default_profile_id().map(str::to_string),
     };
     let previous = adapter
         .resolve_profile(previous_selection.as_deref(), cwd)
         .await
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
+        .map_err(|error| error.into_profile_error())?;
     let next = adapter
         .resolve_profile(Some(next_profile), cwd)
         .await
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
+        .map_err(|error| error.into_profile_error())?;
     let previous_state = previous.and_then(|profile| profile.state_identity);
     let next_state = next.and_then(|profile| profile.state_identity);
     if previous_state.is_some() && previous_state != next_state {
@@ -134,7 +130,7 @@ async fn merge_runtime_overrides(
     if pins.model.is_none() && pins.thinking_effort.is_none() {
         return Ok(None);
     }
-    let stored = WsSessionPersistence::try_get_session_row(&state.read_pool, session_id)
+    let stored = WsSessionPersistence::get_session_row(&state.read_pool, session_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("session '{session_id}' not found")))?;
     let mut overrides = runtime_overrides::restore(
@@ -192,7 +188,7 @@ async fn resolve(
         project.as_ref(),
         pins.model.as_deref(),
     )
-    .await
+    .await?
     else {
         // Nothing to validate against and nothing to infer one from. Store the
         // pins as written rather than dropping them silently; the spawn path
@@ -201,31 +197,42 @@ async fn resolve(
         pins.access_mode = trimmed(target.access_mode.as_deref());
         return Ok(pins);
     };
+    let adapter = crate::domain::agents::providers::runtime_adapter(&provider)
+        .ok_or_else(|| AppError::BadRequest(format!("provider '{provider}' is unavailable")))?;
     if profile.is_some() {
         let cwd = project
             .as_ref()
-            .map(|project| std::path::Path::new(&project.path))
+            .map(|project| std::path::Path::new(&project.cwd))
             .ok_or_else(|| {
                 AppError::BadRequest("scheduled profile requires a project path".into())
             })?;
-        let adapter = crate::domain::agents::providers::runtime_adapter(&provider)
-            .ok_or_else(|| AppError::BadRequest(format!("provider '{provider}' is unavailable")))?;
         pins.profile = adapter
             .resolve_profile(profile.as_deref(), cwd)
             .await
-            .map_err(|error| AppError::BadRequest(error.to_string()))?
+            .map_err(|error| error.into_profile_error())?
             .map(|resolved| resolved.identity);
     }
     pins.model = model_for(
         &state.read_pool,
-        project.as_ref().map(|project| project.path.as_str()),
+        project.as_ref().map(|project| project.cwd.as_str()),
         &provider,
         pins.model.as_deref(),
         pins.profile.as_deref(),
     )
     .await?;
-    pins.permission_mode = permission_mode_for(&provider, target.permission_mode.as_deref())?;
-    pins.access_mode = access_mode_for(&provider, target.access_mode.as_deref())?;
+    if target.permission_mode.is_none() && target.access_mode.is_none() {
+        return Ok(pins);
+    }
+    let capabilities = match project.as_ref() {
+        Some(project) => adapter
+            .workspace_capabilities(std::path::Path::new(&project.cwd))
+            .await
+            .map_err(|error| AppError::BadRequest(error.to_string()))?,
+        None => adapter.provider_capabilities(),
+    };
+    pins.permission_mode =
+        permission_mode_for(&provider, &capabilities, target.permission_mode.as_deref())?;
+    pins.access_mode = access_mode_for(&capabilities, target.access_mode.as_deref())?;
     Ok(pins)
 }
 
@@ -237,24 +244,29 @@ async fn resolve(
 /// resolving it now is what lets a mode pin survive on a conversation that has
 /// never run, instead of being dropped for want of something to validate it
 /// against.
+///
+/// A read that fails fails the run: guessing the agent instead would validate
+/// the pins against one the conversation may not run.
 async fn conversation_provider(
     state: &AppState,
     feature_id: i64,
     session_id: i64,
     project: Option<&Project>,
     model: Option<&str>,
-) -> Option<String> {
-    if let Ok(Some(provider)) = sqlx::query_scalar::<_, Option<String>>(
+) -> Result<Option<String>, AppError> {
+    let stored = sqlx::query_scalar::<_, Option<String>>(
         "SELECT runtime_provider FROM agent_sessions WHERE id = ?",
     )
     .bind(session_id)
     .fetch_optional(&state.read_pool)
-    .await
-    .map(Option::flatten)
-    {
-        return Some(provider);
+    .await?
+    .flatten();
+    if let Some(provider) = stored {
+        return Ok(Some(provider));
     }
-    let project = project?;
+    let Some(project) = project else {
+        return Ok(None);
+    };
     let configured = settings::resolve_setting(
         &state.read_pool,
         &runtime_setting_key("session"),
@@ -262,32 +274,38 @@ async fn conversation_provider(
         Some(project.id),
         Some(default_provider_id()),
     )
-    .await
+    .await?
     .unwrap_or_else(|| default_provider_id().to_string());
-    Some(
+    Ok(Some(
         resolve_effective_provider(
             &state.read_pool,
-            Some(std::path::Path::new(&project.path)),
+            Some(std::path::Path::new(&project.cwd)),
             configured,
             model,
         )
         .await,
-    )
+    ))
 }
 
 struct Project {
     id: i64,
-    path: String,
+    cwd: String,
 }
 
 async fn project_of(state: &AppState, feature_id: i64) -> Result<Option<Project>, AppError> {
-    Ok(sqlx::query_as::<_, (i64, String)>(
-        "SELECT p.id, p.path FROM features f JOIN projects p ON p.id = f.project_id WHERE f.id = ?",
+    let Some(id) = sqlx::query_scalar(
+        "SELECT p.id FROM features f JOIN projects p ON p.id = f.project_id WHERE f.id = ?",
     )
     .bind(feature_id)
     .fetch_optional(&state.read_pool)
     .await?
-    .map(|(id, path)| Project { id, path }))
+    else {
+        return Ok(None);
+    };
+    let cwd = crate::domain::workflow::worktree::resolve_feature_cwd(&state.read_pool, feature_id)
+        .await
+        .map_err(AppError::BadRequest)?;
+    Ok(Some(Project { id, cwd }))
 }
 
 #[cfg(test)]
@@ -393,7 +411,7 @@ mod tests {
         let overrides: crate::domain::agents::adapter::RuntimeConfigOverrides =
             serde_json::from_str(&json).unwrap();
         assert_eq!(overrides.thinking_effort.as_deref(), Some("max"));
-        let stored = WsSessionPersistence::try_get_session_row(&state.read_pool, session_id)
+        let stored = WsSessionPersistence::get_session_row(&state.read_pool, session_id)
             .await
             .unwrap()
             .unwrap();
@@ -418,7 +436,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("invalid persisted runtime overrides"));
-        let stored = WsSessionPersistence::try_get_session_row(&state.read_pool, session_id)
+        let stored = WsSessionPersistence::get_session_row(&state.read_pool, session_id)
             .await
             .unwrap()
             .unwrap();
@@ -577,5 +595,43 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stored, "default");
+    }
+
+    /// A conversation that never ran takes its agent from the settings
+    /// cascade. When that read fails, the run fails with the reason and is
+    /// recorded as failed, instead of validating the pins against a guessed
+    /// default agent.
+    #[tokio::test]
+    async fn an_unreadable_provider_setting_fails_the_run_visibly() {
+        let (pool, _, feature_id) = fixture().await;
+        let state = AppState::with_pool(pool.clone());
+        let mut body = once_into_conversation(feature_id, "2099-01-01T09:00:00Z");
+        body.target.permission_mode = Some("plan".into());
+        let schedule = insert(&pool, body).await.unwrap();
+        let session_id = resolve_or_create_session(&state, feature_id).await.unwrap();
+        sqlx::query("ALTER TABLE feature_settings RENAME TO feature_settings_unreadable")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let error = apply(&state, feature_id, session_id, &schedule)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("feature_settings"), "{error}");
+
+        let result = crate::domain::schedules::service::run_now(&state, schedule.id)
+            .await
+            .unwrap();
+        assert!(!result.ran);
+        let reported = result.error.expect("the run reports why it failed");
+        assert!(reported.contains("feature_settings"), "{reported}");
+        let last_run = crate::domain::schedules::repository::get(&pool, schedule.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_run
+            .expect("the failed run is recorded");
+        assert_eq!(last_run.status, "failed");
+        assert_eq!(last_run.error.as_deref(), Some(reported.as_str()));
     }
 }

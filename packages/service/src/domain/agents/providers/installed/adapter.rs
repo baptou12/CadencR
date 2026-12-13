@@ -5,64 +5,87 @@
 //! `models` command; ACP remains the live session protocol.
 
 mod capabilities;
+mod catalog;
+mod spawn;
+
+use catalog::{default_cwd, discover_cached, with_installation_icon};
 
 use std::borrow::Cow;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::domain::agents::acp::runtime::permission_events::parse_acp_permission_request;
-use crate::domain::agents::acp::runtime::{spawn_acp_runtime_session, AcpRuntimeSpawnArgs};
-use crate::domain::agents::acp::{AcpClientInfo, AcpStderrPolicy};
 use crate::domain::agents::adapter::{
-    AgentRuntimeAdapter, AgentRuntimeSession, RuntimeAccessMode, RuntimeAccessModeChange,
-    RuntimeCompactionStrategy, RuntimeError, RuntimePermissionMode, RuntimePermissionRequest,
-    RuntimePromptAttachment, RuntimeSlashCommand, RuntimeSpawnConfig,
+    AgentRuntimeAdapter, AgentRuntimeSession, CatalogSnapshot, RuntimeCapabilities,
+    RuntimeCompactionStrategy, RuntimeError, RuntimePermissionRequest, RuntimePromptAttachment,
+    RuntimeSlashCommand, RuntimeSpawnConfig,
 };
-use crate::domain::agents::runtime::{
-    ProviderCatalogEntry, ProviderPromptCapabilities, ProviderResumeCommand, ProviderStatus,
-};
+use crate::domain::agents::catalog_cache::{CatalogProvider, LiveCatalogCache};
+use crate::domain::agents::runtime::{ProviderCatalogEntry, ProviderResumeCommand};
 
-use super::hooks::InstalledAcpHooks;
 use super::host_integration::HostIntegrationCache;
 use super::installation::HostInstallation;
-use super::model_discovery::{discover_models, DiscoveredModels, ProviderModeMap};
-use super::prompt_capabilities::SharedPromptCapabilities;
-use super::provider_command::{prepare_provider_command, PreparedProviderCommand};
+use super::model_discovery::DiscoveredModels;
 use super::slash_commands::SlashCommandCatalog;
-use super::workspace_cache::WorkspaceCache;
 
-const CATALOG_TTL: Duration = Duration::from_secs(30);
+type InstalledCatalogCache = LiveCatalogCache<PathBuf, Option<Arc<DiscoveredModels>>>;
 
 pub struct GenericAcpAdapter {
     installation: Arc<HostInstallation>,
     session_scope: Result<Option<super::managed::ManagedSessionScope>, String>,
-    catalog_cache: WorkspaceCache<PathBuf, DiscoveredModels>,
-    /// Modes from the most recent `models` run. Mode and access checks are
-    /// synchronous trait calls, so they read this snapshot.
-    last_modes: std::sync::RwLock<Arc<ProviderModeMap>>,
+    catalog_cache: Arc<InstalledCatalogCache>,
     host_integration: Arc<HostIntegrationCache>,
     slash_commands: Arc<SlashCommandCatalog>,
-    prompt_capabilities: SharedPromptCapabilities,
 }
 
 impl GenericAcpAdapter {
+    async fn workspace_snapshot(&self, cwd: Option<&Path>) -> CatalogSnapshot {
+        if self.installation.quarantine().is_some() {
+            return CatalogSnapshot {
+                entry: self.catalog_entry(),
+                capabilities: None,
+                prompt_capabilities: None,
+            };
+        }
+        let fallback;
+        let cwd = match cwd {
+            Some(path) => path,
+            None => {
+                fallback = default_cwd();
+                &fallback
+            }
+        };
+        let (_, cached) = tokio::join!(
+            self.host_integration.ensure_loaded(&self.installation),
+            self.cached_catalog_for_cwd(cwd),
+        );
+        let data = cached.extra.as_ref().as_ref();
+        CatalogSnapshot {
+            entry: with_installation_icon(&self.installation, (*cached.catalog).clone()),
+            capabilities: data.map(|d| d.modes.controls(d.prompt_steering)),
+            prompt_capabilities: data.and_then(|d| d.prompt_capabilities.current()),
+        }
+    }
+
     pub fn new(installation: Arc<HostInstallation>) -> Self {
         let host_integration = Arc::new(HostIntegrationCache::new(installation.provider_id()));
         let session_scope =
             super::managed::ManagedSessionScope::load(&installation.executable().command);
+        let agent = installation.agent();
+        let catalog_cache = Arc::new(LiveCatalogCache::new(CatalogProvider::owned(
+            agent.id.clone(),
+            agent.name.clone(),
+            agent.name.clone(),
+        )));
         Self {
             session_scope,
             installation,
-            catalog_cache: WorkspaceCache::default(),
-            last_modes: std::sync::RwLock::new(Arc::default()),
+            catalog_cache,
             host_integration,
             slash_commands: Arc::default(),
-            prompt_capabilities: SharedPromptCapabilities::default(),
         }
     }
 
@@ -75,62 +98,6 @@ impl GenericAcpAdapter {
     /// session's hooks (`available_commands_update` snapshots).
     pub fn slash_commands(&self) -> Arc<SlashCommandCatalog> {
         Arc::clone(&self.slash_commands)
-    }
-
-    fn modes(&self) -> Arc<ProviderModeMap> {
-        self.last_modes
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn observe_modes(&self, discovered: &DiscoveredModels) {
-        *self
-            .last_modes
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(discovered.modes.clone());
-    }
-
-    async fn discover_for_cwd(&self, cwd: &Path) -> Result<DiscoveredModels, RuntimeError> {
-        self.catalog_cache
-            .get_or_refresh(&cwd.to_path_buf(), || async {
-                let executable = self.installation.launchable().map_err(RuntimeError::new)?;
-                let discovered = discover_models(executable, cwd).await.map_err(|error| {
-                    RuntimeError::new(format!("model discovery failed: {error}"))
-                })?;
-                self.observe_modes(&discovered);
-                Ok((discovered, CATALOG_TTL))
-            })
-            .await
-    }
-
-    fn discovered_catalog(&self, discovered: DiscoveredModels) -> ProviderCatalogEntry {
-        let agent = self.installation.agent();
-        self.with_icon(ProviderCatalogEntry {
-            id: agent.id.clone(),
-            label: agent.name.clone(),
-            icon_data: None,
-            status: ProviderStatus::Available,
-            status_message: None,
-            refresh_error: None,
-            modes: discovered.modes.mode_catalog(),
-            access_modes: discovered.modes.access_mode_catalog(),
-            models: discovered.models,
-            default_model: Some(discovered.default_model),
-        })
-    }
-
-    fn unavailable_catalog(&self, message: impl AsRef<str>) -> ProviderCatalogEntry {
-        self.with_icon(ProviderCatalogEntry::unavailable(
-            self.installation.provider_id(),
-            self.installation.agent().name.clone(),
-            message.as_ref(),
-        ))
-    }
-
-    fn with_icon(&self, mut entry: ProviderCatalogEntry) -> ProviderCatalogEntry {
-        entry.icon_data = self.installation.icon_data().map(str::to_string);
-        entry
     }
 }
 
@@ -147,31 +114,39 @@ impl AgentRuntimeAdapter for GenericAcpAdapter {
     }
 
     async fn catalog_entry_live_for_cwd(&self, cwd: Option<&Path>) -> ProviderCatalogEntry {
-        if self.installation.quarantine().is_some() {
-            return self.catalog_entry();
-        }
-        let fallback_cwd;
-        let cwd = match cwd {
-            Some(cwd) => cwd,
-            None => {
-                fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                &fallback_cwd
-            }
-        };
-        self.host_integration
-            .ensure_loaded(&self.installation)
-            .await;
-        match self.discover_for_cwd(cwd).await {
-            Ok(discovered) => self.discovered_catalog(discovered),
-            Err(error) => self.unavailable_catalog(error.to_string()),
-        }
+        self.workspace_snapshot(cwd).await.entry
+    }
+
+    async fn catalog_snapshot(
+        &self,
+        _: &sqlx::SqlitePool,
+        cwd: Option<&Path>,
+        _: Option<&str>,
+    ) -> Result<CatalogSnapshot, RuntimeError> {
+        Ok(self.workspace_snapshot(cwd).await)
+    }
+
+    async fn workspace_capabilities(
+        &self,
+        cwd: &Path,
+    ) -> Result<RuntimeCapabilities, RuntimeError> {
+        let discovered = self.discover_for_cwd(cwd).await?;
+        Ok(discovered.modes.controls(discovered.prompt_steering))
     }
 
     fn spawn_startup_warmup(&self) {
+        if self.installation.quarantine().is_some() {
+            return;
+        }
         let cache = self.host_integration();
         let installation = Arc::clone(&self.installation);
+        let catalog_cache = Arc::clone(&self.catalog_cache);
         tokio::spawn(async move {
-            cache.ensure_loaded(&installation).await;
+            let cwd = default_cwd();
+            let _ = tokio::join!(
+                cache.ensure_loaded(&installation),
+                discover_cached(&catalog_cache, &installation, &cwd),
+            );
         });
     }
 
@@ -221,40 +196,16 @@ impl AgentRuntimeAdapter for GenericAcpAdapter {
         self.slash_commands.commands(&self.installation, cwd).await
     }
 
-    fn prompt_capabilities(&self) -> Option<ProviderPromptCapabilities> {
-        self.prompt_capabilities.current()
-    }
-
     fn prompt_attachment_block(&self, attachment: &RuntimePromptAttachment<'_>) -> Value {
         capabilities::prompt_attachment_block(attachment)
     }
 
-    fn supports_permission_mode(&self, mode: &RuntimePermissionMode) -> bool {
-        self.modes().mode_for(mode).is_some()
-    }
-
-    /// The provider's primary edit mode (its first mapped mode value).
-    fn default_permission_mode_wire(&self) -> Cow<'static, str> {
-        capabilities::default_permission_mode_wire(&self.modes())
-    }
-
-    fn supports_access_mode(&self, mode: &RuntimeAccessMode) -> bool {
-        self.modes().access_mode_for(mode).is_some()
-    }
-
     fn access_mode_setting_key(&self) -> Option<Cow<'static, str>> {
-        capabilities::access_mode_setting_key(self.installation.provider_id(), &self.modes())
-    }
-
-    /// Access modes are live config options (`session/set_config_option`):
-    /// the connector restarts its own agent when the launch flags differ,
-    /// while a host respawn would reload a session not saved yet.
-    fn access_mode_change(&self) -> RuntimeAccessModeChange {
-        if self.modes().access_modes.is_empty() {
-            RuntimeAccessModeChange::Respawn
-        } else {
-            RuntimeAccessModeChange::Live
-        }
+        Some(Cow::Owned(
+            crate::domain::settings_allowlist::provider_access_mode_setting_key(
+                self.installation.provider_id(),
+            ),
+        ))
     }
 
     fn is_valid_resume_session_id(&self, session_id: &str) -> bool {
@@ -290,84 +241,28 @@ impl AgentRuntimeAdapter for GenericAcpAdapter {
         parse_acp_permission_request(raw)
     }
 
-    /// Exec the program directly with its argument vector.
-    ///
-    /// This is a deliberate divergence from the built-in ACP adapters, which
-    /// launch through `cli_discovery::login_shell_exec_command` (`$SHELL -l -c
-    /// "exec …"`). `BOUNDARIES.md` Phase 8 requires that marketplace data never
-    /// be interpolated into a shell command, and a descriptor is marketplace
-    /// data; the service already hydrates its own environment from the login
-    /// shell at startup (`shared::login_env`), so the child still inherits a
-    /// terminal-like `PATH` without a shell in between. Do not "fix" this to
-    /// match the built-ins.
     async fn spawn(
         &self,
         content: Value,
-        mut config: RuntimeSpawnConfig,
+        config: RuntimeSpawnConfig,
     ) -> Result<Box<dyn AgentRuntimeSession>, RuntimeError> {
-        let scope = self.session_scope.as_ref().map_err(RuntimeError::new)?;
-        if let (Some(scope), Some(persisted)) = (scope, config.resume_session_id.as_deref()) {
-            config.resume_session_id = Some(scope.native(persisted).map_err(RuntimeError::new)?);
-        }
-        let executable = self.installation.launchable().map_err(RuntimeError::new)?;
-        if config.cwd.as_os_str().is_empty() {
-            return Err(RuntimeError::new(
-                "an ACP session needs a workspace directory",
-            ));
-        }
-        let selected_model = config.model.as_deref().ok_or_else(|| {
-            RuntimeError::new("installed providers require an explicit model before session start")
-        })?;
-        let discovered = self.discover_for_cwd(&config.cwd).await?;
-        if !discovered
-            .models
-            .iter()
-            .any(|model| model.id == selected_model)
-        {
-            return Err(RuntimeError::new(format!(
-                "selected model `{selected_model}` is not in the provider's current model catalog"
-            )));
-        }
+        self.start_runtime(content, config).await
+    }
+
+    /// Only for a connector whose `host-integration` declares `prewarm`: it
+    /// leaves nothing in the agent's history for a session never prompted.
+    async fn prewarm(
+        &self,
+        config: RuntimeSpawnConfig,
+    ) -> Option<Result<Box<dyn AgentRuntimeSession>, RuntimeError>> {
         let integration = self
             .host_integration
             .ensure_loaded(&self.installation)
             .await;
-        let hooks = InstalledAcpHooks::builder()
-            .model_config_id(discovered.config_id)
-            .modes(Arc::new(discovered.modes))
-            .maybe_compact_command(integration.compact_command.clone())
-            .prompt_capabilities(self.prompt_capabilities.clone())
-            .slash_commands(self.slash_commands())
-            .build();
-        let args = [
-            OsString::from("run"),
-            OsString::from("--protocol"),
-            OsString::from("acp-v1"),
-        ];
-        let PreparedProviderCommand {
-            command,
-            process_tree_policy,
-        } = prepare_provider_command(executable, &args, &config.cwd, config.env.as_ref())
-            .await
-            .map_err(|error| {
-                RuntimeError::new(format!(
-                    "could not prepare installed provider runtime: {error}"
-                ))
-            })?;
-        spawn_acp_runtime_session(AcpRuntimeSpawnArgs {
-            command,
-            spawn_guard: None,
-            client_info: AcpClientInfo::default(),
-            stderr_policy: AcpStderrPolicy::Discard,
-            process_tree_policy,
-            config,
-            initial_content: content,
-            // Context window is reported by the agent through `usage_update`;
-            // there is nothing to pre-seed it from.
-            context_window: None,
-            hooks: Arc::new(hooks),
-        })
-        .await
+        if !integration.prewarm {
+            return None;
+        }
+        Some(self.start_runtime(Value::Null, config).await)
     }
 }
 
@@ -430,17 +325,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_connector_that_does_not_declare_prewarm_never_starts_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = adapter(&runnable_binary(dir.path()));
+        assert!(adapter
+            .prewarm(RuntimeSpawnConfig::default())
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn live_catalog_comes_from_the_provider_models_command() {
         let dir = tempfile::tempdir().unwrap();
-        let entry = adapter(&runnable_binary(dir.path()))
-            .catalog_entry_live_for_cwd(Some(dir.path()))
-            .await;
+        let adapter = adapter(&runnable_binary(dir.path()));
+        let entry = adapter.catalog_entry_live_for_cwd(Some(dir.path())).await;
         assert_eq!(entry.status, ProviderStatus::Available);
         assert_eq!(entry.models.len(), 1);
         assert_eq!(entry.models[0].id, "fixture/default");
         assert!(entry.modes.is_empty());
         assert!(entry.access_modes.is_empty());
         assert_eq!(entry.default_model.as_deref(), Some("fixture/default"));
+        assert!(!adapter.provider_capabilities().receipts.at_submission());
+    }
+
+    #[tokio::test]
+    async fn warmup_sets_steering_and_an_unavailable_workspace_keeps_the_last_good_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = super::super::test_fixtures::write_script(
+            dir.path(),
+            "warmup-steering",
+            r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+    echo '[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"m","options":[{"value":"m","name":"M"}],"_meta":{"cadencr":{"promptSteering":true}}}]'
+else
+    echo '{}'
+fi
+"#,
+        );
+        let adapter = adapter(&script.to_string_lossy());
+        adapter.spawn_startup_warmup();
+        let cwd = super::default_cwd();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while adapter.catalog_cache.cached(&cwd).await.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("startup discovery should finish");
+        assert!(
+            adapter
+                .workspace_capabilities(&cwd)
+                .await
+                .unwrap()
+                .receipts
+                .supported(),
+            "warmup publishes the capability"
+        );
+        let unavailable = dir.path().join("missing");
+        let entry = adapter.catalog_entry_live_for_cwd(Some(&unavailable)).await;
+        assert_eq!(entry.status, ProviderStatus::Unavailable);
+        assert!(adapter.workspace_capabilities(&unavailable).await.is_err());
+        assert!(adapter
+            .workspace_snapshot(Some(&unavailable))
+            .await
+            .capabilities
+            .is_none());
+        assert!(
+            adapter
+                .workspace_capabilities(&cwd)
+                .await
+                .unwrap()
+                .receipts
+                .supported(),
+            "an unrelated probe failure cannot revoke steering"
+        );
     }
 
     /// A connector declaring modes, access modes and a host integration
@@ -454,7 +412,7 @@ mod tests {
             r#"#!/bin/sh
 if [ "$1" = "models" ]; then
   cat <<'JSON'
-[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m","options":[{"value":"m","name":"M"}]},
+[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m","_meta":{"cadencr":{"promptSteering":true}},"options":[{"value":"m","name":"M"}]},
  {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"agent","options":[
    {"value":"agent","name":"Agent","_meta":{"cadencr":{"permissionMode":"default"}}},
    {"value":"plan","name":"Plan","description":"Read only","_meta":{"cadencr":{"permissionMode":"plan"}}}]},
@@ -472,32 +430,45 @@ exit 1
 "#,
         );
         let adapter = adapter(&script.to_string_lossy());
-        assert!(!adapter.supports_permission_mode(&RuntimePermissionMode::Plan));
+        assert!(!adapter
+            .provider_capabilities()
+            .supports_permission_mode(&RuntimePermissionMode::Plan));
+        assert!(!adapter.provider_capabilities().receipts.at_submission());
         let entry = adapter.catalog_entry_live_for_cwd(Some(dir.path())).await;
         assert_eq!(entry.status, ProviderStatus::Available);
+        let controls = adapter.workspace_capabilities(dir.path()).await.unwrap();
+        assert!(controls.receipts.supported());
+        assert!(controls.receipts.at_submission());
         let modes: Vec<_> = entry.modes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(modes, ["default", "plan"]);
         assert_eq!(entry.modes[1].description.as_deref(), Some("Read only"));
         let access: Vec<_> = entry.access_modes.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(access, ["default", "fullAccess"]);
 
-        assert!(adapter.supports_permission_mode(&RuntimePermissionMode::Plan));
-        assert!(!adapter.supports_permission_mode(&RuntimePermissionMode::AcceptEdits));
-        assert_eq!(adapter.default_permission_mode_wire(), "default");
-        assert!(adapter.supports_access_mode(&RuntimeAccessMode::FullAccess));
-        assert!(!adapter.supports_access_mode(&RuntimeAccessMode::AutoReview));
+        assert!(controls.supports_permission_mode(&RuntimePermissionMode::Plan));
+        assert!(!controls.supports_permission_mode(&RuntimePermissionMode::AcceptEdits));
+        assert_eq!(controls.default_mode, "default");
+        assert!(controls.supports_access_mode(&RuntimeAccessMode::FullAccess));
+        assert!(!controls.supports_access_mode(&RuntimeAccessMode::AutoReview));
         assert_eq!(
             adapter.access_mode_setting_key().as_deref(),
             Some("provider_access_mode.acme-agent")
         );
-        assert_eq!(adapter.access_mode_change(), RuntimeAccessModeChange::Live);
+        assert_eq!(
+            controls.access.unwrap().change,
+            RuntimeAccessModeChange::Live
+        );
         assert!(adapter.compaction_strategy().is_some());
         assert!(adapter.supports_builtin_compact_command());
         assert_eq!(adapter.worktree_config_paths(), [".acme/rules"]);
         let resume = adapter.resume_command().expect("declared resume command");
         assert_eq!(resume.program, "acme");
         assert_eq!(resume.args, ["--resume", "{session_id}"]);
-        assert!(adapter.prompt_capabilities().is_none());
+        assert!(adapter
+            .workspace_snapshot(Some(dir.path()))
+            .await
+            .prompt_capabilities
+            .is_none());
     }
 
     #[tokio::test]
@@ -511,9 +482,230 @@ exit 1
         adapter.discover_for_cwd(second_cwd.path()).await.unwrap();
 
         for cwd in [first_cwd.path(), second_cwd.path()] {
-            let cached = adapter.catalog_cache.fresh(&cwd.to_path_buf()).await;
-            assert!(cached.is_some(), "{}", cwd.display());
+            let cached = adapter.catalog_cache.cached(&cwd.to_path_buf()).await;
+            assert!(
+                cached.is_some_and(|entry| entry.is_fresh()),
+                "{}",
+                cwd.display()
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn expired_model_catalog_serves_stale_entry_immediately_while_refreshing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let gate = dir.path().join("gate");
+        let script = super::super::test_fixtures::write_script(
+            dir.path(),
+            "swr-agent",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" != \"models\" ]; then exit 1; fi\necho run >> '{}'\nwhile [ -f '{}' ]; do sleep 0.02; done\ncat <<'JSON'\n[{{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"m\",\"options\":[{{\"value\":\"m\",\"name\":\"M\"}}]}}]\nJSON\n",
+                runs.display(),
+                gate.display(),
+            ),
+        );
+        let adapter = adapter(&script.to_string_lossy());
+        let cwd = dir.path();
+
+        let initial = adapter.catalog_entry_live_for_cwd(Some(cwd)).await;
+        assert_eq!(initial.status, ProviderStatus::Available);
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+
+        // Hold subsequent probes behind `gate` and expire the cached entry: a
+        // read within MAX_STALE must return the cached catalog while the
+        // background probe is still gated.
+        std::fs::write(&gate, "").unwrap();
+        adapter
+            .catalog_cache
+            .force_expire_for_test(&cwd.to_path_buf())
+            .await;
+
+        let stale = adapter.catalog_entry_live_for_cwd(Some(cwd)).await;
+        assert!(gate.exists(), "stale read must return while probe is gated");
+        assert_eq!(stale.status, ProviderStatus::Available);
+        assert_eq!(stale.default_model.as_deref(), Some("m"));
+
+        std::fs::remove_file(&gate).unwrap();
+        for _ in 0..100 {
+            if std::fs::read_to_string(&runs).unwrap().lines().count() >= 2 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("background catalog refresh never ran");
+    }
+
+    #[tokio::test]
+    async fn initial_permission_mode_uses_the_requested_workspace() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("allow-auto"), "").unwrap();
+        let script = super::super::test_fixtures::write_script(
+            first.path(),
+            "workspace-modes",
+            r#"#!/bin/sh
+cat <<'JSON'
+[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m","options":[{"value":"m","name":"M"}]},
+ {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+   {"value":"default","name":"Default","_meta":{"cadencr":{"permissionMode":"default"}}}
+JSON
+if [ -f ./allow-auto ]; then
+  echo ',{"value":"auto","name":"Auto","_meta":{"cadencr":{"permissionMode":"auto"}}}'
+fi
+echo ']}]'
+"#,
+        );
+        let adapter = adapter(script.to_str().unwrap());
+        for (cwd, expected) in [
+            (first.path(), RuntimePermissionMode::Auto),
+            (second.path(), RuntimePermissionMode::Default),
+            (first.path(), RuntimePermissionMode::Auto),
+        ] {
+            assert_eq!(
+                adapter
+                    .workspace_capabilities(cwd)
+                    .await
+                    .unwrap()
+                    .initial_permission_mode(Some("auto")),
+                Some(expected)
+            );
+        }
+        let auto = RuntimePermissionMode::Auto;
+        assert!(adapter
+            .workspace_capabilities(first.path())
+            .await
+            .unwrap()
+            .supports_permission_mode(&auto));
+        adapter.catalog_cache.reset_for_test().await;
+        let (a, b) = tokio::join!(
+            adapter.workspace_capabilities(first.path()),
+            adapter.workspace_capabilities(second.path())
+        );
+        let a = a.unwrap();
+        assert!(a.supports_permission_mode(&auto));
+        assert!(!b.unwrap().supports_permission_mode(&auto));
+        let key = first.path().to_path_buf();
+        std::fs::remove_file(key.join("allow-auto")).unwrap();
+        adapter
+            .catalog_cache
+            .age_past_ttl_for_test(&key, std::time::Duration::from_secs(360))
+            .await;
+        assert!(!adapter
+            .workspace_capabilities(&key)
+            .await
+            .unwrap()
+            .supports_permission_mode(&auto));
+        assert!(
+            a.supports_permission_mode(&auto),
+            "refresh cannot change an existing snapshot"
+        );
+        let mut stale = RuntimeSpawnConfig {
+            cwd: key,
+            model: Some("m".into()),
+            permission_mode: Some(auto),
+            ..Default::default()
+        };
+        let error = adapter
+            .spawn(json!("hello"), stale.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("permission mode is unavailable"),
+            "{error}"
+        );
+        stale.permission_mode = Some(RuntimePermissionMode::Default);
+        stale.access_mode = Some(crate::domain::agents::adapter::RuntimeAccessMode::FullAccess);
+        let error = adapter.spawn(json!("hello"), stale).await.err().unwrap();
+        assert!(
+            error.to_string().contains("access mode is unavailable"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deferred_mode_is_validated_when_discovery_recovers_with_mapped_modes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let script = super::super::test_fixtures::write_script(
+            cwd,
+            "provider",
+            r#"#!/bin/sh
+if [ "$1" = "run" ]; then
+  touch ./runtime-started
+  exit 2
+fi
+if [ "$1" != "models" ]; then exit 2; fi
+touch ./discovery-called
+if [ ! -f ./online ]; then exit 2; fi
+if [ -f ./no-mapped-modes ]; then
+  echo '[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m","options":[{"value":"m","name":"M"}]}]'
+  exit 0
+fi
+cat <<'JSON'
+[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m","options":[{"value":"m","name":"M"}]},
+ {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+   {"value":"default","name":"Default","_meta":{"cadencr":{"permissionMode":"default"}}}
+ ]}]
+JSON
+"#,
+        );
+        let adapter = adapter(script.to_str().unwrap());
+        assert!(adapter.workspace_capabilities(cwd).await.is_err());
+        assert!(cwd.join("discovery-called").exists());
+        let mut config = RuntimeSpawnConfig {
+            cwd: cwd.to_path_buf(),
+            model: Some("m".into()),
+            resume_session_id: Some("previous-session".into()),
+            permission_mode: Some(RuntimePermissionMode::Plan),
+            validate_restored_permission_mode: true,
+            ..Default::default()
+        };
+        let error = adapter
+            .spawn(json!("hello"), config.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("model discovery failed"),
+            "{error}"
+        );
+        assert!(!cwd.join("runtime-started").exists());
+
+        std::fs::write(cwd.join("online"), "").unwrap();
+        adapter
+            .catalog_cache
+            .force_expire_for_test(&cwd.to_path_buf())
+            .await;
+        let error = adapter
+            .spawn(json!("hello"), config.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("saved permission mode is unavailable"),
+            "{error}"
+        );
+        assert!(!cwd.join("runtime-started").exists());
+
+        config.permission_mode = Some(RuntimePermissionMode::Default);
+        assert!(adapter.spawn(json!("hello"), config.clone()).await.is_err());
+        assert!(cwd.join("runtime-started").exists());
+
+        // Before mode initialization was validated, even providers without mode
+        // mappings could have a stored seed from a client or provider switch.
+        std::fs::write(cwd.join("no-mapped-modes"), "").unwrap();
+        std::fs::remove_file(cwd.join("runtime-started")).unwrap();
+        adapter.catalog_cache.reset_for_test().await;
+        config.permission_mode = Some(RuntimePermissionMode::AcceptEdits);
+        assert!(adapter.spawn(json!("hello"), config).await.is_err());
+        assert!(
+            cwd.join("runtime-started").exists(),
+            "legacy seed must not block native resume"
+        );
     }
 
     #[test]
@@ -562,10 +754,11 @@ exit 1
         assert!(adapter.session_branching().is_none());
         assert!(adapter.compaction_strategy().is_none());
         assert!(!adapter.supports_builtin_compact_command());
-        assert!(!adapter.supports_prompt_receipts());
+        assert!(!adapter.provider_capabilities().receipts.supported());
         assert!(!adapter.supports_runtime_slash_command_refresh());
         assert!(adapter.worktree_config_paths().is_empty());
-        assert!(adapter.access_mode_setting_key().is_none());
+        let controls = adapter.workspace_capabilities(dir.path()).await.unwrap();
+        assert!(controls.access.is_none());
         assert_eq!(
             adapter.user_shell_strategy(),
             RuntimeUserShellStrategy::Unsupported
@@ -575,9 +768,9 @@ exit 1
             RuntimePermissionMode::Plan,
             RuntimePermissionMode::BypassPermissions,
         ] {
-            assert!(!adapter.supports_permission_mode(&mode));
+            assert!(!controls.supports_permission_mode(&mode));
         }
-        assert!(!adapter.supports_access_mode(&RuntimeAccessMode::FullAccess));
+        assert!(!controls.supports_access_mode(&RuntimeAccessMode::FullAccess));
         assert!(adapter.default_model_id().await.is_none());
     }
 

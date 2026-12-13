@@ -13,6 +13,8 @@ describe("scrollbar CSS", () => {
     "utf8",
   );
   const chromeCss = readFileSync(join(process.cwd(), "src/theme-chrome.css"), "utf8");
+  const terminalCss = readFileSync(join(process.cwd(), "src/theme-terminal.css"), "utf8");
+  const panesCss = readFileSync(join(process.cwd(), "src/feature-panes.css"), "utf8");
   // Comments in this file explain the fallbacks at length, naming the tokens
   // they deliberately avoid — so any assertion about the *rules* reads them out.
   const chromeRules = chromeCss.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -54,7 +56,17 @@ describe("scrollbar CSS", () => {
     expect(cadencrMaterialCss).toContain('[data-theme="cadencr-dark"]');
     expect(cadencrMaterialCss).toContain('[data-theme="cadencr-light"]');
     expect(cadencrMaterialCss).not.toContain(":has(");
-    expect(cadencrMaterialCss).toContain('[data-has-floating-pane="true"]');
+  });
+
+  it("gives every theme the split gutters, whatever its id", () => {
+    // A theme duplicated from the CadencR pair (a marketplace variant) used to
+    // lose them: they were keyed on the pair's ids in the material layer.
+    expect(indexCss).toContain('@import "./feature-panes.css";');
+    expect(panesCss).toContain('[data-has-floating-pane="true"]');
+    expect(panesCss).toContain("[data-grid-top]");
+    expect(panesCss).toContain("[data-root-beside-top-card]");
+    expect(panesCss.replace(/\/\*[\s\S]*?\*\//g, "")).not.toMatch(/\[data-theme=/);
+    expect(cadencrMaterialCss).not.toContain("[data-has-floating-pane");
   });
 
   it("reserves end padding on floating-pane and closable tabs for their close control", () => {
@@ -68,9 +80,30 @@ describe("scrollbar CSS", () => {
     // whatever theme asks for them. A `data-theme` selector creeping back in
     // here is the regression that made a duplicated theme lose its shape.
     expect(indexCss).toContain('@import "./theme-chrome.css";');
+    expect(indexCss).toContain('@import "./theme-terminal.css";');
+    expect(terminalCss).not.toMatch(/\[data-theme=/);
+    expect(terminalCss).toContain('[data-chassis="terminal"]');
+    expect(terminalCss).toContain('[data-tabs="block"]');
     expect(chromeCss).not.toMatch(/\[data-theme=/);
     expect(chromeCss).toContain('[data-chassis="rail"]');
     expect(chromeCss).toContain('[data-tabs="segmented"]');
+  });
+
+  it("keeps the terminal prompt free of a chevron prefix", () => {
+    expect(terminalCss).not.toContain("❯");
+  });
+
+  it("gives every rail-chassis theme the root-pane lamplight derived from --primary", () => {
+    const rule = chromeRules.match(
+      /:root\[data-chassis="rail"\]:where\(:not\(\[data-shell="phone"\]\)\)\s*\[data-pane-root\]\s*{[^}]*}/s,
+    )?.[0];
+    expect(rule).toBeDefined();
+    expect(rule).toMatch(
+      /background-image:\s*radial-gradient\(\s*90%\s+55%\s+at\s+50%\s+0%,\s*light-dark\(\s*color-mix\(in srgb,\s*var\(--primary\)\s+7%,\s*transparent\),\s*color-mix\(in srgb,\s*var\(--primary\)\s+4%,\s*transparent\)\s*\),\s*transparent\s+70%\s*\);/s,
+    );
+    expect(rule).toMatch(/background-repeat:\s*no-repeat;/);
+    expect(cadencrMaterialCss).not.toContain("--lamplight");
+    expect(cadencrCss).not.toContain("--lamplight");
   });
 
   it("gives a theme that opts into the rail or segmented tabs a fallback for every chrome token", () => {
@@ -95,7 +128,7 @@ describe("scrollbar CSS", () => {
   });
 
   it("derives the segmented-tab fallbacks from --foreground, so a quiet theme is untinted", () => {
-    // These four tokens are the theme's to set (`THEME_OPTIONAL_TOKEN_KEYS`);
+    // These chrome tokens are the theme's to set (`THEME_OPTIONAL_TOKEN_KEYS`);
     // what is asserted here is what a theme that sets *none* of them gets.
     //
     // Mixing `--foreground` into `--background` is the only pair guaranteed to
@@ -106,7 +139,7 @@ describe("scrollbar CSS", () => {
     // change to every theme at once and one no installed Cadencr can receive.
     // `--chart-6` is the optional palette slot, not chrome: the marketplace reads it.
     for (const key of THEME_OPTIONAL_TOKEN_KEYS.filter((token) => token !== "--chart-6")) {
-      expect(chromeCss, `${key} must be a token a theme can set`).toMatch(
+      expect(chromeCss + terminalCss, `${key} must be a token a theme can set`).toMatch(
         new RegExp(`var\\(\\s*${key}\\s*,`),
       );
     }

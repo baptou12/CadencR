@@ -3,8 +3,8 @@
 //!
 //! `css_vars` answers "what color is this"; chrome answers the three questions
 //! that used to be answered by hardcoding a theme id in a stylesheet — whether
-//! the page tucks into the sidebar rail, whether pane tabs are a segmented
-//! control or an underline, and what (if anything) drifts behind the app. A
+//! the page tucks into the sidebar rail, how the selected tab is marked,
+//! and what (if anything) drifts behind the app. A
 //! theme duplicated from CadencR Dark or Frost now carries those traits with it
 //! instead of losing them at the door.
 //!
@@ -40,13 +40,14 @@ pub enum ThemeChassis {
     /// Sidebar and page header share one continuous rail; the content below
     /// tucks into it as a raised page with a rounded top-left corner.
     Rail,
+    /// A full-bleed monospace workspace with compact frames and a block caret.
+    Terminal,
 }
 
 impl ThemeChassis {
-    /// Every value. The JSON Schema and `THEME.md` are both generated from these
-    /// lists, so a new variant reaches whoever is editing a theme file without a
-    /// second edit — extend the list when you add one.
-    pub const ALL: &'static [Self] = &[Self::Flat, Self::Rail];
+    /// The JSON Schema uses these values. The scaffold tests check that
+    /// `THEME.md` documents every one.
+    pub const ALL: &'static [Self] = &[Self::Flat, Self::Rail, Self::Terminal];
 }
 
 /// How the active pane tab is drawn.
@@ -58,11 +59,13 @@ pub enum ThemeTabs {
     Underline,
     /// A recessed track holding a raised pill for the active tab.
     Segmented,
+    /// A solid rectangular tab with inverse text.
+    Block,
 }
 
 impl ThemeTabs {
     /// See [`ThemeChassis::ALL`].
-    pub const ALL: &'static [Self] = &[Self::Underline, Self::Segmented];
+    pub const ALL: &'static [Self] = &[Self::Underline, Self::Segmented, Self::Block];
 }
 
 /// How a texture layer composites over what is behind it. The CSS
@@ -113,6 +116,26 @@ impl ThemeImageFit {
     pub const ALL: &'static [Self] = &[Self::Tile, Self::Cover, Self::Contain];
 }
 
+/// How the texture's halos move. The texture's `drift` sets the duration;
+/// `still` ignores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeMotion {
+    /// No movement.
+    Still,
+    /// Moving halos orbit the viewport center.
+    Circular,
+    /// Organic blob-like morphing, like a lava lamp.
+    Lava,
+    /// Pulsing glow that breathes in and out.
+    Glow,
+}
+
+impl ThemeMotion {
+    /// See [`ThemeChassis::ALL`].
+    pub const ALL: &'static [Self] = &[Self::Still, Self::Circular, Self::Lava, Self::Glow];
+}
+
 /// One drifting, heavily-blurred field of color.
 ///
 /// Position is the halo's *center*, as a percentage of the viewport, so a
@@ -130,8 +153,10 @@ pub struct ThemeHalo {
     /// Gaussian blur radius, in px.
     pub blur: f32,
     pub opacity: f32,
-    /// Seconds for one drift cycle. `0` holds the halo still.
-    pub drift: f32,
+    /// Legacy per-halo duration in seconds, used only when the texture omits
+    /// its shared duration. New themes set `chrome.texture.drift` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<f32>,
 }
 
 /// Fine noise laid over the field. The speckle itself is generated; a theme
@@ -164,17 +189,44 @@ pub struct ThemeImage {
 /// the UI on top stays readable.
 ///
 /// The default is empty — no layers, nothing rendered, nothing to pay for.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ThemeTexture {
     /// Flat color behind every layer. `None` leaves the page background alone.
     pub base: Option<String>,
     pub halos: Vec<ThemeHalo>,
+    /// Animation mode shared by every halo. If omitted, moving halos drift
+    /// near their authored anchors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<ThemeMotion>,
+    /// Duration in seconds shared by all halos. Zero holds them still.
+    /// If omitted, each halo uses its legacy duration or stays still.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<f32>,
     pub image: Option<ThemeImage>,
     pub grain: Option<ThemeGrain>,
     /// Wash the finished field with the page background, so surfaces above it
     /// keep their contrast. This is what keeps a lively texture legible.
     pub veil: bool,
+    /// Multiplier applied to every halo's opacity. 1.0 keeps the authored
+    /// opacity; 0.0 hides all halos; 2.0 doubles them (capped at 1.0 per halo
+    /// at render time).
+    pub intensity: f32,
+}
+
+impl Default for ThemeTexture {
+    fn default() -> Self {
+        Self {
+            base: None,
+            halos: Vec::new(),
+            motion: None,
+            drift: None,
+            image: None,
+            grain: None,
+            veil: false,
+            intensity: 1.0,
+        }
+    }
 }
 
 /// The shape of a theme, as opposed to its palette.

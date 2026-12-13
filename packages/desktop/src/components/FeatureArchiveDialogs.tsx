@@ -1,4 +1,5 @@
-import type { ReactElement } from "react";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import { memo, type ReactElement } from "react";
 import { ArchiveFeatureDialog } from "@/components/ArchiveFeatureDialog";
 import type { ArchiveFeatureOptions } from "@/hooks/useArchiveFeatureAction";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -19,8 +20,10 @@ interface FeatureArchiveDialogsProps {
  * The archive dialog of an active conversation and the delete confirmation of
  * an archived one, whichever the confirmation settled on. Shared by the
  * project tree and the rows above it, so archiving reads the same everywhere.
+ * Memoized: its hosts re-render on every conversation switch, closed dialogs
+ * included, while none of its props change.
  */
-export function FeatureArchiveDialogs({
+export const FeatureArchiveDialogs = memo(function FeatureArchiveDialogs({
   projectId,
   confirmFeatureId,
   confirmation,
@@ -28,6 +31,7 @@ export function FeatureArchiveDialogs({
   onArchive,
   onDelete,
 }: FeatureArchiveDialogsProps): ReactElement {
+  const { t } = useUiTranslation();
   const onOpenChange = (open: boolean): void => {
     if (!open) onClose();
   };
@@ -47,9 +51,12 @@ export function FeatureArchiveDialogs({
       <ConfirmDialog
         open={confirmFeatureId != null && confirmation.action === "delete"}
         onOpenChange={onOpenChange}
-        title={deleteFeatureDialogTitle(confirmation.feature)}
-        description="This cannot be undone."
-        confirmText="Delete"
+        title={deleteFeatureDialogTitle(confirmation.feature, t)}
+        description={t(
+          "conversation.featureArchiveDialogs.thisCannotBeUndone",
+          "This cannot be undone.",
+        )}
+        confirmText={t("common.delete", "Delete")}
         variant="destructive"
         onConfirm={() => {
           if (confirmFeatureId != null) onDelete(confirmFeatureId);
@@ -57,4 +64,4 @@ export function FeatureArchiveDialogs({
       />
     </>
   );
-}
+});

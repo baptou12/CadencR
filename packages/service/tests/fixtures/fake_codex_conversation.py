@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Deterministic Codex app-server fixture. No model, tool execution or user files."""
+"""Deterministic Codex app-server fixture. No model, tool execution or user files.
+Appends each request's method to $CADENCR_FAKE_CODEX_METHODS when it is set,
+followed by the thread an MCP status listing names (`-` for none)."""
 import json
+import os
+import signal
 import sys
 import threading
 import time
@@ -67,6 +71,9 @@ def scenario(current_mode):
     boundary(root, "started")
     notify("item/completed", threadId=root, item={"type": "userMessage",
            "id": f"user-{generation}", "content": [{"type": "inputText", "text": current_mode}]})
+    if current_mode == "die":
+        print("FIXTURE_CRASH_CAUSE", file=sys.stderr, flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
     child = root + "-child"
     if current_mode in ("upward", "sibling"):
         threads[child] = child_metadata(child, root)
@@ -121,6 +128,13 @@ for line in sys.stdin:
         continue
     method = msg["method"]
     params = msg.get("params", {})
+    if os.environ.get("CADENCR_FAKE_CODEX_METHODS"):
+        with open(os.environ["CADENCR_FAKE_CODEX_METHODS"], "a") as methods:
+            if method == "mcpServerStatus/list":
+                method_line = f"{method} {params.get('threadId') or '-'}"
+            else:
+                method_line = method
+            methods.write(method_line + "\n")
     result = {}
     if method == "initialize":
         result = {"userAgent": "codex-cli/0.154.0"}
@@ -130,9 +144,15 @@ for line in sys.stdin:
     elif method == "model/list":
         result = {"data": [{"id": "qa-model", "model": "qa-model", "displayName": "QA model",
                             "isDefault": True, "supportedReasoningEfforts": [],
+                            "defaultReasoningEffort": "low"},
+                           {"id": "qa-alternate", "model": "qa-alternate", "displayName": "Alternate",
+                            "isDefault": False, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}],
+                            "serviceTiers": [{"id": "priority", "name": "Fast"}],
                             "defaultReasoningEffort": "low"}], "nextCursor": None}
     elif method == "skills/list":
         result = {"data": []}
+    elif method == "thread/backgroundTerminals/list":
+        result = {"data": [], "nextCursor": None}
     elif method in ("thread/start", "thread/resume"):
         root = params.get("threadId", root)
         result = {"thread": {"id": root, "turns": []}}
@@ -148,6 +168,9 @@ for line in sys.stdin:
     elif method == "turn/start":
         generation += 1
         mode = " ".join(i.get("text", "") for i in params.get("input", []))
+        if "qa-reject" in mode:
+            emit({"id": msg["id"], "error": {"code": -32000, "message": "QA prompt rejected"}})
+            continue
         emit({"id": msg["id"], "result": {"turn": {"id": root + "-turn-" + str(generation)}}})
         threading.Thread(target=scenario, args=(mode,), daemon=True).start()
         continue
