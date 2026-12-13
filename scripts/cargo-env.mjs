@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -63,6 +63,40 @@ export function createCargoEnv(baseEnv, options = {}) {
   return env;
 }
 
+/** The `channel` a rust-toolchain.toml pins, or null when it pins none. */
+export function pinnedRustChannel(toml) {
+  return toml.match(/^\s*channel\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+}
+
+/**
+ * rust-toolchain.toml only applies through rustup. Without it, the `cargo` on
+ * PATH (Homebrew's, say) runs a newer clippy whose new lints fail
+ * `-D warnings` on code outside the change. Returns why clippy must not run,
+ * or null when `rustc --version` matches the pinned channel. A channel that is
+ * not a version number (`stable`, `nightly-…`) is not checked.
+ */
+export function rustToolchainMismatch(channel, rustcVersionOutput) {
+  if (!/^\d+\.\d+(\.\d+)?$/.test(channel)) return null;
+  const found = rustcVersionOutput.match(/^rustc (\S+)/)?.[1];
+  if (found === channel || found?.startsWith(`${channel}.`)) return null;
+  return [
+    `cargo clippy needs Rust ${channel}, pinned by rust-toolchain.toml, but rustc is ${found ?? `unusable (${rustcVersionOutput.trim()})`}.`,
+    "rust-toolchain.toml only applies through rustup; another clippy reports lints outside your change.",
+    "Install rustup (https://rustup.rs), put its proxies ahead of any other Rust in PATH, then run `rustup toolchain install` in the repo root.",
+  ].join("\n");
+}
+
+function checkClippyToolchain(env) {
+  const channel = pinnedRustChannel(readFileSync(join(repoRoot, "rust-toolchain.toml"), "utf8"));
+  if (channel === null) return;
+  const rustc = spawnSync("rustc", ["--version"], { env, encoding: "utf8" });
+  const output = rustc.error ? rustc.error.message : `${rustc.stdout}${rustc.stderr}`;
+  const mismatch = rustToolchainMismatch(channel, output);
+  if (mismatch === null) return;
+  console.error(mismatch);
+  process.exit(1);
+}
+
 export function markCargoUse(targetDir) {
   mkdirSync(targetDir, { recursive: true });
   writeFileSync(join(targetDir, CARGO_LAST_USED_FILE), "");
@@ -79,6 +113,7 @@ function main() {
   }
 
   const env = createCargoEnv(process.env);
+  if (command === "cargo" && args[0] === "clippy") checkClippyToolchain(env);
   markCargoUse(env.CARGO_TARGET_DIR);
 
   const result = spawnSync(command, args, {

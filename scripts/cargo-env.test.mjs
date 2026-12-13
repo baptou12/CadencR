@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import {
   CARGO_LAST_USED_FILE,
@@ -9,7 +10,9 @@ import {
   defaultRustTestThreads,
   MACOS_DEPLOYMENT_TARGET,
   markCargoUse,
+  pinnedRustChannel,
   rustTestThreads,
+  rustToolchainMismatch,
   usesSccache,
 } from "./cargo-env.mjs";
 
@@ -118,4 +121,65 @@ test("rustTestThreads says where the value comes from", () => {
     value: "4",
     source: "machine default",
   });
+});
+
+test("reads the channel rust-toolchain.toml pins", () => {
+  assert.equal(pinnedRustChannel('[toolchain]\nchannel = "1.96.0"\n'), "1.96.0");
+  assert.equal(pinnedRustChannel('[toolchain]\ncomponents = ["clippy"]\n'), null);
+  const repoToml = readFileSync(new URL("../rust-toolchain.toml", import.meta.url), "utf8");
+  assert.match(pinnedRustChannel(repoToml), /^\d+\.\d+\.\d+$/);
+});
+
+test("accepts the pinned rustc and names both versions otherwise", () => {
+  assert.equal(rustToolchainMismatch("1.96.0", "rustc 1.96.0 (17067e9ac 2026-08-04)\n"), null);
+  assert.equal(rustToolchainMismatch("1.96", "rustc 1.96.2 (abc 2026-09-01)\n"), null);
+  assert.equal(rustToolchainMismatch("stable", "rustc 1.100.1 (Homebrew)\n"), null);
+
+  const homebrew = rustToolchainMismatch(
+    "1.96.0",
+    "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)\n",
+  );
+  assert.match(homebrew, /needs Rust 1\.96\.0/);
+  assert.match(homebrew, /rustc is 1\.100\.1/);
+  assert.match(homebrew, /rustup toolchain install/);
+  assert.notEqual(rustToolchainMismatch("1.96", "rustc 1.960.0 (abc)\n"), null);
+  assert.match(
+    rustToolchainMismatch("1.96.0", "spawnSync rustc ENOENT"),
+    /unusable \(spawnSync rustc ENOENT\)/,
+  );
+});
+
+function runClippyWith(rustcVersion) {
+  const bin = mkdtempSync(join(tmpdir(), "cadencr-fake-rust-"));
+  const marker = join(bin, "cargo-ran");
+  writeFileSync(join(bin, "rustc"), `#!/bin/sh\necho "rustc ${rustcVersion} (fake)"\n`);
+  writeFileSync(join(bin, "cargo"), `#!/bin/sh\ntouch "${marker}"\n`);
+  chmodSync(join(bin, "rustc"), 0o755);
+  chmodSync(join(bin, "cargo"), 0o755);
+  const script = new URL("./cargo-env.mjs", import.meta.url).pathname;
+  try {
+    const run = spawnSync(process.execPath, [script, "cargo", "clippy"], {
+      env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` },
+      encoding: "utf8",
+    });
+    return { status: run.status, stderr: run.stderr, cargoRan: existsSync(marker) };
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
+}
+
+test("cargo clippy stops before running under a rustc other than the pinned one", () => {
+  const run = runClippyWith("1.0.0");
+  assert.equal(run.status, 1);
+  assert.equal(run.cargoRan, false);
+  assert.match(run.stderr, /rustc is 1\.0\.0/);
+});
+
+test("cargo clippy runs as before under the pinned rustc", () => {
+  const channel = pinnedRustChannel(
+    readFileSync(new URL("../rust-toolchain.toml", import.meta.url), "utf8"),
+  );
+  const run = runClippyWith(channel);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.cargoRan, true);
 });
