@@ -220,7 +220,7 @@ fn meta_values<'a>(option: &'a Value, key: &str) -> Vec<(&'a str, &'a str)> {
 }
 
 #[tokio::test]
-async fn host_integration_declares_worktree_config_only() {
+async fn host_integration_declares_worktree_config_launcher_ports_and_prewarm() {
     let dir = tempfile::tempdir().unwrap();
     let output = connector(&dir.path().join("log.jsonl"))
         .args([
@@ -239,9 +239,10 @@ async fn host_integration_declares_worktree_config_only() {
             "worktreeConfigPaths": [
                 ".cursor/rules", ".cursor/commands", ".cursor/skills",
                 ".cursor/mcp.json", ".cursor/cli.json"
-            ]
-        }),
-        "no compactCommand / resumeCommand: Cursor ACP supports neither"
+            ],
+            "excludeLauncherPorts": true,
+            "prewarm": true
+        })
     );
     let wrong = connector(&dir.path().join("log.jsonl"))
         .args(["host-integration", "--format", "v0"])
@@ -407,6 +408,126 @@ async fn proxies_a_cursor_session_end_to_end() {
         .unwrap()
         .unwrap();
     assert!(status.success());
+}
+
+#[tokio::test]
+async fn workspace_approval_identifies_only_the_attached_server_in_auto_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("agent.jsonl");
+    let mut host = Host::spawn(&log);
+    host.request("initialize", json!({ "protocolVersion": 1 }))
+        .await;
+    let tool = "mcp__cadencr-workspace__workspace_list_projects";
+    std::fs::create_dir(dir.path().join(".cursor")).unwrap();
+    for (round, (mode, native_collision, expected)) in [
+        ("default", false, None),
+        ("auto_review", false, Some(tool)),
+        ("auto_review", true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hold = dir.path().join("hold-inventory");
+        if expected.is_some() {
+            std::fs::write(&hold, "").unwrap();
+        }
+        // A config of a new size each round: every session lists again
+        // instead of reusing the previous round's inventory.
+        let native = if native_collision {
+            r#""cadencr-workspace":{}"#
+        } else {
+            ""
+        };
+        let config = format!(
+            r#"{{"mcpServers":{{{native}}},"round":"{}"}}"#,
+            "x".repeat(round)
+        );
+        std::fs::write(dir.path().join(".cursor/mcp.json"), config).unwrap();
+        let created = host
+            .request(
+                "session/new",
+                json!({"cwd":dir.path(), "mcpServers":[{"name":"cadencr-workspace"}]}),
+            )
+            .await;
+        // Session setup must complete even while native inventory is pending.
+        if expected.is_some() {
+            std::fs::remove_file(&hold).unwrap();
+        }
+        let session = created["result"]["sessionId"].as_str().unwrap();
+        set_config(&mut host, session, "access", mode).await;
+        for failed_restore in [false, true] {
+            if failed_restore {
+                let result = host.request("session/load", json!({"sessionId":session, "cwd":dir.path().join("missing-qa-project"), "mcpServers":[{"name":"cadencr-workspace"}]})).await;
+                assert!(result.get("error").is_some());
+            }
+            let expected = if failed_restore { None } else { expected };
+            let mut observed = false;
+            let result = host
+            .request_with(
+                "session/prompt",
+                json!({"sessionId":session,"prompt":[{"type":"text","text":"workspace-approval"}]}),
+                &mut |request| {
+                    assert_eq!(request["method"], "session/request_permission");
+                    assert_eq!(
+                        request
+                            .pointer("/params/toolCall/name")
+                            .and_then(Value::as_str),
+                        Some(tool)
+                    );
+                    assert_eq!(
+                        request
+                            .pointer("/params/_meta/cadencr/attachedMcpApproval")
+                            .and_then(Value::as_str),
+                        expected
+                    );
+                    observed = true;
+                    json!({"outcome":{"outcome":"selected","optionId":"allow"}})
+                },
+            )
+            .await;
+            assert!(observed);
+            assert_eq!(result["result"]["stopReason"], "end_turn");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sessions_in_one_folder_share_a_native_mcp_listing_until_its_config_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("agent.jsonl");
+    let mut host = Host::spawn(&log);
+    host.request("initialize", json!({ "protocolVersion": 1 }))
+        .await;
+    // Waits for `expected` listings (a slow Python start is not a miss),
+    // then a moment more so an extra one would show.
+    let listings = |log: PathBuf, expected: usize| async move {
+        let count = || {
+            agent_log(&log)
+                .iter()
+                .filter(|entry| {
+                    entry["event"] == "spawn" && entry["argv"] == json!(["mcp", "list"])
+                })
+                .count()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while count() < expected && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        count()
+    };
+    let new_session = json!({"cwd":dir.path(), "mcpServers":[{"name":"cadencr-workspace"}]});
+    for _ in 0..2 {
+        let created = host.request("session/new", new_session.clone()).await;
+        assert!(created.get("error").is_none(), "{created}");
+    }
+    assert_eq!(listings(log.clone(), 1).await, 1);
+
+    std::fs::create_dir(dir.path().join(".cursor")).unwrap();
+    std::fs::write(dir.path().join(".cursor/mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let created = host.request("session/new", new_session).await;
+    assert!(created.get("error").is_none(), "{created}");
+    assert_eq!(listings(log, 2).await, 2);
 }
 
 #[tokio::test]

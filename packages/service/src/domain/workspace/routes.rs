@@ -80,10 +80,13 @@ pub async fn set_setting_handler(
             "unknown workspace settings key: {key}"
         )));
     }
-    service::set_setting(&state.write_pool, &key, &body.value).await?;
-    Ok(Json(SettingValueResponse {
-        value: Some(body.value),
-    }))
+    let value = if let Some(expected) = body.expected_value {
+        settings_store::global_set_if_current(key, expected, body.value).await?
+    } else {
+        service::set_setting(&state.write_pool, &key, &body.value).await?;
+        Some(body.value)
+    };
+    Ok(Json(SettingValueResponse { value }))
 }
 
 #[utoipa::path(put, path = "/api/workspace/settings", request_body = SetSettingsBatchRequest, responses((status = 200, body = Vec<Setting>)))]
@@ -101,7 +104,7 @@ pub async fn set_workspace_settings_batch_handler(
         )));
     }
     settings_store::global_set_many(&body.values).await?;
-    Ok(Json(settings_store::global_list()))
+    Ok(Json(settings_store::global_list()?))
 }
 
 #[utoipa::path(get, path = "/api/workspace/model-settings", responses((status = 200, body = ModelSettings)))]

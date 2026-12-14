@@ -25,8 +25,43 @@ pub fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Open a regular file without following a final symlink; never truncate it.
 /// chmod acts on the opened descriptor, so a renamed path cannot redirect it.
 pub fn open_owner_only(path: &Path, create: bool) -> Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(create);
+    open_private(
+        path,
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create),
+    )
+}
+
+/// Like [`open_owner_only`], creating the file when missing, but every write
+/// lands at its end (`O_APPEND`): for a log that must never overwrite itself.
+pub fn open_owner_only_append(path: &Path) -> Result<std::fs::File> {
+    open_private(path, std::fs::OpenOptions::new().append(true).create(true))
+}
+
+/// Create (`0600`) or open the lock file at `path` and take its exclusive
+/// advisory lock without waiting: `None` when another open file holds it. The
+/// lock lasts as long as the returned file.
+pub fn try_lock_owner_only(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = open_owner_only(path, true).map_err(into_io_error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// An `anyhow` failure as an `io::Error` of the same kind, its context kept
+/// in the message.
+pub fn into_io_error(error: anyhow::Error) -> std::io::Error {
+    let kind = error
+        .downcast_ref::<std::io::Error>()
+        .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+    std::io::Error::new(kind, format!("{error:#}"))
+}
+
+fn open_private(path: &Path, options: &mut std::fs::OpenOptions) -> Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -37,7 +72,35 @@ pub fn open_owner_only(path: &Path, create: bool) -> Result<std::fs::File> {
     let file = options
         .open(path)
         .with_context(|| format!("open private file {}", path.display()))?;
+    validate_and_tighten_private_file(&file, path, false)?;
+    Ok(file)
+}
+
+/// Open an existing regular file read-only without following a final symlink.
+/// Uses `O_RDONLY` on Unix so reading a watched file never triggers
+/// `IN_CLOSE_WRITE` on Linux, and preserves `0400` owner-read-only files.
+pub fn open_owner_only_read(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("open private file {}", path.display()))?;
+    validate_and_tighten_private_file(&file, path, true)?;
+    Ok(file)
+}
+
+fn validate_and_tighten_private_file(
+    file: &std::fs::File,
+    path: &Path,
+    allow_read_only: bool,
+) -> Result<()> {
     let metadata = file.metadata()?;
+    anyhow::ensure!(!metadata.is_dir(), "{} is a directory", path.display());
     anyhow::ensure!(metadata.is_file(), "not a regular file: {}", path.display());
     #[cfg(unix)]
     {
@@ -47,12 +110,14 @@ pub fn open_owner_only(path: &Path, create: bool) -> Result<std::fs::File> {
             "refusing hard-linked private file: {}",
             path.display()
         );
-        if metadata.permissions().mode() & 0o7777 != 0o600 {
+        let mode = metadata.permissions().mode() & 0o7777;
+        let allowed = mode == 0o600 || (allow_read_only && mode == 0o400);
+        if !allowed {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("chmod 600 {}", path.display()))?;
         }
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Only the known Cadencr roots are ours to tighten; custom ancestors are not.
@@ -208,6 +273,44 @@ mod tests {
     }
 
     #[test]
+    fn append_handles_create_private_files_and_never_overwrite() {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("service.log");
+        open_owner_only_append(&path)
+            .unwrap()
+            .write_all(b"one\n")
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_owner_only_append(&path)
+            .unwrap()
+            .write_all(b"two\n")
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n");
+        assert_eq!(mode(&path), 0o600, "a loosened file is tightened again");
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_owner_only_append(&link).is_err());
+    }
+
+    #[test]
+    fn a_lock_is_exclusive_until_its_file_closes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let held = try_lock_owner_only(&path).unwrap().expect("first lock");
+        assert_eq!(mode(&path), 0o600);
+        assert!(try_lock_owner_only(&path).unwrap().is_none());
+        drop(held);
+        assert!(try_lock_owner_only(&path).unwrap().is_some());
+
+        let link = dir.path().join("link.lock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(try_lock_owner_only(&link).is_err());
+    }
+
+    #[test]
     fn writes_new_secret_owner_only() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("secret");
@@ -242,5 +345,51 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         ensure_owner_only(&path).unwrap();
         assert_eq!(mode(&path), 0o600, "load-time tighten must fix perms");
+    }
+
+    #[test]
+    fn open_owner_only_read_allows_0600_and_0400_without_modifying_metadata() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_secret(&path, b"{}").unwrap();
+
+        let before_600 = std::fs::metadata(&path).unwrap();
+        let mut buf = String::new();
+        open_owner_only_read(&path)
+            .unwrap()
+            .read_to_string(&mut buf)
+            .unwrap();
+        assert_eq!(buf, "{}");
+        let after_600 = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (before_600.ctime(), before_600.ctime_nsec()),
+            (after_600.ctime(), after_600.ctime_nsec())
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let before_400 = std::fs::metadata(&path).unwrap();
+        buf.clear();
+        open_owner_only_read(&path)
+            .unwrap()
+            .read_to_string(&mut buf)
+            .unwrap();
+        assert_eq!(buf, "{}");
+        assert_eq!(mode(&path), 0o400, "0400 read-only mode must be preserved");
+        let after_400 = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (before_400.ctime(), before_400.ctime_nsec()),
+            (after_400.ctime(), after_400.ctime_nsec())
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_owner_only_read(&path).unwrap();
+        assert_eq!(mode(&path), 0o600, "loose perms tightened on read");
+
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let err = open_owner_only_read(&subdir).unwrap_err().to_string();
+        assert!(err.to_lowercase().contains("directory"), "{err}");
     }
 }

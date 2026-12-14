@@ -1,14 +1,85 @@
+use crate::domain::agents::adapter::RuntimeEvent;
+
+/// Stream activity controls the running mark, independently of whether
+/// the event itself contributes a transcript block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Activity {
+    BetweenTurns,
+    Continuing,
+    Started,
+    Resumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnEnd {
+    Completed,
+    Failed,
+    Interrupted(u64),
+    Superseded,
+}
+
+/// The provider turn can end while the session stays visibly busy. Use the
+/// same decision for sub-agents, receipts, the terminal frame and the queue.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TurnResult {
+    pub end: TurnEnd,
+    pub held: bool,
+    pub settles_prompt: bool,
+    pub resume_support: Option<bool>,
+}
+
+impl TurnEnd {
+    pub(super) fn classify(
+        event: &RuntimeEvent,
+        generation: Option<u64>,
+        stopped: Option<u64>,
+    ) -> Self {
+        match stopped {
+            Some(id) if Some(id) != generation => Self::Superseded,
+            Some(id) => Self::Interrupted(id),
+            None if event.result_error().is_some() => Self::Failed,
+            None => Self::Completed,
+        }
+    }
+}
+
+impl TurnResult {
+    pub(super) fn from_event(
+        event: &RuntimeEvent,
+        end: TurnEnd,
+        resume_support: Option<bool>,
+        has_background: bool,
+    ) -> Self {
+        let held = has_background && matches!(end, TurnEnd::Completed | TurnEnd::Failed);
+        // A held result only acknowledges the prompt when it explicitly
+        // reports background work. Autonomous replies never own receipts.
+        let settles_prompt = end != TurnEnd::Superseded
+            && !event.is_detached_reply_end()
+            && (!held || event.background_agent_signal().is_some());
+        Self {
+            end,
+            held,
+            settles_prompt,
+            resume_support,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::domain::ws_session) struct StreamTurnState {
     phase: TurnPhase,
     surfaced_error_this_turn: bool,
+    /// Code of the last provider error the main agent reported this turn.
+    provider_error_code: Option<String>,
     started_at: std::time::Instant,
+    /// An unregistered reader can have a real result with no generation.
+    last_prompt_result_generation: Option<Option<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnPhase {
     AwaitingFirstEvent,
-    Active,
+    Active(Option<u64>),
     BetweenTurnsAfterResult,
 }
 
@@ -17,7 +88,9 @@ impl StreamTurnState {
         Self {
             phase: TurnPhase::AwaitingFirstEvent,
             surfaced_error_this_turn: false,
+            provider_error_code: None,
             started_at: std::time::Instant::now(),
+            last_prompt_result_generation: None,
         }
     }
 
@@ -44,12 +117,44 @@ impl StreamTurnState {
         self.surfaced_error_this_turn |= parent_tool_use_id.is_none();
     }
 
-    pub(in crate::domain::ws_session) fn mark_fresh_turn_started(&mut self) {
-        if self.is_between_turns() {
+    pub(super) fn active_in(&self, generation: Option<u64>) -> bool {
+        self.phase == TurnPhase::Active(generation)
+    }
+
+    pub(super) fn start_activity(&mut self, generation: Option<u64>) -> Activity {
+        let resumed = !self.active_in(generation) && self.phase != TurnPhase::AwaitingFirstEvent;
+        if !self.active_in(generation) {
             self.started_at = std::time::Instant::now();
         }
-        self.phase = TurnPhase::Active;
+        self.phase = TurnPhase::Active(generation);
         self.surfaced_error_this_turn = false;
+        self.provider_error_code = None;
+        if resumed {
+            Activity::Resumed
+        } else {
+            Activity::Started
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::domain::ws_session) fn mark_fresh_turn_started(&mut self) {
+        self.start_activity(None);
+    }
+
+    /// Remember a provider error the main agent (not a sub-agent) reported.
+    pub(in crate::domain::ws_session) fn note_provider_error(
+        &mut self,
+        event: &crate::domain::agents::adapter::RuntimeEvent,
+    ) {
+        if let Some(error) = event.provider_error() {
+            if error.parent_tool_use_id.is_none() {
+                self.provider_error_code = error.code.map(ToOwned::to_owned);
+            }
+        }
+    }
+
+    pub(in crate::domain::ws_session) fn provider_error_code(&self) -> Option<&str> {
+        self.provider_error_code.as_deref()
     }
 
     pub(in crate::domain::ws_session) fn elapsed_seconds(&self) -> u64 {
@@ -58,6 +163,19 @@ impl StreamTurnState {
 
     pub(in crate::domain::ws_session) fn mark_result(&mut self) {
         self.phase = TurnPhase::BetweenTurnsAfterResult;
+    }
+
+    pub(super) fn detached_result_generation(&self) -> Option<u64> {
+        self.last_prompt_result_generation.flatten()
+    }
+
+    /// Only accepted foreground results can authorize autonomous replies.
+    pub(super) fn record_prompt_result(&mut self, generation: Option<u64>) {
+        self.last_prompt_result_generation = Some(generation);
+    }
+
+    pub(super) fn accepts_detached_result(&self, generation: Option<u64>) -> bool {
+        self.last_prompt_result_generation == Some(generation)
     }
 }
 
@@ -105,5 +223,18 @@ mod tests {
         assert!(state.has_error_surfaced_this_turn());
         state.mark_error_surfaced(Some("spawn-other"));
         assert!(state.has_error_surfaced_this_turn());
+    }
+
+    #[test]
+    fn a_detached_reply_cannot_end_a_newer_preparing_prompt() {
+        let mut state = StreamTurnState::new();
+        assert!(!state.accepts_detached_result(None));
+        state.record_prompt_result(None);
+        assert!(state.accepts_detached_result(None));
+        state.record_prompt_result(Some(2));
+        assert!(state.accepts_detached_result(Some(2)));
+        assert!(!state.accepts_detached_result(Some(3)));
+        state.record_prompt_result(Some(3));
+        assert!(state.accepts_detached_result(Some(3)));
     }
 }

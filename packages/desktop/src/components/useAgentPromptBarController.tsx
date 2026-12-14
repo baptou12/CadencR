@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import {
   useCallback,
   useEffect,
@@ -31,7 +32,7 @@ import { useAgentPromptSend } from "./agent-prompt-send";
 import { shouldFocusPromptFromSurfaceClick } from "./agent-prompt-focus";
 import type { PromptEditorHandle } from "./prompt-editor/PromptEditor";
 import { useDeferredAgentPrompts } from "./useDeferredAgentPrompts";
-import { useQueueSend } from "./composer/useQueueSend";
+import { discardEditedQueueIntent, useQueueSend } from "./composer/useQueueSend";
 import { useContextualSend } from "./composer/useContextualSend";
 import { useVirtualSkillWizard } from "./composer/useVirtualSkillWizard";
 
@@ -99,8 +100,13 @@ function useSpecialPromptState(props: AgentPromptBarProps, state: PromptState) {
     !!deferred.visiblePermission ||
     !!deferred.visiblePlanApproval ||
     !!deferred.visibleQuestions?.length;
+  const putOffCount = Number(deferred.permissionLater) + Number(deferred.questionsLater);
+  const putOffCountRef = useRef(putOffCount);
   useEffect(() => {
+    const putOff = putOffCount > putOffCountRef.current;
+    putOffCountRef.current = putOffCount;
     if (hasSpecialState) {
+      if (state.hadSpecialStateRef.current) return;
       state.hadSpecialStateRef.current = true;
       state.shouldRestoreFocusRef.current = !!state.wrapperRef.current?.contains(
         document.activeElement,
@@ -109,11 +115,13 @@ function useSpecialPromptState(props: AgentPromptBarProps, state: PromptState) {
     }
     if (!state.hadSpecialStateRef.current) return;
     state.hadSpecialStateRef.current = false;
-    if (!state.shouldRestoreFocusRef.current) return;
+    const restore = state.shouldRestoreFocusRef.current;
     state.shouldRestoreFocusRef.current = false;
-    requestAnimationFrame(() => state.editorRef.current?.focus());
+    // A gate put off ("Later") hands focus to its pending row's button instead.
+    if (restore && !putOff) requestAnimationFrame(() => state.editorRef.current?.focus());
   }, [
     hasSpecialState,
+    putOffCount,
     state.editorRef,
     state.hadSpecialStateRef,
     state.shouldRestoreFocusRef,
@@ -149,6 +157,7 @@ function usePromptSending(
     saveDraft: state.draft.saveDraft,
     addHistoryEntry,
     getAttachments,
+    textRef: state.textRef,
     interactedRef: state.interactedRef,
     sendInFlightRef: state.sendInFlightRef,
   });
@@ -159,7 +168,11 @@ function usePromptSending(
       state.attachments.attachments.length > 0 ||
       contextual.contextItemCount > 0;
   const canSend =
-    hasSendableContent && !props.disabled && !send.sending && !special.permissionDeferred;
+    hasSendableContent &&
+    !props.disabled &&
+    !send.sending &&
+    !special.permissionDeferred &&
+    !special.permissionLater;
   const handleSend = useCallback((): void => {
     if (!canSend) return;
     const run = isShellCommandMode ? props.onSend : contextual.withContext(props.onSend);
@@ -196,6 +209,8 @@ function usePromptSending(
   const queue = useQueueSend({
     sessionId: props.sessionId,
     isRunning: props.status === "agent",
+    steeringAcknowledged: props.steeringAcknowledged,
+    draft: state.text,
     canSend,
     isShellCommandMode,
     attachmentCount: state.attachments.attachments.length,
@@ -204,46 +219,15 @@ function usePromptSending(
     withContext: contextual.withContext,
     handleEnterSend,
   });
-  const enter = useEnterOrQueue(props, state, queue, handleEnterSend);
   return {
     canSend,
-    canQueue: queue.canQueue,
-    queuesOnEnter: enter.queuesOnEnter,
-    handleQueue: queue.handleQueue,
-    handleModEnterSend: queue.handleModEnterSend,
-    handleEnterSend: enter.handleEnterOrQueue,
+    ...queue,
     handleSend,
     handleSplitAction,
     scheduleControl,
     sending: send.sending,
     skillWizard: skillWizard.state,
   };
-}
-
-/**
- * A provider that can't take a prompt mid-turn gets it after the turn: Enter
- * queues rather than promising a steer nobody will acknowledge. Images can't
- * wait in the queue, so a prompt carrying them is sent.
- */
-function useEnterOrQueue(
-  props: AgentPromptBarProps,
-  state: PromptState,
-  queue: { canQueue: boolean; handleQueue: () => void },
-  handleEnterSend: () => boolean,
-) {
-  const queuesOnEnter =
-    props.status === "agent" &&
-    props.steeringAcknowledged === false &&
-    state.attachments.attachments.length === 0;
-  const { canQueue, handleQueue } = queue;
-  const handleEnterOrQueue = useCallback((): boolean => {
-    if (queuesOnEnter && canQueue) {
-      handleQueue();
-      return true;
-    }
-    return handleEnterSend();
-  }, [canQueue, handleEnterSend, handleQueue, queuesOnEnter]);
-  return { queuesOnEnter, handleEnterOrQueue };
 }
 
 function usePromptEditorActions(props: AgentPromptBarProps, state: PromptState) {
@@ -256,6 +240,7 @@ function usePromptEditorActions(props: AgentPromptBarProps, state: PromptState) 
       // The send-time clear must not wipe the persisted draft: it stays until
       // the prompt is delivered, so an app closed mid-send can restore it.
       if (state.restoringDraftRef.current || state.sendInFlightRef.current) return;
+      discardEditedQueueIntent(props.sessionId, newText);
       state.interactedRef.current = true;
       if (state.navigatingHistoryRef.current) {
         state.navigatingHistoryRef.current = false;
@@ -265,6 +250,7 @@ function usePromptEditorActions(props: AgentPromptBarProps, state: PromptState) 
       state.history.resetNavigation();
     },
     [
+      props.sessionId,
       state.draft.saveDraft,
       state.history.resetNavigation,
       state.interactedRef,
@@ -344,6 +330,7 @@ export function useAgentPromptBarController(
   props: AgentPromptBarProps,
   ref: ForwardedRef<AgentPromptBarHandle>,
 ) {
+  const { t } = useUiTranslation();
   const promptCommandPolicy = props.promptCommandPolicy ?? DEFAULT_PROMPT_COMMAND_POLICY;
   const state = usePromptState(props);
   const isShellCommandMode = promptCommandPolicy.userShell && state.text.startsWith("!");
@@ -377,9 +364,13 @@ export function useAgentPromptBarController(
     onStop: props.onStop,
   });
   const promptCommandHint = [
-    "/ commands",
-    supportsDollarSkillReferences(promptCommandPolicy) ? "$ skills" : undefined,
-    promptCommandPolicy.userShell ? "! shell" : undefined,
+    t("conversation.composer.useAgentPromptBarController.commands", "/ commands"),
+    supportsDollarSkillReferences(promptCommandPolicy)
+      ? t("conversation.composer.useAgentPromptBarController.skills", "$ skills")
+      : undefined,
+    promptCommandPolicy.userShell
+      ? t("conversation.composer.useAgentPromptBarController.shell", "! shell")
+      : undefined,
   ]
     .filter((hint): hint is string => !!hint)
     .join(", ");

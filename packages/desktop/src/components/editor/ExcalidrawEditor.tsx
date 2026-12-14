@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 /**
  * In-editor canvas editor for `.excalidraw` scene files. Instead of showing
  * the raw JSON in CodeMirror, this mounts the embedded Excalidraw component so
@@ -32,9 +33,10 @@ import { useEditorStore } from "@/stores/editor-store";
 import { useSetting } from "@/hooks/useSetting";
 import { useScopedGlobalShortcutById } from "@/hooks/useShortcut";
 import { getFileName } from "@/lib/file-language";
-import { registerSave, unregisterSave } from "./editorSaveRegistry";
+import { registerSave } from "./editorSaveRegistry";
 import { useExcalidrawSave } from "./useExcalidrawSave";
 import { parseScene, type ParsedScene } from "./excalidraw-scene";
+import { displayGitPath } from "@/lib/git-display-path";
 
 interface ExcalidrawEditorProps {
   filePath: string;
@@ -65,32 +67,15 @@ function useSceneSavedHandler(
   lastSerializedVersionRef: MutableRefObject<number | null>,
   baselineVersionRef: MutableRefObject<number | null>,
   isDirtyRef: MutableRefObject<boolean>,
-  setDirty: SetEditorDirty,
-  featureId: number,
-  paneId: string,
-  filePath: string,
-): () => void {
+): () => boolean {
   return useCallback(() => {
     const savedVersion = lastSerializedVersionRef.current;
     baselineVersionRef.current = savedVersion;
     const api = apiRef.current;
-    const liveVersion = api ? getSceneVersion(api.getSceneElements()) : savedVersion;
-    if (savedVersion !== null && liveVersion !== savedVersion) {
-      isDirtyRef.current = true;
-      setDirty(featureId, paneId, filePath, true);
-    } else {
-      isDirtyRef.current = false;
-    }
-  }, [
-    apiRef,
-    baselineVersionRef,
-    featureId,
-    filePath,
-    isDirtyRef,
-    lastSerializedVersionRef,
-    paneId,
-    setDirty,
-  ]);
+    const current = api !== null && getSceneVersion(api.getSceneElements()) === savedVersion;
+    isDirtyRef.current = !current;
+    return current;
+  }, [apiRef, baselineVersionRef, isDirtyRef, lastSerializedVersionRef]);
 }
 
 function useSceneChangeHandler(
@@ -157,8 +142,10 @@ function useParsedExcalidrawScene(filePath: string, projectId: number, featureId
     },
   );
   const parsedRef = useRef<ParsedScene | null>(null);
+  const revision = useRef<string | undefined>(undefined);
   if (parsedRef.current === null && data !== undefined) {
     parsedRef.current = parseScene(data.content);
+    revision.current = data.revision;
   }
   const { initialData, error: parseError } = parsedRef.current ?? {
     initialData: null,
@@ -168,7 +155,7 @@ function useParsedExcalidrawScene(filePath: string, projectId: number, featureId
     if (parseError) toast.error(parseError, { id: `excalidraw:${filePath}` });
   }, [filePath, parseError]);
   const errorMessage = parseError ?? (readError instanceof Error ? readError.message : null);
-  return useMemo(() => ({ initialData, errorMessage }), [errorMessage, initialData]);
+  return useMemo(() => ({ initialData, errorMessage, revision }), [errorMessage, initialData]);
 }
 
 interface ExcalidrawEditorViewProps {
@@ -188,6 +175,7 @@ function ExcalidrawEditorView({
   onApi,
   onChange,
 }: ExcalidrawEditorViewProps) {
+  const { t } = useUiTranslation();
   return (
     <div className="h-full flex flex-col">
       <div className="flex-1 min-h-0 relative">
@@ -204,8 +192,10 @@ function ExcalidrawEditorView({
         )}
       </div>
       <div className="flex items-center justify-between px-3 py-0.5 border-t border-border bg-card text-xs text-muted-foreground shrink-0">
-        <span className="truncate">{fileName}</span>
-        {autoSavedVisible ? <span>Auto-saved</span> : null}
+        <span className="truncate">{displayGitPath(fileName)}</span>
+        {autoSavedVisible ? (
+          <span>{t("workspace.editor.excalidrawEditor.autoSaved", "Auto-saved")}</span>
+        ) : null}
       </div>
     </div>
   );
@@ -222,13 +212,21 @@ function ExcalidrawEditorImpl({ filePath, projectId, featureId, paneId }: Excali
   const isDirtyRef = useRef(false);
 
   const setDirty = useEditorStore((s) => s.setDirty);
-  const isFocusedPane = useEditorStore((s) => s.features[featureId]?.activePaneId === paneId);
+  const isFocusedPane = useEditorStore(
+    (s) =>
+      s.features[featureId]?.activePaneId === paneId &&
+      s.features[featureId]?.panes[paneId]?.activeFilePath === filePath,
+  );
 
   const { value: autoSaveSetting } = useSetting("editor_auto_save");
   const isAutoSaveEnabledRef = useRef(false);
   isAutoSaveEnabledRef.current = (autoSaveSetting ?? "false") === "true";
 
-  const { initialData, errorMessage } = useParsedExcalidrawScene(filePath, projectId, featureId);
+  const { initialData, errorMessage, revision } = useParsedExcalidrawScene(
+    filePath,
+    projectId,
+    featureId,
+  );
 
   const serialize = useSceneSerializer(apiRef, lastSerializedVersionRef);
   const handleSaved = useSceneSavedHandler(
@@ -236,18 +234,15 @@ function ExcalidrawEditorImpl({ filePath, projectId, featureId, paneId }: Excali
     lastSerializedVersionRef,
     baselineVersionRef,
     isDirtyRef,
-    setDirty,
-    featureId,
-    paneId,
-    filePath,
   );
 
-  const { save, saveQuiet, autoSavedVisible } = useExcalidrawSave({
+  const { save, saveForClose, saveQuiet, autoSavedVisible } = useExcalidrawSave({
     projectId,
     featureId,
     paneId,
     filePath,
     serialize,
+    revision,
     onSaved: handleSaved,
   });
 
@@ -280,9 +275,8 @@ function ExcalidrawEditorImpl({ filePath, projectId, featureId, paneId }: Excali
   // Register with the save registry so "Save All" and close-tab prompts reach
   // the canvas the same way they reach CodeMirror buffers.
   useEffect(() => {
-    registerSave(paneId, filePath, save);
-    return () => unregisterSave(paneId, filePath);
-  }, [paneId, filePath, save]);
+    return registerSave({ featureId, paneId, filePath }, saveForClose);
+  }, [featureId, paneId, filePath, saveForClose]);
 
   useEffect(() => {
     return () => {

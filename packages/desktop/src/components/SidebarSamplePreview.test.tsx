@@ -62,7 +62,7 @@ describe("sidebar sample preview", () => {
     const live = render(
       <PinnedConversationRow
         feature={conversation.feature}
-        activeFeatureId={null}
+        isActive={false}
         hasLiveWorktree
         worktree={conversation.worktree}
         onNavigate={vi.fn()}
@@ -178,6 +178,24 @@ describe("sidebar sample preview", () => {
     act(() => useSidebarPreviewStore.getState().setHighlight(null));
     expect(screen.getByTestId("frame")).not.toHaveAttribute("data-sidebar-highlight");
     expect(renders).toBe(1);
+  });
+
+  it("is a season-mode surface, holding snow only on the samples that are open", async () => {
+    const { user } = renderPreview();
+    const rows = () => [...document.querySelectorAll<HTMLElement>("[data-sidebar-sample-row]")];
+    const holding = () =>
+      rows().filter(
+        (row) => row.hasAttribute("data-season-surface") && !row.hasAttribute("data-season-inert"),
+      );
+    expect(rows().length).toBeGreaterThan(1);
+    expect(rows().every((row) => row.hasAttribute("data-season-surface"))).toBe(true);
+    expect(holding()).not.toHaveLength(0);
+
+    const target = rows().find((row) => !holding().includes(row));
+    if (!target) throw new Error("every sample row already holds snow");
+    expect(target).toHaveAttribute("data-season-surface", expect.stringMatching(/^feature-/));
+    await user.click(target);
+    expect(holding()).toContain(target);
   });
 
   it("regroups the samples by the chosen lens, and sorts projects by name", () => {

@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
  * Apply an LSP `WorkspaceEdit` to Cadencr's files.
  *
@@ -45,9 +46,9 @@ export interface WorkspaceEditHost {
   /** Save an open file by URI through the editor's normal save path. */
   saveOpenFile: (uri: string) => Promise<void>;
   /** Read a closed file's full text by absolute path. */
-  readFileText: (absPath: string) => Promise<string>;
+  readFileText: (absPath: string) => Promise<{ content: string; revision: string }>;
   /** Write a closed file's full text by absolute path. */
-  writeFileText: (absPath: string, content: string) => Promise<void>;
+  writeFileText: (absPath: string, content: string, revision: string) => Promise<void>;
 }
 
 /** Result of applying a workspace edit. */
@@ -110,7 +111,10 @@ export async function applyWorkspaceEdit(
   host: WorkspaceEditHost,
 ): Promise<WorkspaceEditResult> {
   const plugin = LSPPlugin.get(view);
-  if (!plugin) throw new Error("No language server attached");
+  if (!plugin)
+    throw new Error(
+      translateUi("workspace.editor.workspace-edit.noServer", "No language server attached"),
+    );
   const workspace = plugin.client.workspace;
   const byUri = collectEdits(edit);
   let fileCount = 0;
@@ -125,12 +129,19 @@ export async function applyWorkspaceEdit(
       continue;
     }
     const absPath = fileUriToPath(uri);
-    if (!absPath) throw new Error(`Cannot resolve file: ${uri}`);
-    const original = await host.readFileText(absPath);
+    if (!absPath)
+      throw new Error(
+        translateUi(
+          "workspace.editor.workspace-edit.unresolvedFile",
+          "Cannot resolve file: {{uri}}",
+          { uri },
+        ),
+      );
+    const { content: original, revision } = await host.readFileText(absPath);
     const docLike = textFromString(view, original);
     const next = applyEditsToText(docLike, edits);
     if (next !== original) {
-      await host.writeFileText(absPath, next);
+      await host.writeFileText(absPath, next, revision);
     }
     fileCount += 1;
   }

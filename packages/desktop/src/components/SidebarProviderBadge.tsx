@@ -1,12 +1,13 @@
 import { memo, type CSSProperties, type ReactElement } from "react";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import { AgentIcon } from "@/components/AgentIcon";
 import { ShortcutTooltip } from "@/components/ShortcutTooltip";
-import { BotIcon } from "lucide-react";
 import { useProviderMetadata } from "@/lib/provider-icons";
 import { cn } from "@/lib/utils";
 import { thinkingEffortLabel, parseThinkingEffort } from "@/shared/thinking-effort";
 import { useSidebarOption } from "@/stores/sidebar-config-store";
 
-/** A provider's mono mark tinted with the text color; a bot glyph without one. */
+/** A provider's mono mark tinted with the text color; an agent glyph without one. */
 export function ProviderMonoMark({
   iconSrc,
   scale,
@@ -16,7 +17,7 @@ export function ProviderMonoMark({
   scale?: number | null;
   className?: string;
 }): ReactElement {
-  if (!iconSrc) return <BotIcon className={cn("size-3.5", className)} aria-hidden />;
+  if (!iconSrc) return <AgentIcon className={cn("size-3.5", className)} aria-hidden />;
   return (
     <span
       aria-hidden
@@ -43,6 +44,7 @@ export const SidebarProviderBadge = memo(function SidebarProviderBadge({
   modelId,
   thinkingEffort,
 }: SidebarProviderBadgeProps): ReactElement | null {
+  const { t } = useUiTranslation();
   const meta = useProviderMetadata(providerId, null, "mono");
   const providerDisplay = useSidebarOption("provider");
   if (!meta || providerDisplay === "hidden") return null;
@@ -50,8 +52,8 @@ export const SidebarProviderBadge = memo(function SidebarProviderBadge({
   const effort = parseThinkingEffort(thinkingEffort ?? undefined);
   const detail = [
     meta.label,
-    modelId?.trim() || "Default",
-    effort ? thinkingEffortLabel(effort) : "Default",
+    modelId?.trim() || t("sidebar.provider.defaultModel", "Default"),
+    effort ? thinkingEffortLabel(effort) : t("sidebar.provider.defaultEffort", "Default"),
   ].join(" · ");
 
   return (

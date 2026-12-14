@@ -4,6 +4,7 @@ mod delivery_lifecycle;
 mod mode_fallback;
 mod runtime_registration;
 mod spawn;
+mod spawn_overlap;
 use super::super::{SdkSessions, SessionConfig};
 use super::bridge::WsBridgeCanUseTool;
 use super::content::{build_persist_content, payload_attachments};
@@ -13,7 +14,9 @@ use super::prompt_resume_resolution::refresh_resume_session_id_from_db;
 use super::prompt_status::{
     mark_agent_running, persist_and_publish_prompt, PromptPersistenceOutcome,
 };
-use super::prompt_worktree::prepare_branch_provisioning;
+use super::prompt_worktree::{
+    prepare_branch_provisioning, record_new_worktree_choice, FirstPromptNaming,
+};
 use super::user_shell_context::claim_pending_user_shell_context;
 use crate::app_state::AppState;
 use crate::domain::agents::adapter::{AgentRuntimeAdapter, RuntimeSpawnConfig};
@@ -42,6 +45,7 @@ pub(in crate::domain::ws_session) struct PendingPromptContext {
     pub(in crate::domain::ws_session) permission_tx: Option<PermissionResponseSender>,
     pub internal_replay: bool,
     pub wait_for_delivery: bool,
+    pub remember_selection: bool,
     pub spawn_claim: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Identity of the exact Pending handle, preserved across in-place controls.
     pub handle_identity: super::super::state::RuntimeHandleIdentity,
@@ -49,6 +53,15 @@ pub(in crate::domain::ws_session) struct PendingPromptContext {
 pub(in crate::domain::ws_session) async fn handle_pending_prompt(
     mut context: PendingPromptContext,
 ) -> Result<(), String> {
+    super::prompt_pending_prewarm::note_first_prompt(context.db_session_id);
+    let pool = &context.app_state.write_pool;
+    if let Err(error) = record_new_worktree_choice(pool, context.feature_id, &context.payload).await
+    {
+        let failure = format!("branch setup failed: {error}");
+        let wait_for_delivery = context.wait_for_delivery;
+        report_branch_setup_error(context, error).await;
+        return reported_failure(wait_for_delivery, &failure);
+    }
     let persistence = persist_initial_user_message(&context).await?;
     if !persistence.should_dispatch() {
         return Ok(());
@@ -102,8 +115,8 @@ pub(in crate::domain::ws_session) async fn handle_pending_prompt(
     if context.spawn_claim.is_some() {
         crate::domain::ws_session::handler::let_controls_through();
     }
-    let auto_name_handled = match prepare_worktree(&mut context).await {
-        Ok(handled) => handled,
+    let naming = match prepare_worktree(&mut context).await {
+        Ok(naming) => naming,
         Err(error) => {
             delivery_lifecycle::fail_pending_receipt(
                 &context,
@@ -120,7 +133,7 @@ pub(in crate::domain::ws_session) async fn handle_pending_prompt(
             return reported_failure(wait_for_delivery, &failure);
         }
     };
-    if let Err(error) = reresolve_worktree_and_resume(&mut context).await {
+    if let Err(error) = reresolve_worktree_and_resume(&mut context, &naming).await {
         delivery_lifecycle::fail_pending_receipt(
             &context,
             receipt_message_uuid.as_deref(),
@@ -132,19 +145,20 @@ pub(in crate::domain::ws_session) async fn handle_pending_prompt(
         report_branch_setup_error(context, error).await;
         return reported_failure(wait_for_delivery, "worktree verification failed");
     }
-    super::prompt_checkpoint::capture_pre_turn_pending(&context, persistence.message_id()).await;
     attach_permission_bridge(&mut context);
-    if let Err(error) = super::prompt_pending_mcp::attach_cadencr_mcp(&mut context).await {
+    if let Err(error) = super::prompt_pending_mcp::attach_cadencr_mcp(&mut context) {
+        let code = error.code();
+        let message = error.to_string();
         delivery_lifecycle::fail_pending_receipt(
             &context,
             receipt_message_uuid.as_deref(),
             dispatch_claim.as_ref(),
-            &error,
+            &message,
         )
         .await;
         let wait_for_delivery = context.wait_for_delivery;
-        report_mcp_attach_error(context, error).await;
-        return reported_failure(wait_for_delivery, "failed to attach MCP servers");
+        report_mcp_attach_error(context, code, &message).await;
+        return reported_failure(wait_for_delivery, &message);
     }
     validate_resume_id(&*adapter, &mut context);
     mode_fallback::apply_spawn_mode_fallback(&mut context, &*adapter).await;
@@ -183,16 +197,15 @@ pub(in crate::domain::ws_session) async fn handle_pending_prompt(
             return reported_failure(context.wait_for_delivery, &error);
         }
     };
-    spawn_runtime(
-        context,
-        &*adapter,
-        auto_name_handled,
+    let inputs = spawn::SpawnInputs {
+        naming,
         receipt_message_uuid,
         dispatch_claim,
         conversation_references,
         user_shell_context,
-    )
-    .await
+        checkpoint_message_id: persistence.message_id(),
+    };
+    spawn_runtime(context, &*adapter, inputs).await
 }
 
 fn reported_failure(wait_for_delivery: bool, message: &str) -> Result<(), String> {
@@ -209,15 +222,25 @@ fn reported_failure(wait_for_delivery: bool, message: &str) -> Result<(), String
 /// both from the DB — the source of truth — so a follow-up from any device
 /// always resumes the SAME provider session in the SAME worktree instead of
 /// starting a fresh agent in the project root.
-async fn reresolve_worktree_and_resume(context: &mut PendingPromptContext) -> Result<(), String> {
-    let path =
-        worktree::resolve_feature_cwd(&context.app_state.read_pool, context.feature_id).await?;
-    let cwd = std::path::PathBuf::from(&path);
-    if context.options.cwd != cwd {
-        info!(context.db_session_id, runtime_cwd = %path, "re-resolved runtime cwd from DB before spawn");
-        context.config.canonical_cwd = permissions::canonicalize_worktree(&cwd);
-        context.config.cwd = cwd.clone();
-        context.options.cwd = cwd;
+///
+/// A new worktree this prompt just recorded (`naming` renames its branch) is
+/// already the runtime cwd, checked as this prompt recorded it (made now, or a
+/// prewarmed one found still in place): checking it again would list every
+/// worktree of the project on the first prompt's path.
+async fn reresolve_worktree_and_resume(
+    context: &mut PendingPromptContext,
+    naming: &FirstPromptNaming,
+) -> Result<(), String> {
+    if !matches!(naming, FirstPromptNaming::NameThenRenameBranch(_)) {
+        let path =
+            worktree::resolve_feature_cwd(&context.app_state.read_pool, context.feature_id).await?;
+        let cwd = std::path::PathBuf::from(&path);
+        if context.options.cwd != cwd {
+            info!(context.db_session_id, runtime_cwd = %path, "re-resolved runtime cwd from DB before spawn");
+            context.config.canonical_cwd = permissions::canonicalize_worktree(&cwd);
+            context.config.cwd = cwd.clone();
+            context.options.cwd = cwd;
+        }
     }
     if let Some(sid) = refresh_resume_session_id_from_db(
         &mut context.options,
@@ -288,7 +311,7 @@ async fn resolve_adapter_or_report(
         }
     }
 }
-async fn prepare_worktree(context: &mut PendingPromptContext) -> Result<bool, String> {
+async fn prepare_worktree(context: &mut PendingPromptContext) -> Result<FirstPromptNaming, String> {
     prepare_branch_provisioning(
         &context.app_state,
         &context.app_state.write_pool,
@@ -318,7 +341,7 @@ async fn report_branch_setup_error(context: PendingPromptContext, message: Strin
         .await;
 }
 
-async fn report_mcp_attach_error(context: PendingPromptContext, message: String) {
+async fn report_mcp_attach_error(context: PendingPromptContext, code: &'static str, message: &str) {
     error!(context.db_session_id, error = %message, "failed to attach Cadencr MCP servers");
     persist_pause_and_send_session_error()
         .pool(&context.app_state.write_pool)
@@ -327,8 +350,8 @@ async fn report_mcp_attach_error(context: PendingPromptContext, message: String)
         .ref_id(&context.envelope_id)
         .feature_id(context.feature_id)
         .session_id(context.db_session_id)
-        .code("MCP_ATTACH_ERROR")
-        .message(&message)
+        .code(code)
+        .message(message)
         .call()
         .await;
 }
@@ -363,4 +386,76 @@ fn validate_resume_id(adapter: &dyn AgentRuntimeAdapter, context: &mut PendingPr
         "dropping invalid resume_session_id before spawn"
     );
     context.options.resume_session_id = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ws_session::handler::tests::support::make_in_place_effort_handle;
+    use crate::domain::ws_session::runtime::state::new_sdk_sessions;
+    use crate::domain::ws_session::runtime::QueryState;
+    use crate::shared::migrate::{run_migrations, MigrationContext};
+
+    /// A first prompt that fails before its worktree is provisioned is retried
+    /// without its branch setup: the new worktree it chose is recorded first,
+    /// so the retry provisions it instead of running in the project folder.
+    #[tokio::test]
+    async fn a_failed_first_prompt_keeps_its_new_worktree_choice() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        run_migrations(&MigrationContext::pool_only(&pool))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO projects (id, name, path) VALUES (1, 'QA', '/tmp/qa')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO features (id, project_id, title) VALUES (1, 1, 'Fresh')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        worktree::set_setting(&pool, 1, "worktree_mode", "skip")
+            .await
+            .unwrap();
+        let options = RuntimeSpawnConfig::default();
+        let mut handle = make_in_place_effort_handle(1);
+        handle.state = QueryState::Pending(options.clone());
+        let (handle_identity, config) = (handle.identity.clone(), handle.config.clone());
+        let sessions = new_sdk_sessions();
+        sessions.lock().await.insert(7, handle);
+        let context = PendingPromptContext {
+            envelope_id: "first".into(),
+            sender: SessionOutput::headless(),
+            sdk_sessions: sessions,
+            app_state: AppState::with_pool(pool.clone()),
+            db_session_id: 7,
+            feature_id: 1,
+            // No adapter: the prompt fails before any worktree is provisioned.
+            provider_id: "no-such-provider".into(),
+            spawned_model: None,
+            spawned_thinking_effort: None,
+            config,
+            options,
+            payload: serde_json::from_value(serde_json::json!({
+                "session_id": "7",
+                "text": "first",
+                "use_worktree": true,
+                "new_worktree": { "base_branch": null },
+            }))
+            .unwrap(),
+            permission_tx: Some(permission_response_channel().0),
+            internal_replay: true,
+            wait_for_delivery: true,
+            remember_selection: false,
+            spawn_claim: None,
+            handle_identity,
+        };
+
+        assert!(handle_pending_prompt(context).await.is_err());
+
+        let mode = worktree::get_setting(&pool, 1, "worktree_mode")
+            .await
+            .unwrap();
+        assert_eq!(mode.as_deref(), Some("new"));
+        assert!(worktree::provisioning_unfinished(&pool, 1).await.unwrap());
+    }
 }

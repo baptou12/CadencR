@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
-use codex_app_server_sdk_rs::{AppServerSpawnOptions, CodexAppServerClient, CodexModel};
+use codex_app_server_sdk_rs::{CodexAppServerClient, CodexModel};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::app_server_failure;
+use super::config_fingerprint::fingerprint_effective_config;
 use super::revision_cache;
 use super::timeouts::{
     with_probe_timeout, with_timeout, FINGERPRINT_MODELS_TIMEOUT, PROBE_TIMEOUT,
@@ -17,8 +17,9 @@ pub(super) use super::native_config::{
     catalog_with_effective_config, enrich_resume_config, native_effective_config,
 };
 
-use super::{profiles, unavailable_catalog, DEFAULT_MODE_REQUEST_USER_INPUT_FEATURE, PROVIDER_ID};
-use crate::domain::agents::adapter::{ResolvedRuntimeProfile, RuntimeError};
+use super::spawn_options::app_server_spawn_options;
+use super::{profiles, PROVIDER_ID};
+use crate::domain::agents::adapter::{ResolvedRuntimeProfile, RuntimeError, RuntimeSpawnConfig};
 use crate::domain::agents::adapter::{RuntimeConfigOverrides, RuntimeEffectiveConfig};
 use crate::domain::agents::runtime::ProviderCatalogEntry;
 use crate::domain::agents::runtime::{ProviderProfileEntry, ProviderProfilesResponse};
@@ -47,17 +48,17 @@ async fn probe_config_and_models(
         Some(cwd.to_path_buf()),
     ))
     .await?;
+    let secrets = app_server_failure::secrets(profile.map(|profile| &profile.env));
     let result = async {
         client.initialize_with_timeout(PROBE_TIMEOUT).await?;
         let config = with_probe_timeout("Codex config/read", client.config_read(cwd))
             .await
-            .map_err(|_| RuntimeError::new("Codex rejected the effective configuration"))?;
+            .map_err(|error| app_server_failure::config_unreadable(error, &secrets))?;
         let models = with_timeout(models_timeout, "Codex model/list", client.model_list()).await;
         Ok::<_, RuntimeError>((config, models))
     }
     .await;
     client.shutdown().await;
-    let secrets = app_server_failure::secrets(profile.map(|profile| &profile.env));
     let explain = |error| app_server_failure::explain(&client, error, &secrets);
     let (config, models) = result.map_err(explain)?;
     Ok((config, models.map_err(explain)))
@@ -161,13 +162,23 @@ async fn probe_fingerprint(
     models_timeout: Duration,
 ) -> Result<revision_cache::Fingerprint, RuntimeError> {
     let probe_started = SystemTime::now();
-    let (mut config, models) = probe_config_and_models(Some(profile), cwd, models_timeout).await?;
+    let (config, models) = probe_config_and_models(Some(profile), cwd, models_timeout).await?;
+    // Kept with the probe: the effective configuration surfaces it.
+    let models = models.map_err(|error| error.to_string());
+    remember_probe(profile, cwd, config, models, probe_started)
+}
+
+/// Fingerprint `config` and keep it, with `models`, as `profile`'s probe in
+/// `cwd`, read from `probe_started` on.
+fn remember_probe(
+    profile: &ResolvedRuntimeProfile,
+    cwd: &Path,
+    mut config: Value,
+    models: Result<Vec<CodexModel>, String>,
+    probe_started: SystemTime,
+) -> Result<revision_cache::Fingerprint, RuntimeError> {
     let revision = fingerprint_effective_config(&profile.revision, &mut config)?;
-    let probe = Arc::new(revision_cache::ProfileProbe {
-        config,
-        // Kept with the probe: the effective configuration surfaces it.
-        models: models.map_err(|error| error.to_string()),
-    });
+    let probe = Arc::new(revision_cache::ProfileProbe { config, models });
     let key = revision_key(profile, cwd);
     revision_cache::store(key, revision.clone(), Arc::clone(&probe), probe_started);
     Ok(revision_cache::Fingerprint {
@@ -177,67 +188,61 @@ async fn probe_fingerprint(
     })
 }
 
+/// Keep what a session's own app-server read in its folder as the profile
+/// probe there: the next resolution in that folder (the first prompt that
+/// adopts a runtime prewarmed there, or the next one of a conversation) then
+/// skips its throwaway app-server. Not when the first thread in a project made
+/// Codex record its trust in the user's config file: that write outdates the
+/// probe, and the next resolution reads the folder again. Only when the session
+/// runs with exactly the profile's environment, which the probe would use.
+pub(super) fn remember_session_probe(
+    config: &RuntimeSpawnConfig,
+    config_read: &Value,
+    models: &[CodexModel],
+    read_started: SystemTime,
+) {
+    // A profile that no longer resolves fails the next resolution itself,
+    // which reports it; nothing is kept for it meanwhile.
+    let Ok(profile) = resolve_profile_for_selection(config.profile.as_deref()) else {
+        return;
+    };
+    let session_env = config.env.clone().unwrap_or_default();
+    if profile.env != session_env || profile.env_unset != config.env_unset {
+        return;
+    }
+    let models = Ok(models.to_vec());
+    let config_read = config_read.clone();
+    if let Err(error) = remember_probe(&profile, &config.cwd, config_read, models, read_started) {
+        // Only serializing the configuration fails: the next resolution's own
+        // probe fails the same way, and reports it to the user.
+        tracing::warn!(%error, "Codex session configuration not kept as the profile probe");
+    }
+}
+
 fn revision_key(profile: &ResolvedRuntimeProfile, cwd: &Path) -> revision_cache::RevisionKey {
     revision_cache::RevisionKey::new(&profile.env, &profile.env_unset, cwd, &profile.revision)
 }
 
-fn fingerprint_effective_config(
-    stored_revision: &str,
-    config: &mut Value,
-) -> Result<String, RuntimeError> {
-    let mut digest = Sha256::new();
-    digest.update(stored_revision.as_bytes());
-    // Codex serializes config maps from a HashMap, so key order differs on
-    // every app-server; hash key-sorted or every prompt looks like a config
-    // change and forces a respawn.
-    config.sort_all_objects();
-    digest.update(serde_json::to_vec(config).map_err(|_| {
-        RuntimeError::new("Codex effective configuration could not be fingerprinted")
-    })?);
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
-pub(super) fn app_server_spawn_options(
-    env: Option<HashMap<String, String>>,
-    env_unset: Vec<String>,
-    cwd: Option<PathBuf>,
-) -> AppServerSpawnOptions {
-    AppServerSpawnOptions::builder()
-        .maybe_env(env)
-        .env_unset(env_unset)
-        .maybe_cwd(cwd)
-        .enable_features(vec![DEFAULT_MODE_REQUEST_USER_INPUT_FEATURE.to_string()])
-        .build()
-}
-
-pub(super) fn profile_catalog() -> ProviderProfilesResponse {
-    let active = profiles::active_id().unwrap_or_else(|| "default".to_string());
+pub(super) fn profile_catalog() -> Result<ProviderProfilesResponse, RuntimeError> {
+    let (profiles, active) = profiles::list_with_active().map_err(RuntimeError::Profile)?;
     let mut entries = vec![ProviderProfileEntry {
         id: "default".to_string(),
         label: "Default Codex home".to_string(),
         description: Some("Uses the user's shared Codex home and config".to_string()),
         is_default: true,
     }];
-    entries.extend(
-        profiles::list()
-            .into_iter()
-            .map(|profile| ProviderProfileEntry {
-                id: profile.id,
-                label: profile.name,
-                description: None,
-                is_default: false,
-            }),
-    );
-    ProviderProfilesResponse {
+    entries.extend(profiles.into_iter().map(|profile| ProviderProfileEntry {
+        id: profile.id,
+        label: profile.name,
+        description: None,
+        is_default: false,
+    }));
+    Ok(ProviderProfilesResponse {
         provider: PROVIDER_ID.to_string(),
-        active_profile: active,
+        active_profile: active.unwrap_or_else(|| "default".to_string()),
         default_profile: "default".to_string(),
         profiles: entries,
-    }
+    })
 }
 
 pub(super) async fn resolve_profile(
@@ -257,7 +262,7 @@ pub(super) fn resolve_profile_for_selection(
     let resolved = if selection == Some("default") {
         None
     } else {
-        profiles::resolve(selection).map_err(|error| RuntimeError::new(error.to_string()))?
+        profiles::resolve(selection).map_err(RuntimeError::Profile)?
     };
     let Some(resolved) = resolved else {
         return Ok(ResolvedRuntimeProfile {
@@ -301,19 +306,14 @@ pub(super) fn resolve_profile_for_selection(
 pub(super) async fn catalog_for_profile(
     profile: Option<&str>,
     cwd: Option<&Path>,
-) -> ProviderCatalogEntry {
-    let resolved = match resolve_profile_for_selection(profile) {
-        Ok(profile) => profile,
-        Err(error) => return unavailable_catalog(error.to_string()),
-    };
-    super::live_catalog::profile_catalog(&resolved, cwd).await
+) -> Result<ProviderCatalogEntry, RuntimeError> {
+    let resolved = resolve_profile_for_selection(profile)?;
+    Ok(super::live_catalog::profile_catalog(&resolved, cwd).await)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        effective_config_from, fingerprint_effective_config, resolve_profile_for_selection,
-    };
+    use super::{effective_config_from, resolve_profile_for_selection};
     use crate::domain::agents::adapter::RuntimeConfigOverrides;
     use codex_app_server_sdk_rs::CodexModel;
     use serde_json::json;
@@ -326,37 +326,6 @@ mod tests {
         assert!(profile.env.is_empty());
         assert!(profile.env_unset.is_empty());
         assert!(profile.state_identity.is_some());
-    }
-
-    #[test]
-    fn effective_revision_ignores_object_key_order() {
-        let mut ordered: serde_json::Value =
-            serde_json::from_str(r#"{"config":{"a":1,"b":{"x":1,"y":2}}}"#).unwrap();
-        let mut shuffled: serde_json::Value =
-            serde_json::from_str(r#"{"config":{"b":{"y":2,"x":1},"a":1}}"#).unwrap();
-        assert_eq!(
-            fingerprint_effective_config("stored", &mut ordered).unwrap(),
-            fingerprint_effective_config("stored", &mut shuffled).unwrap()
-        );
-    }
-
-    #[test]
-    fn effective_revision_tracks_config_layers_and_profile_changes() {
-        let mut config = json!({"config": {"model": "native", "model_reasoning_effort": "low"}});
-        let before = fingerprint_effective_config("stored", &mut config).unwrap();
-        assert_eq!(
-            before,
-            fingerprint_effective_config("stored", &mut config).unwrap()
-        );
-        assert_ne!(
-            before,
-            fingerprint_effective_config("changed-env", &mut config).unwrap()
-        );
-        let mut layered = json!({"config": {"model": "project", "model_reasoning_effort": "high"}});
-        assert_ne!(
-            before,
-            fingerprint_effective_config("stored", &mut layered).unwrap()
-        );
     }
 
     #[test]

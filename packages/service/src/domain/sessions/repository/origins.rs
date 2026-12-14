@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::{AssertSqlSafe, FromRow, SqlitePool};
+use sqlx::{AssertSqlSafe, FromRow, SqliteConnection, SqlitePool};
 
 use super::super::models::{AgentMessageOrigin, AgentMessageRow};
 use crate::error::AppError;
@@ -19,12 +19,14 @@ struct OriginRow {
     created_at: Option<String>,
 }
 
+const ORIGIN_CHUNK_SIZE: usize = 500;
+
 pub(super) async fn attach_message_origins(
     pool: &SqlitePool,
     messages_by_session: &mut HashMap<i64, Vec<AgentMessageRow>>,
 ) -> Result<(), AppError> {
     let message_ids = message_ids(messages_by_session);
-    if message_ids.is_empty() || !origin_table_exists(pool).await? {
+    if message_ids.is_empty() {
         return Ok(());
     }
     let origins = fetch_origins(pool, &message_ids).await?;
@@ -42,7 +44,7 @@ pub(super) async fn attach_message_origins(
 pub(crate) async fn get_message_origin(
     pool: &SqlitePool,
     message_id: i64,
-) -> Result<Option<AgentMessageOrigin>, AppError> {
+) -> Result<Option<AgentMessageOrigin>, sqlx::Error> {
     let row = sqlx::query_as::<_, OriginRow>(
         "SELECT message_id, origin_kind, source_session_id, source_feature_id,
                 source_project_id, source_message_id, note, created_at
@@ -52,6 +54,31 @@ pub(crate) async fn get_message_origin(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(AgentMessageOrigin::from))
+}
+
+/// Record where a message came from, in the transaction that inserted it.
+/// `created_at` is the time of this write.
+pub(crate) async fn insert_message_origin(
+    connection: &mut SqliteConnection,
+    message_id: i64,
+    origin: &AgentMessageOrigin,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO agent_message_origins
+         (message_id, origin_kind, source_session_id, source_feature_id, source_project_id,
+          source_message_id, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(message_id)
+    .bind(&origin.origin_kind)
+    .bind(origin.source_session_id)
+    .bind(origin.source_feature_id)
+    .bind(origin.source_project_id)
+    .bind(origin.source_message_id)
+    .bind(&origin.note)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 pub(crate) fn origin_matches_session_generated(
@@ -79,38 +106,29 @@ fn message_ids(messages_by_session: &HashMap<i64, Vec<AgentMessageRow>>) -> Vec<
     ids
 }
 
-async fn origin_table_exists(pool: &SqlitePool) -> Result<bool, AppError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'agent_message_origins'",
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
-}
-
 async fn fetch_origins(
     pool: &SqlitePool,
     message_ids: &[i64],
-) -> Result<HashMap<i64, AgentMessageOrigin>, AppError> {
-    let placeholders = message_ids
-        .iter()
-        .map(|_| "?")
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT message_id, origin_kind, source_session_id, source_feature_id,
-                source_project_id, source_message_id, note, created_at
-         FROM agent_message_origins WHERE message_id IN ({placeholders})"
-    );
-    let mut query = sqlx::query_as::<_, OriginRow>(AssertSqlSafe(sql));
-    for id in message_ids {
-        query = query.bind(id);
+) -> Result<HashMap<i64, AgentMessageOrigin>, sqlx::Error> {
+    let mut origins = HashMap::new();
+    for chunk in message_ids.chunks(ORIGIN_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT message_id, origin_kind, source_session_id, source_feature_id,
+                    source_project_id, source_message_id, note, created_at
+             FROM agent_message_origins WHERE message_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, OriginRow>(AssertSqlSafe(sql));
+        for id in chunk {
+            query = query.bind(id);
+        }
+        for row in query.fetch_all(pool).await? {
+            origins.insert(row.message_id, row.into());
+        }
     }
-    let rows = query.fetch_all(pool).await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.message_id, row.into()))
-        .collect())
+    Ok(origins)
 }
 
 impl From<OriginRow> for AgentMessageOrigin {

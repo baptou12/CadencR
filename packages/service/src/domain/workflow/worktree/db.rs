@@ -2,6 +2,9 @@
 
 use sqlx::SqlitePool;
 
+use super::WorktreeMode;
+use crate::error::AppError;
+
 /// Look up the project_id for a given feature.
 pub async fn get_project_id_for_feature(pool: &SqlitePool, feature_id: i64) -> Result<i64, String> {
     sqlx::query_scalar("SELECT project_id FROM features WHERE id = ?")
@@ -31,45 +34,49 @@ pub async fn get_project_directory(pool: &SqlitePool, project_id: i64) -> Result
 }
 
 /// Resolve the directory a feature's agent actually runs in: its worktree when
-/// one is provisioned and live, otherwise the project directory (features can
-/// run "on branch" directly in the project folder). Delegates to the single
+/// one is assigned, otherwise the project directory (features can run "on
+/// branch" directly in the project folder). Delegates to the single
 /// resolver in [`crate::domain::git::feature_dir`] so checkpoints, rewind/fork,
 /// terminals, and Git endpoints all agree.
 pub async fn resolve_feature_cwd(pool: &SqlitePool, feature_id: i64) -> Result<String, String> {
     crate::domain::git::feature_dir::resolve_feature_dir(pool, feature_id)
         .await
+        .and_then(|dir| dir.map(|dir| dir.cwd().map(str::to_owned)).transpose())
         .map_err(|error| format!("Failed to resolve directory for feature {feature_id}: {error}"))?
-        .map(|dir| dir.cwd)
         .ok_or_else(|| format!("Failed to look up project for feature {feature_id}: not found"))
 }
 
 /// Resolve the recorded worktree only when it still exists and is registered
 /// by the owning project repository. Verification and database failures are
 /// surfaced rather than silently routing work into a different directory.
-/// Plain projects have no Git worktree; callers keep using the project
-/// directory.
+/// Provisioning can retry when the recorded checkout is unavailable.
 pub async fn resolve_live_worktree(
     pool: &SqlitePool,
     feature_id: i64,
     project_path: &str,
 ) -> Result<Option<String>, String> {
-    crate::domain::git::feature_dir::resolve_feature_dir_in_project(pool, feature_id, project_path)
-        .await
-        .map(|dir| dir.live_worktree_cwd().map(str::to_string))
-        .map_err(|error| format!("Failed to verify feature worktree: {error}"))
+    async {
+        let dir = crate::domain::git::feature_dir::resolve_feature_dir_in_project(
+            pool,
+            feature_id,
+            project_path,
+        )
+        .await?;
+        Ok(dir.live_recorded_cwd().await?.map(str::to_owned))
+    }
+    .await
+    .map_err(|error: AppError| format!("Failed to verify feature worktree: {error}"))
 }
 
-pub async fn get_setting(pool: &SqlitePool, feature_id: i64, key: &str) -> Option<String> {
-    sqlx::query_as::<_, (String,)>(
-        "SELECT value FROM feature_settings WHERE feature_id = ? AND key = ?",
-    )
-    .bind(feature_id)
-    .bind(key)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .map(|r| r.0)
+/// Read one feature-level setting. A database failure is returned, not read
+/// as "unset": callers branch on these values (worktree mode, setup step) and
+/// must not take the unset path because a read failed.
+pub async fn get_setting(
+    pool: &SqlitePool,
+    feature_id: i64,
+    key: &str,
+) -> Result<Option<String>, AppError> {
+    crate::domain::git::repository::get_feature_setting(pool, feature_id, key).await
 }
 
 pub async fn set_setting(
@@ -106,9 +113,12 @@ pub(super) async fn lookup_project(
 
 /// Read the optional `worktree_base_branch` setting. Empty/whitespace values
 /// are treated as unset so the caller falls back to project HEAD.
-pub(super) async fn read_base_branch(read_pool: &SqlitePool, feature_id: i64) -> Option<String> {
-    get_setting(read_pool, feature_id, "worktree_base_branch")
-        .await
+pub(super) async fn read_base_branch(
+    read_pool: &SqlitePool,
+    feature_id: i64,
+) -> Result<Option<String>, AppError> {
+    Ok(get_setting(read_pool, feature_id, "worktree_base_branch")
+        .await?
         .and_then(|v| {
             let trimmed = v.trim();
             if trimmed.is_empty() {
@@ -116,7 +126,34 @@ pub(super) async fn read_base_branch(read_pool: &SqlitePool, feature_id: i64) ->
             } else {
                 Some(trimmed.to_string())
             }
-        })
+        }))
+}
+
+/// Read the user-selected worktree mode from feature settings, falling back
+/// to legacy `skip_worktree=true` for older rows.
+pub async fn read_worktree_mode(
+    read_pool: &SqlitePool,
+    feature_id: i64,
+) -> Result<WorktreeMode, AppError> {
+    if get_setting(read_pool, feature_id, "skip_worktree")
+        .await?
+        .as_deref()
+        == Some("true")
+    {
+        return Ok(WorktreeMode::Skip);
+    }
+    let mode = get_setting(read_pool, feature_id, "worktree_mode").await?;
+    Ok(match mode.as_deref() {
+        Some("skip") => WorktreeMode::Skip,
+        Some("reuse") => match get_setting(read_pool, feature_id, "worktree_reuse_branch").await? {
+            Some(b) if !b.trim().is_empty() => WorktreeMode::Reuse(b),
+            // Misconfigured reuse without a branch — fall back to New so we
+            // don't hang the feature on a NotFound. The handler validates
+            // this at create time; this is just defense in depth.
+            _ => WorktreeMode::New,
+        },
+        _ => WorktreeMode::New,
+    })
 }
 
 #[cfg(test)]
@@ -139,7 +176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_project_ignores_worktree_settings_but_corruption_still_errors() {
+    async fn a_legacy_project_binding_requires_git_for_provisioning_replay() {
         let pool = make_pool().await;
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap();
@@ -155,9 +192,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_setting_reports_a_database_failure_instead_of_unset() {
+        let pool = make_pool().await;
+        sqlx::query("DROP TABLE feature_settings")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(get_setting(&pool, 1, "worktree_mode").await.is_err());
+        assert!(read_base_branch(&pool, 1).await.is_err());
+    }
+
+    #[tokio::test]
     async fn read_base_branch_returns_none_when_unset() {
         let pool = make_pool().await;
-        assert_eq!(read_base_branch(&pool, 1).await, None);
+        assert_eq!(read_base_branch(&pool, 1).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -167,7 +215,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            read_base_branch(&pool, 1).await,
+            read_base_branch(&pool, 1).await.unwrap(),
             Some("develop".to_string())
         );
     }
@@ -178,7 +226,7 @@ mod tests {
         set_setting(&pool, 1, "worktree_base_branch", "   ")
             .await
             .unwrap();
-        assert_eq!(read_base_branch(&pool, 1).await, None);
+        assert_eq!(read_base_branch(&pool, 1).await.unwrap(), None);
     }
 
     /// Pool with the tables `resolve_feature_cwd` touches: a feature in a
@@ -301,6 +349,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(resolve_feature_cwd(&pool, 1).await.unwrap(), project_path);
+        let error = resolve_feature_cwd(&pool, 1).await.unwrap_err();
+        assert!(
+            error.contains("The feature's worktree is no longer available"),
+            "{error}"
+        );
     }
 }

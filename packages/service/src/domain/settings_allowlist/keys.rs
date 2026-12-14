@@ -39,6 +39,8 @@ pub const PROJECT_ALLOWED_KEYS: &[&str] = &[
     // Empty string clears it and restores the color dot.
     "icon_path",
     "setup_worktree",
+    // Shell commands run inside a worktree just before Cadencr removes it.
+    "destroy_worktree",
     // Per-project editor tooling selection (Phase 4). Each falls back to the
     // workspace-scoped default when unset on the project (see the matching
     // entries in WORKSPACE_ALLOWED_KEYS). `editor_typescript_server` picks the
@@ -166,6 +168,7 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     // last prompted with (written by the backend, not a configured default);
     // `auto_name` is global-only, with an optional custom system prompt.
     "model_session",
+    "last_prompt_selection",
     "model_auto_name",
     "agent_runtime_session",
     "agent_runtime_auto_name",
@@ -189,14 +192,28 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     // Master switch for fluid UI animations. When unset the frontend falls back
     // to the OS `prefers-reduced-motion` media query. Stored as "true" / "false".
     "animations_enabled",
+    "ui_language",
+    "ui_language_initialized",
     // Workspace default for the feature page's auto layout mode (panes follow
     // the agent and opened links). "true" / "false"; unset means on. Each
     // feature can override it via `layout_auto_mode`.
     "layout_auto_mode_default",
+    // Keyboard shortcuts bound to saved layouts, as a JSON object mapping a
+    // `feature_layouts.id` to its registry key tokens: `{"3":["mod","alt","1"]}`.
+    // See packages/desktop/src/lib/layout-shortcuts.ts.
+    "layout_shortcuts",
+    // Whether fullscreen mode (sidebar folded, current tab only) survives a
+    // switch to another conversation. "true" / "false"; unset means off: the
+    // switch leaves fullscreen.
+    "layout_fullscreen_keep_on_switch",
     // Custom tabs shown in place of built-in feature-page tabs, as a JSON
     // object `{"git":"my-vcs"}` (docs/CUSTOM_TABS.md §10). Unset: every
     // built-in shows. See packages/desktop/src/lib/plugin-tabs/tab-replacements.ts.
     "custom_tab_replacements",
+    // Holiday "season mode" overlay (falling snow, garlands). Purely cosmetic,
+    // theme-independent. Stored as "true" / "false"; unset means off. Mirrors
+    // SEASON_MODE_SETTING_KEY in packages/desktop/src/lib/season/season-setting.ts.
+    "season_mode",
     // Monospace font family for the terminal, editor, and code snippets.
     // A missing value means "Default" (see DEFAULT_MONO_STACK in
     // packages/desktop/src/lib/fonts/constants.ts). Stored as the raw family
@@ -218,6 +235,15 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     // the stream's right edge). Stored as "true" / "false"; unset means
     // enabled. See packages/desktop/src/lib/agent-message-navigator.ts.
     "agent_message_navigator_enabled",
+    // The band behind the message navigator's ticks marking the prompts whose
+    // turns are on screen. Stored as "true" / "false"; unset means enabled.
+    // See packages/desktop/src/lib/agent-message-navigator.ts.
+    "agent_message_navigator_range_enabled",
+    // Agent tab "Sticky prompt": while a reply is read, a one-line reminder at
+    // the top of the transcript recalls the prompt it answers. Stored as
+    // "true" / "false"; unset means enabled. See
+    // packages/desktop/src/lib/agent-message-navigator.ts.
+    "agent_sticky_prompt_enabled",
     // How the composer's context meter reads, cycled by clicking it. One of
     // the CONTEXT_METER_DISPLAYS values in
     // packages/desktop/src/lib/context-meter-display.ts; unset means
@@ -248,10 +274,10 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     "agent_restart_resume_enabled",
     "workspace_mcp_max_result_chars",
     // Storage retention. `retention_compact_archived_enabled` toggles the sweep
-    // that strips heavy tool payloads (terminal output, screenshots) out of
-    // features archived longer than `retention_compact_archived_days`. The
-    // conversation itself is never deleted — only the oversized bodies the UI
-    // already truncates on read.
+    // that removes inline images from tool outputs and shortens large tool
+    // outputs in features archived longer than `retention_compact_archived_days`.
+    // The conversation, its prompts, replies and tool arguments are never
+    // deleted; the feature is marked `content_compacted_at`.
     "retention_compact_archived_enabled",
     "retention_compact_archived_days",
     // Remote access (host UI). `remote_access_enabled` persists whether the
@@ -263,6 +289,7 @@ pub const WORKSPACE_ALLOWED_KEYS: &[&str] = &[
     crate::remote::REMOTE_TUNNEL_HOST_SETTING,
     // Neovim Power Mode intensity (Phase 1a). One of "off", "basic", "arcade".
     "editor_vim_mode_level",
+    "editor_backend",
 ];
 
 /// Prefixes whose suffix is a free-form `<provider>_<model-id>` identifier.

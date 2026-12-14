@@ -11,6 +11,10 @@ const imageState = vi.hoisted(() => ({ fetchChangelogImage: vi.fn() }));
 vi.mock("./changelog-images", () => ({ fetchChangelogImage: imageState.fetchChangelogImage }));
 
 const updaterState = vi.hoisted(() => ({
+  loads: 0,
+  allowPrerelease: false,
+  allowDowngrade: false,
+  channel: null as string | null,
   quitAndInstall: vi.fn(),
   checkForUpdates: vi.fn(() => Promise.resolve()),
   on: vi.fn(),
@@ -41,27 +45,50 @@ vi.mock("electron", () => ({
   },
 }));
 
-vi.mock("electron-updater", () => ({
-  default: {
-    autoUpdater: {
-      get autoDownload() {
-        return true;
+vi.mock("electron-updater", () => {
+  updaterState.loads += 1;
+  return {
+    default: {
+      autoUpdater: {
+        get allowPrerelease() {
+          return updaterState.allowPrerelease;
+        },
+        set allowPrerelease(value: boolean) {
+          updaterState.allowPrerelease = value;
+        },
+        get allowDowngrade() {
+          return updaterState.allowDowngrade;
+        },
+        set allowDowngrade(value: boolean) {
+          updaterState.allowDowngrade = value;
+        },
+        get channel() {
+          return updaterState.channel;
+        },
+        set channel(value: string | null) {
+          updaterState.channel = value;
+          // Mirror electron-updater's real setter side effect so tests catch regressions.
+          updaterState.allowDowngrade = true;
+        },
+        get autoDownload() {
+          return true;
+        },
+        set autoDownload(_value: boolean) {},
+        get autoInstallOnAppQuit() {
+          return true;
+        },
+        set autoInstallOnAppQuit(_value: boolean) {},
+        get logger() {
+          return console;
+        },
+        set logger(_value: Console) {},
+        checkForUpdates: updaterState.checkForUpdates,
+        quitAndInstall: updaterState.quitAndInstall,
+        on: updaterState.on,
       },
-      set autoDownload(_value: boolean) {},
-      get autoInstallOnAppQuit() {
-        return true;
-      },
-      set autoInstallOnAppQuit(_value: boolean) {},
-      get logger() {
-        return console;
-      },
-      set logger(_value: Console) {},
-      checkForUpdates: updaterState.checkForUpdates,
-      quitAndInstall: updaterState.quitAndInstall,
-      on: updaterState.on,
     },
-  },
-}));
+  };
+});
 
 function trustedEvent(): IpcMainInvokeEvent {
   return {
@@ -87,10 +114,74 @@ describe("auto-updater IPC", () => {
     vi.resetModules();
     electronState.isPackaged = true;
     electronState.handlers.clear();
+    updaterState.allowPrerelease = false;
+    updaterState.allowDowngrade = false;
+    updaterState.channel = null;
+    updaterState.loads = 0;
     updaterState.quitAndInstall.mockClear();
     updaterState.checkForUpdates.mockClear();
     updaterState.on.mockClear();
     imageState.fetchChangelogImage.mockReset();
+  });
+
+  it("loads electron-updater when the updater starts, not with the main process", async () => {
+    const { initAutoUpdater, registerAutoUpdaterIpc, shutdownAutoUpdater } =
+      await import("./updater");
+    registerAutoUpdaterIpc({ getMainWindow: mainWindow });
+    expect(updaterState.loads).toBe(0);
+
+    initAutoUpdater({ getMainWindow: mainWindow });
+    await vi.dynamicImportSettled();
+    expect(updaterState.loads).toBe(1);
+    expect(updaterState.on).toHaveBeenCalledWith("update-downloaded", expect.any(Function));
+    shutdownAutoUpdater();
+  });
+
+  it("starts no check when the app quits before electron-updater has loaded", async () => {
+    vi.useFakeTimers();
+    try {
+      const { initAutoUpdater, shutdownAutoUpdater } = await import("./updater");
+      initAutoUpdater({ getMainWindow: mainWindow });
+      shutdownAutoUpdater();
+      await vi.dynamicImportSettled();
+
+      expect(updaterState.on).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the first check when the app quits before it runs", async () => {
+    vi.useFakeTimers();
+    try {
+      const { initAutoUpdater, shutdownAutoUpdater } = await import("./updater");
+      initAutoUpdater({ getMainWindow: mainWindow });
+      await vi.dynamicImportSettled();
+      expect(vi.getTimerCount()).toBe(2);
+
+      shutdownAutoUpdater();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("attaches the update listeners before a check sent while electron-updater loads", async () => {
+    const { initAutoUpdater, registerAutoUpdaterIpc, shutdownAutoUpdater } =
+      await import("./updater");
+    registerAutoUpdaterIpc({ getMainWindow: mainWindow });
+    initAutoUpdater({ getMainWindow: mainWindow });
+    const check = electronState.handlers.get("app:check-for-updates");
+    expect(check).toBeDefined();
+    await check?.(trustedEvent());
+    await vi.dynamicImportSettled();
+    await vi.waitFor(() => expect(updaterState.checkForUpdates).toHaveBeenCalledTimes(1));
+
+    const listenersAttached = updaterState.on.mock.invocationCallOrder[0];
+    const checked = updaterState.checkForUpdates.mock.invocationCallOrder[0];
+    expect(listenersAttached).toBeLessThan(checked);
+    shutdownAutoUpdater();
   });
 
   it("runs install preparation before quitAndInstall for a Linux deb package", async () => {
@@ -146,12 +237,46 @@ describe("auto-updater IPC", () => {
     expect(imageState.fetchChangelogImage).toHaveBeenCalledWith(source);
   });
 
+  it("keeps the wish to install once agents finish for a reloaded renderer", async () => {
+    const { initAutoUpdater, registerAutoUpdaterIpc, shutdownAutoUpdater } =
+      await import("./updater");
+    const window = mainWindow();
+    registerAutoUpdaterIpc({ getMainWindow: () => window });
+    initAutoUpdater({ getMainWindow: () => window });
+    await vi.dynamicImportSettled();
+    const setWish = electronState.handlers.get("app:set-install-when-agents-finish");
+    const read = electronState.handlers.get("app:update-state");
+    expect(setWish).toBeDefined();
+
+    // Nothing downloaded yet: refused, not recorded.
+    expect(() => setWish?.(trustedEvent(), true)).toThrow("No downloaded update");
+    expect(() => setWish?.(trustedEvent(), "yes")).toThrow("must be a boolean");
+
+    const downloaded = updaterState.on.mock.calls.find(
+      ([event]) => event === "update-downloaded",
+    )?.[1] as (info: { version: string }) => void;
+    downloaded({ version: "0.2.0" });
+    expect(await setWish?.(trustedEvent(), true)).toMatchObject({ installWhenAgentsFinish: true });
+    expect(window.webContents.send).toHaveBeenLastCalledWith(
+      "update:state",
+      expect.objectContaining({ installWhenAgentsFinish: true }),
+    );
+    expect(await read?.(trustedEvent())).toMatchObject({ installWhenAgentsFinish: true });
+
+    // Installing settles the wish.
+    await electronState.handlers.get("app:install-update")?.(trustedEvent());
+    expect(updaterState.quitAndInstall).toHaveBeenCalledOnce();
+    expect(await read?.(trustedEvent())).toMatchObject({ installWhenAgentsFinish: false });
+    shutdownAutoUpdater();
+  });
+
   it("keeps the update state in the main process for a renderer that mounts later", async () => {
     const { initAutoUpdater, registerAutoUpdaterIpc, shutdownAutoUpdater } =
       await import("./updater");
     const window = mainWindow();
     registerAutoUpdaterIpc({ getMainWindow: () => window });
     initAutoUpdater({ getMainWindow: () => window });
+    await vi.dynamicImportSettled();
     const listener = (name: string) =>
       updaterState.on.mock.calls.find(([event]) => event === name)?.[1] as (info: {
         version: string;
@@ -183,14 +308,35 @@ describe("auto-updater IPC", () => {
       const window = mainWindow();
       registerAutoUpdaterIpc({ getMainWindow: () => window });
       initAutoUpdater({ getMainWindow: () => window });
+      await vi.dynamicImportSettled();
 
       const read = await electronState.handlers.get("app:update-state")?.(trustedEvent());
-      expect(read).toMatchObject({ status: "unsupported", revision: 1 });
+      expect(read).toMatchObject({
+        status: "unsupported",
+        unsupportedReason: "unsupported-install",
+        unsupportedMessage: null,
+        revision: 1,
+      });
       const checked = await electronState.handlers.get("app:check-for-updates")?.(trustedEvent());
       expect(checked).toEqual(read);
       expect(window.webContents.send).toHaveBeenCalledOnce();
       expect(updaterState.checkForUpdates).not.toHaveBeenCalled();
     });
+  });
+
+  it("publishes a stable development-build reason for an explicit update check", async () => {
+    electronState.isPackaged = false;
+    const { registerAutoUpdaterIpc } = await import("./updater");
+    const window = mainWindow();
+    registerAutoUpdaterIpc({ getMainWindow: () => window });
+
+    const checked = await electronState.handlers.get("app:check-for-updates")?.(trustedEvent());
+    expect(checked).toMatchObject({
+      status: "unsupported",
+      unsupportedReason: "dev-build",
+      unsupportedMessage: null,
+    });
+    expect(updaterState.checkForUpdates).not.toHaveBeenCalled();
   });
 
   it("replays dev update events into the main-process state", async () => {
@@ -207,6 +353,7 @@ describe("auto-updater IPC", () => {
       const window = mainWindow();
       registerAutoUpdaterIpc({ getMainWindow: () => window });
       initAutoUpdater({ getMainWindow: () => window });
+      await vi.dynamicImportSettled();
       expect(await electronState.handlers.get("app:update-state")?.(trustedEvent())).toMatchObject({
         status: "downloading",
         version: "9.9.9",
@@ -225,6 +372,7 @@ describe("auto-updater IPC", () => {
       const { initAutoUpdater, registerAutoUpdaterIpc } = await import("./updater");
       registerAutoUpdaterIpc({ getMainWindow: mainWindow });
       initAutoUpdater({ getMainWindow: mainWindow });
+      await vi.dynamicImportSettled();
       expect(await electronState.handlers.get("app:update-state")?.(trustedEvent())).toMatchObject({
         status: "error",
         error: expect.stringMatching(/^Invalid dev update events/),
@@ -234,10 +382,43 @@ describe("auto-updater IPC", () => {
     }
   });
 
+  describe("Linux alpha prerelease channel", () => {
+    const realPlatform = process.platform;
+
+    afterEach(() => {
+      Object.defineProperty(process, "platform", { value: realPlatform });
+    });
+
+    it("tracks linux-alpha on Linux without enabling downgrades", async () => {
+      Object.defineProperty(process, "platform", { value: "linux" });
+      const { initAutoUpdater, shutdownAutoUpdater } = await import("./updater");
+      initAutoUpdater({ getMainWindow: mainWindow });
+      await vi.dynamicImportSettled();
+      expect(updaterState.allowPrerelease).toBe(true);
+      expect(updaterState.channel).toBe("linux-alpha");
+      expect(updaterState.allowDowngrade).toBe(false);
+      shutdownAutoUpdater();
+    });
+
+    it("leaves macOS on the default stable release channel", async () => {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      const { initAutoUpdater, shutdownAutoUpdater } = await import("./updater");
+      initAutoUpdater({ getMainWindow: mainWindow });
+      await vi.dynamicImportSettled();
+      expect(updaterState.allowPrerelease).toBe(false);
+      expect(updaterState.channel).toBeNull();
+      expect(updaterState.allowDowngrade).toBe(false);
+      shutdownAutoUpdater();
+    });
+  });
+
   describe("a latest release without latest-linux.yml", () => {
     const realPlatform = process.platform;
     const missingFeed = Object.assign(new Error("Cannot find latest-linux.yml"), {
       code: "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND",
+    });
+    const noPublishedVersions = Object.assign(new Error("No published versions on GitHub"), {
+      code: "ERR_UPDATER_NO_PUBLISHED_VERSIONS",
     });
 
     afterEach(() => {
@@ -259,10 +440,43 @@ describe("auto-updater IPC", () => {
       return outcome;
     }
 
-    it("means no update yet on Linux, where the alpha packages are attached by hand", async () => {
+    it("means no update yet on Linux, where the alpha ships on its own prerelease", async () => {
       expect(await checkWith("linux", missingFeed)).toMatchObject({
         status: "up-to-date",
         version: "0.1.0",
+      });
+    });
+
+    it("treats an empty linux-alpha feed window as up to date on Linux", async () => {
+      expect(await checkWith("linux", noPublishedVersions)).toMatchObject({
+        status: "up-to-date",
+        version: "0.1.0",
+      });
+    });
+
+    it("treats an empty linux-alpha feed window as up to date on background Linux error events", async () => {
+      Object.defineProperty(process, "platform", { value: "linux" });
+      const { initAutoUpdater, registerAutoUpdaterIpc, shutdownAutoUpdater } =
+        await import("./updater");
+      const window = mainWindow();
+      registerAutoUpdaterIpc({ getMainWindow: () => window });
+      initAutoUpdater({ getMainWindow: () => window });
+      await vi.dynamicImportSettled();
+      const onError = updaterState.on.mock.calls.find(([event]) => event === "error")?.[1] as (
+        error: Error,
+      ) => void;
+      onError(noPublishedVersions);
+      expect(await electronState.handlers.get("app:update-state")?.(trustedEvent())).toMatchObject({
+        status: "up-to-date",
+        version: "0.1.0",
+      });
+      shutdownAutoUpdater();
+    });
+
+    it("keeps ERR_UPDATER_NO_PUBLISHED_VERSIONS as an error on macOS", async () => {
+      expect(await checkWith("darwin", noPublishedVersions)).toMatchObject({
+        status: "error",
+        error: "No published versions on GitHub",
       });
     });
 

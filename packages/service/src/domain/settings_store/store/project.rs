@@ -2,27 +2,26 @@
 //! derives from the project name (see `paths::project_file`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
+use tokio::sync::MutexGuard;
 
 use crate::domain::projects::models::ProjectSetting;
 use crate::error::AppError;
+use crate::shared::no_replace_rename::rename_no_replace;
 
-use super::super::{dir, lock, paths, Scope, SettingWarning};
-use super::{load, read_for_edit, set_value, set_values, write_content};
+use super::super::{cache, dir, file, lock, paths, Scope, SettingWarning};
+use super::{read, read_for_edit, read_key, set_value, set_values, write_content, SettingsMap};
 
 pub async fn project_path(pool: &SqlitePool, project_id: i64) -> Result<PathBuf, AppError> {
     paths::project_file(&dir::global_dir(), pool, project_id).await
 }
 
 /// The project document's path and validated scalar values (plus warnings).
-pub async fn project_map(
-    pool: &SqlitePool,
-    project_id: i64,
-) -> Result<(PathBuf, BTreeMap<String, String>, Vec<SettingWarning>), AppError> {
+pub async fn project_map(pool: &SqlitePool, project_id: i64) -> Result<SettingsMap, AppError> {
     let path = project_path(pool, project_id).await?;
-    let (map, warnings) = load(&path, Scope::Project);
+    let (map, warnings) = read(&path, Scope::Project)?;
     Ok((path, map, warnings))
 }
 
@@ -31,14 +30,15 @@ pub async fn project_get(
     project_id: i64,
     key: &str,
 ) -> Result<Option<String>, AppError> {
-    Ok(project_map(pool, project_id).await?.1.remove(key))
+    let path = project_path(pool, project_id).await?;
+    read_key(&path, Scope::Project, key)
 }
 
 pub async fn project_list(
     pool: &SqlitePool,
     project_id: i64,
 ) -> Result<Vec<ProjectSetting>, AppError> {
-    let (_path, map, _warnings) = project_map(pool, project_id).await?;
+    let (_, map, _) = project_map(pool, project_id).await?;
     Ok(map
         .into_iter()
         .map(|(key, value)| ProjectSetting {
@@ -66,7 +66,9 @@ pub async fn project_set_many(
     entries: &BTreeMap<String, Option<String>>,
 ) -> Result<BTreeMap<String, Option<String>>, AppError> {
     let path = project_path(pool, project_id).await?;
-    set_values(&path, entries).await
+    set_values(&path, entries)
+        .await
+        .map(|(previous, _)| previous)
 }
 
 pub async fn project_write_content(
@@ -76,6 +78,34 @@ pub async fn project_write_content(
 ) -> Result<Vec<SettingWarning>, AppError> {
     let path = project_path(pool, project_id).await?;
     write_content(&path, Scope::Project, content).await
+}
+
+/// Keep settings writes serialized until the database has accepted the name
+/// or the settings move has been undone.
+#[must_use = "hold the settings lock until the database rename finishes"]
+pub struct ProjectSettingsRename {
+    moved: Option<(PathBuf, PathBuf)>,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl ProjectSettingsRename {
+    /// Restore only a document that this rename moved. Copies are kept because
+    /// their source is already intact and the destination can be shared.
+    pub fn undo(self) -> Result<(), AppError> {
+        let Some((from, to)) = self.moved else {
+            return Ok(());
+        };
+        rename_no_replace(&to, &from).map_err(|e| {
+            AppError::internal(format!(
+                "failed to move project settings back from {} to {}: {e}",
+                to.display(),
+                from.display()
+            ))
+        })?;
+        cache::invalidate_path(&from);
+        cache::invalidate_path(&to);
+        Ok(())
+    }
 }
 
 /// Carry a project's settings document over to the name it is about to have.
@@ -94,21 +124,55 @@ pub async fn project_rename(
     pool: &SqlitePool,
     project_id: i64,
     new_name: &str,
-) -> Result<(), AppError> {
-    let from = project_path(pool, project_id).await?;
-    let to = paths::project_file_for_name(&dir::global_dir(), new_name);
+) -> Result<ProjectSettingsRename, AppError> {
+    let guard = lock::write_lock().lock().await;
+    // Resolve the settings dir on the calling thread before `spawn_blocking`
+    // so `cfg(test)`'s thread-local test dir stays intact.
+    let dir = dir::global_dir();
+    let old_name = paths::project_name(pool, project_id).await?;
+    let from = paths::project_file_for_name(&dir, &old_name);
+    let to = paths::project_file_for_name(&dir, new_name);
     if from == to {
-        return Ok(());
+        return Ok(ProjectSettingsRename {
+            moved: None,
+            _guard: guard,
+        });
     }
-    let shared = paths::name_is_shared(pool, project_id).await?;
-    let _guard = lock::write_lock().lock().await;
-    if !from.exists() || to.exists() {
-        return Ok(());
+    let shared = paths::name_is_shared_for(pool, project_id, &old_name).await?;
+    let from_owned = from.clone();
+    let to_owned = to.clone();
+    // The guard rides along with the move and comes back with its result, so
+    // a dropped caller cannot free the lock while the file is being moved.
+    let (guard, did_move) = tokio::task::spawn_blocking(move || {
+        let moved = move_document(&from_owned, &to_owned, shared);
+        (guard, moved)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("settings rename task failed: {error}")))?;
+    let mut rename = ProjectSettingsRename {
+        moved: None,
+        _guard: guard,
+    };
+    if did_move? {
+        cache::invalidate_path(&from);
+        cache::invalidate_path(&to);
+        if !shared {
+            rename.moved = Some((from, to));
+        }
+    }
+    Ok(rename)
+}
+
+/// Copy (when the old name is still in use) or move a project's settings
+/// document; `false` when there is nothing to carry or the target exists.
+fn move_document(from: &Path, to: &Path, shared: bool) -> Result<bool, AppError> {
+    if !document_exists(from)? || document_exists(to)? {
+        return Ok(false);
     }
     let moved = if shared {
-        std::fs::copy(&from, &to).map(|_| ())
+        std::fs::copy(from, to).map(|_| ())
     } else {
-        std::fs::rename(&from, &to)
+        std::fs::rename(from, to)
     };
     moved.map_err(|e| {
         AppError::internal(format!(
@@ -116,33 +180,17 @@ pub async fn project_rename(
             from.display(),
             to.display()
         ))
-    })
+    })?;
+    Ok(true)
 }
 
-/// Undo [`project_rename`] to `renamed_to` once the database kept the old
-/// name: the document goes back when that rename moved it, and stays when it
-/// only joined or copied another one.
-pub async fn project_rename_undo(
-    pool: &SqlitePool,
-    project_id: i64,
-    renamed_to: &str,
-) -> Result<(), AppError> {
-    let original = project_path(pool, project_id).await?;
-    let renamed = paths::project_file_for_name(&dir::global_dir(), renamed_to);
-    if original == renamed {
-        return Ok(());
+fn document_exists(path: &Path) -> Result<bool, AppError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(file::read_failed(path, "not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(file::read_failed(path, error)),
     }
-    let _guard = lock::write_lock().lock().await;
-    if !renamed.exists() || original.exists() {
-        return Ok(());
-    }
-    std::fs::rename(&renamed, &original).map_err(|e| {
-        AppError::internal(format!(
-            "failed to move project settings back from {} to {}: {e}",
-            renamed.display(),
-            original.display()
-        ))
-    })
 }
 
 pub async fn project_read_for_edit(
@@ -161,7 +209,7 @@ mod tests {
     /// The rename is applied to the row afterwards, exactly as the caller does
     /// it — the document has to move first, while the old name still resolves.
     async fn rename(pool: &SqlitePool, project_id: i64, to: &str) {
-        project_rename(pool, project_id, to).await.expect("renames");
+        let _settings_rename = project_rename(pool, project_id, to).await.expect("renames");
         sqlx::query("UPDATE projects SET name = ? WHERE id = ?")
             .bind(to)
             .bind(project_id)
@@ -185,6 +233,43 @@ mod tests {
                 .unwrap();
         }
         pool
+    }
+
+    #[tokio::test]
+    async fn project_get_reports_bad_documents_until_repaired() {
+        let pool = pool_with(&[(1, "Alpha")]).await;
+        let path = project_path(&pool, 1).await.unwrap();
+        assert_eq!(project_get(&pool, 1, "setup_worktree").await.unwrap(), None);
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            project_get(&pool, 1, "setup_worktree").await,
+            Err(AppError::Coded {
+                code: crate::domain::settings_store::file::SETTINGS_READ_FAILED,
+                ..
+            })
+        ));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "[]").unwrap();
+        assert!(matches!(
+            project_get(&pool, 1, "setup_worktree").await,
+            Err(AppError::Coded {
+                code: file::SETTINGS_INVALID,
+                ..
+            })
+        ));
+        let (_, raw, warnings) = project_read_for_edit(&pool, 1).await.unwrap();
+        assert_eq!(raw, "[]");
+        assert!(!warnings.is_empty());
+
+        std::fs::write(&path, r#"{"setup_worktree":"pnpm install"}"#).unwrap();
+        assert_eq!(
+            project_get(&pool, 1, "setup_worktree")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pnpm install")
+        );
     }
 
     #[tokio::test]

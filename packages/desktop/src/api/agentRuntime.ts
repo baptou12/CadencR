@@ -7,10 +7,12 @@ import type { PermissionMode } from "@/types/permission-mode";
 import type {
   ModelCatalogEntry,
   ProviderCatalogResponseEntry,
+  ProviderModeAccent,
   ProviderOrigin,
   UpsertCustomModelRequest,
 } from "./generated";
 import { getGetAgentSelectionQueryKey } from "./generated";
+import { agentCatalogKey } from "@/lib/workspace-provider";
 import { setProviderCatalogMetadata } from "@/lib/provider-catalog-registry";
 import {
   validateHostCapabilityFields,
@@ -45,6 +47,7 @@ export interface RuntimeProviderModeOption {
   id: PermissionMode;
   label: string;
   description?: string;
+  accent?: ProviderModeAccent;
 }
 
 export interface RuntimeProviderAccessModeOption {
@@ -122,7 +125,7 @@ export function useAgentCatalog(extras?: QueryExtras) {
   // prompt-area profile selector refetches the catalog for that profile rather
   // than serving the active profile's stale models.
   const query = useQuery({
-    queryKey: ["agent-catalog", cwd ?? null, provider ?? null, profile ?? null],
+    queryKey: agentCatalogKey(cwd, provider, profile),
     queryFn: async () => {
       const catalog = await customInstance<AgentCatalog>({
         method: "GET",

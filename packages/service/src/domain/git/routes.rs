@@ -12,8 +12,10 @@ use crate::error::AppError;
 
 mod mutations;
 mod paths;
+mod worktree_removal;
 pub use mutations::*;
 pub use paths::*;
+pub use worktree_removal::*;
 
 #[utoipa::path(get, path = "/api/git/branch", params(("project_id" = i64, Query,)), responses((status = 200, body = BranchResponse)))]
 pub async fn get_branch_handler(
@@ -31,7 +33,7 @@ pub async fn get_stats_handler(
     Ok(Json(service::get_stats(&state, params).await?))
 }
 
-#[utoipa::path(get, path = "/api/git/diff", params(("feature_id" = i64, Query,), ("mode" = String, Query,), ("commit_sha" = Option<String>, Query,), ("target_branch" = Option<String>, Query,)), responses((status = 200, body = DiffResponse)))]
+#[utoipa::path(get, path = "/api/git/diff", params(("feature_id" = i64, Query,), ("mode" = String, Query,), ("commit_sha" = Option<String>, Query,), ("target_branch" = Option<String>, Query,)), responses((status = 200, body = DiffResponse), (status = 413, description = "DIFF_TOO_LARGE: the combined diff exceeds 16 MiB")))]
 pub async fn get_diff_handler(
     State(state): State<AppState>,
     Query(params): Query<GetDiffParams>,
@@ -47,7 +49,7 @@ pub async fn get_changed_files_handler(
     Ok(Json(service::get_changed_files(&state, params).await?))
 }
 
-#[utoipa::path(get, path = "/api/git/file-diff", params(("feature_id" = i64, Query,), ("file_path" = String, Query,), ("old_file_path" = Option<String>, Query,), ("mode" = String, Query,), ("commit_sha" = Option<String>, Query,), ("target_branch" = Option<String>, Query,)), responses((status = 200, body = DiffResponse)))]
+#[utoipa::path(get, path = "/api/git/file-diff", params(("feature_id" = i64, Query,), ("file_path" = String, Query,), ("old_file_path" = Option<String>, Query,), ("mode" = String, Query,), ("commit_sha" = Option<String>, Query,), ("target_branch" = Option<String>, Query,)), responses((status = 200, body = DiffResponse), (status = 413, description = "DIFF_TOO_LARGE: the file's diff exceeds 10 MiB")))]
 pub async fn get_file_diff_handler(
     State(state): State<AppState>,
     Query(params): Query<GetFileDiffParams>,
@@ -55,7 +57,7 @@ pub async fn get_file_diff_handler(
     Ok(Json(service::get_file_diff(&state, params).await?))
 }
 
-#[utoipa::path(get, path = "/api/git/file-content", params(("feature_id" = i64, Query,), ("file_path" = String, Query,), ("mode" = String, Query,), ("commit_sha" = Option<String>, Query,), ("target_branch" = Option<String>, Query,)), responses((status = 200, body = FileContent)))]
+#[utoipa::path(get, path = "/api/git/file-content", params(("feature_id" = i64, Query,), ("file_path" = String, Query,), ("mode" = String, Query,), ("commit_sha" = Option<String>, Query,), ("target_branch" = Option<String>, Query,)), responses((status = 200, body = FileContent), (status = 413, description = "FILE_TOO_LARGE: a side of the file exceeds 16 MiB")))]
 pub async fn get_file_content_handler(
     State(state): State<AppState>,
     Query(params): Query<GetFileContentParams>,
@@ -135,22 +137,6 @@ pub async fn create_worktree_handler(
     Ok(Json(service::create_worktree(&state, body).await?))
 }
 
-#[utoipa::path(delete, path = "/api/git/worktree", params(("project_id" = i64, Query,), ("feature_id" = i64, Query,)), responses((status = 200, body = SuccessResponse)))]
-pub async fn remove_worktree_handler(
-    State(state): State<AppState>,
-    Query(params): Query<RemoveWorktreeParams>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    Ok(Json(service::remove_worktree(&state, params).await?))
-}
-
-#[utoipa::path(delete, path = "/api/git/worktree/safe", params(("project_id" = i64, Query,), ("feature_id" = i64, Query,), ("force" = Option<bool>, Query,)), responses((status = 200, body = SuccessResponse)))]
-pub async fn delete_worktree_handler(
-    State(state): State<AppState>,
-    Query(params): Query<DeleteWorktreeParams>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    Ok(Json(service::delete_worktree(&state, params).await?))
-}
-
 #[utoipa::path(post, path = "/api/git/worktree/retry", request_body = RetryWorktreeBody, responses((status = 200, body = SuccessResponse)))]
 pub async fn retry_worktree_setup_handler(
     State(state): State<AppState>,
@@ -173,14 +159,6 @@ pub async fn list_feature_worktrees_handler(
     Query(params): Query<ListFeatureWorktreesParams>,
 ) -> Result<Json<Vec<FeatureWorktreeInfo>>, AppError> {
     Ok(Json(service::list_feature_worktrees(&state, params).await?))
-}
-
-#[utoipa::path(delete, path = "/api/git/worktree/orphan", request_body = RemoveOrphanWorktreeBody, responses((status = 200, body = SuccessResponse)))]
-pub async fn remove_orphan_worktree_handler(
-    State(state): State<AppState>,
-    Json(body): Json<RemoveOrphanWorktreeBody>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    Ok(Json(service::remove_orphan_worktree(&state, body).await?))
 }
 
 #[utoipa::path(get, path = "/api/git/original-branch", params(("project_id" = i64, Query,), ("feature_id" = i64, Query,)), responses((status = 200, body = OriginalBranchResponse)))]

@@ -10,8 +10,7 @@
 pub(super) use super::super::dispatch::dispatch_envelope;
 pub(super) use super::super::helpers::{
     default_permission_mode, default_permission_mode_wire, parse_permission_mode, parse_session_id,
-    persist_and_close_query, post_plan_approval_mode_wire, provider_supports_mode, send_error,
-    send_runtime_session_id,
+    persist_and_close_query, post_plan_approval_mode_wire, send_error, send_runtime_session_id,
 };
 pub(super) use super::super::session_prompt;
 pub(super) use super::super::types::{QueryState, SdkHandle, SdkSessions, SessionConfig, WsSender};
@@ -245,6 +244,11 @@ pub(crate) async fn make_test_app_state() -> AppState {
             env!("CARGO_MANIFEST_DIR"),
             "/migrations/20261026210000_prompt_queue_message_identity.sql"
         )),
+        // The queue it merges, empty, so the merge itself can run.
+        "CREATE TABLE agent_session_message_queue (id INTEGER PRIMARY KEY, target_session_id INTEGER, content TEXT,
+             status TEXT, error TEXT, created_at TEXT, message_uuid TEXT,
+             source_session_id INTEGER, attempt_count INTEGER, claim_token TEXT,
+             claimed_at TEXT);",
     ] {
         sqlx::raw_sql(migration).execute(&pool).await.unwrap();
     }
@@ -265,6 +269,27 @@ pub(crate) async fn make_test_app_state() -> AppState {
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )"#,
     )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The unified queue upgrade can match receipts already stored in these
+    // transcript tables, so it must run after both are created.
+    sqlx::raw_sql(concat!(
+        "CREATE TABLE agent_message_origins (
+            message_id INTEGER PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE,
+            origin_kind TEXT NOT NULL,
+            source_session_id INTEGER REFERENCES agent_sessions(id) ON DELETE SET NULL,
+            source_feature_id INTEGER,
+            source_project_id INTEGER,
+            source_message_id INTEGER REFERENCES agent_messages(id) ON DELETE SET NULL,
+            note TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/migrations/20261122010000_unified_session_queue.sql"
+        ))
+    ))
     .execute(&pool)
     .await
     .unwrap();
@@ -322,6 +347,20 @@ pub(crate) async fn make_test_app_state() -> AppState {
     .await
     .unwrap();
 
+    // Native usage reports keep a durable, provider-scoped replay identity.
+    sqlx::query(
+        "CREATE TABLE provider_usage_events (
+            session_id INTEGER NOT NULL,
+            provider_id TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            PRIMARY KEY (session_id, provider_id, event_id),
+            FOREIGN KEY (session_id) REFERENCES agent_sessions(id) ON DELETE CASCADE
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
     sqlx::query(
         r#"CREATE TABLE session_runtime_ids (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -333,6 +372,18 @@ pub(crate) async fn make_test_app_state() -> AppState {
     .execute(&pool)
     .await
     .unwrap();
+
+    // Used by Stop, stream readers, and automatic prompt-queue delivery.
+    for migration in [
+        include_str!("../../../../../migrations/20261026230000_restart_continuations.sql"),
+        include_str!("../../../../../migrations/20261120143700_restart_background_work.sql"),
+        include_str!("../../../../../migrations/20261120183000_restart_stop_and_quit_intent.sql"),
+        include_str!(
+            "../../../../../migrations/20261126120000_restart_work_ownership_and_stop_markers.sql"
+        ),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    }
 
     sqlx::query(
         r#"CREATE TABLE projects (
@@ -490,6 +541,7 @@ pub(crate) fn make_active_handle(feature_id: i64, session_id: Option<String>) ->
         runtime_control_endpoint: None,
         resume_session_id: None,
         config: SessionConfig {
+            prompt_receipts: Default::default(),
             cwd: PathBuf::from("/tmp/test"),
             canonical_cwd: PathBuf::from("/tmp/test"),
             permission_mode: None,
@@ -534,6 +586,7 @@ pub(crate) fn make_in_place_effort_handle(feature_id: i64) -> SdkHandle {
         runtime_control_endpoint: None,
         resume_session_id: None,
         config: SessionConfig {
+            prompt_receipts: Default::default(),
             cwd: PathBuf::from("/tmp/test"),
             canonical_cwd: PathBuf::from("/tmp/test"),
             permission_mode: None,
@@ -592,6 +645,23 @@ pub(crate) async fn add_claude_custom_model(
     )
     .await
     .unwrap();
+}
+
+pub(super) fn message_start(model: &str) -> RuntimeEvent {
+    RuntimeEvent::new(
+        crate::domain::agents::adapter::RuntimeEventMetadata {
+            session_id: Some("cli".into()),
+            raw: serde_json::json!({ "type": "stream_event" }),
+            ..Default::default()
+        },
+        RuntimeEventKind::StreamEvent {
+            event: crate::domain::agents::adapter::RuntimeStreamEvent::MessageStart {
+                model: Some(model.into()),
+                input_tokens: None,
+            },
+            parent_tool_use_id: None,
+        },
+    )
 }
 
 /// A provider `Result` event: the turn ended.
@@ -656,5 +726,53 @@ impl AgentRuntimeSession for RecordingRuntime {
     }
     fn pid(&self) -> Option<u32> {
         None
+    }
+}
+
+/// Under `start_paused`, tokio jumps the clock to the next timer whenever
+/// the runtime idles — including while sqlx waits on its SQLite worker
+/// thread, which then trips the pool's acquire timeout. A task that keeps
+/// yielding keeps the runtime busy, so only `time::advance` moves the clock.
+pub(crate) struct FrozenClock(tokio::task::JoinHandle<()>);
+
+impl Drop for FrozenClock {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) fn freeze_paused_clock() -> FrozenClock {
+    FrozenClock(tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    }))
+}
+
+/// The frozen clock disables tokio timeouts, so waits are bounded in real
+/// time: a reader that stalls fails the test instead of hanging it.
+pub(super) struct RealDeadline(std::time::Instant);
+
+impl RealDeadline {
+    pub(super) fn new() -> Self {
+        Self(std::time::Instant::now() + std::time::Duration::from_secs(30))
+    }
+
+    pub(super) fn check(&self, what: &str) {
+        assert!(std::time::Instant::now() < self.0, "{what}");
+    }
+}
+
+pub(super) async fn recv_bounded<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> Option<T> {
+    let deadline = RealDeadline::new();
+    loop {
+        match rx.try_recv() {
+            Ok(message) => return Some(message),
+            Err(mpsc::error::TryRecvError::Disconnected) => return None,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                deadline.check("the reader stalled");
+                tokio::task::yield_now().await;
+            }
+        }
     }
 }

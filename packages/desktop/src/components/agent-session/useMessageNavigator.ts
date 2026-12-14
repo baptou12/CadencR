@@ -1,24 +1,26 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { toast } from "sonner";
 import { toastError } from "@/lib/api-errors";
 import type { VirtuosoHandle } from "react-virtuoso";
 import type { DisplayItem } from "@/types/agent-stream";
+import { displayItemBlocks } from "@/lib/agent-stream-display";
 import { useScopedShortcut } from "@/hooks/useShortcut";
 import {
   adjacentMarkIndex,
-  markIndexAtRow,
+  markPositions,
+  type MessageNavigatorDisplay,
   type UserMessageMark,
 } from "@/lib/agent-message-navigator";
 import type { StartJump } from "./agent-session-scroll-utils";
 import { jumpToRow, rowAtOffset } from "./message-navigator-scroll";
 import { useSessionPromptMarks } from "./useSessionPromptMarks";
-
-/**
- * Probe just below where a jump parks a prompt (12px down): the turn crossing
- * it is the current one, and ⌥↑ skips the prompt already sitting there. A
- * line further down misattributes short turns to the next prompt.
- */
-const TOP_PROBE_PX = 16;
+import {
+  TOP_PROBE_PX,
+  useVisibleMarks,
+  type RowLookup,
+  type VisibleMarks,
+} from "./useVisibleMarks";
 
 /** What the navigator needs from the session's scroll owner. */
 export interface MessageNavigatorControls {
@@ -28,6 +30,8 @@ export interface MessageNavigatorControls {
    * resolves with whether the prompt is now in the transcript.
    */
   loadPromptTurn: (messageDbId: number) => Promise<boolean>;
+  /** Which reading aids to show: the rail (and its shortcuts), its range, the sticky prompt. */
+  display: MessageNavigatorDisplay;
 }
 
 interface UseMessageNavigatorArgs {
@@ -39,12 +43,16 @@ interface UseMessageNavigatorArgs {
   shortcutsEnabled: boolean;
 }
 
-export interface MessageNavigatorState {
+export interface MessageNavigatorState extends VisibleMarks {
   marks: UserMessageMark[];
-  /** Index (into `marks`) of the prompt whose turn is on screen, or -1. */
-  activeIndex: number;
   /** Key of a prompt whose turn is being loaded before the jump. */
   pendingKey: string | null;
+  /** True when the session has unloaded older history on the server. */
+  hasMoreHistory: boolean;
+  /** True while the full server prompt list is being loaded on demand. */
+  isLoadingPrompts: boolean;
+  /** Loads the full prompt list on demand when the user interacts with the rail. */
+  requestFullHistory: () => void;
   jumpTo: (index: number) => void;
 }
 
@@ -55,70 +63,26 @@ export interface MessageNavigatorState {
 export function rowsByBlockId(items: readonly DisplayItem[]): Map<string, number> {
   const rows = new Map<string, number>();
   for (const [row, item] of items.entries()) {
-    if (item.kind === "block") rows.set(item.block.id, row);
-    else for (const block of item.blocks) rows.set(block.id, row);
+    for (const block of displayItemBlocks(item)) rows.set(block.id, row);
   }
   return rows;
 }
 
 /**
- * {@link rowsByBlockId}, built on first use: `items` changes on every streaming
- * delta, but rows are only looked up on scroll and on ⌥↑ / ⌥↓.
+ * {@link rowsByBlockId} and the history gaps' rows, built on first use: `items`
+ * changes on every streaming delta, but rows are only looked up on scroll and
+ * on ⌥↑ / ⌥↓.
  */
-function useRowByBlockId(items: readonly DisplayItem[]): () => Map<string, number> {
+function useRowLookup(items: readonly DisplayItem[]): () => RowLookup {
   return useMemo(() => {
-    let map: Map<string, number> | null = null;
-    return () => (map ??= rowsByBlockId(items));
+    let lookup: RowLookup | null = null;
+    return () =>
+      (lookup ??= {
+        byBlockId: rowsByBlockId(items),
+        gapRows: items.flatMap((item, row) => (item.kind === "gap" ? [row] : [])),
+      });
   }, [items]);
 }
-
-/** Tracks which prompt's turn is at the top of the view, re-evaluated per scroll frame. */
-function useActiveMarkIndex(
-  marks: UserMessageMark[],
-  rowByBlockId: () => Map<string, number>,
-  scrollerRef: RefObject<HTMLElement | null>,
-): number {
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const inputsRef = useRef({ marks, rowByBlockId });
-  inputsRef.current = { marks, rowByBlockId };
-
-  const measure = useCallback((): void => {
-    const scroller = scrollerRef.current;
-    if (!scroller) return;
-    const { marks: currentMarks, rowByBlockId: rows } = inputsRef.current;
-    const row = rowAtOffset(scroller, rows(), TOP_PROBE_PX);
-    setActiveIndex(row === null ? -1 : markIndexAtRow(currentMarks, row));
-  }, [scrollerRef]);
-
-  // Captured at the document rather than bound to the scroller: Virtuoso hands
-  // its scroller over in its own effects, which run after this one, so the
-  // element is not there yet when we subscribe.
-  useEffect(() => {
-    let raf = 0;
-    const onScroll = (event: Event): void => {
-      if (raf || event.target !== scrollerRef.current) return;
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        measure();
-      });
-    };
-    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    return () => {
-      document.removeEventListener("scroll", onScroll, { capture: true });
-      if (raf) cancelAnimationFrame(raf);
-    };
-  }, [measure, scrollerRef]);
-
-  // A new prompt (or a history page) shifts rows without a scroll event.
-  useEffect(() => {
-    const raf = requestAnimationFrame(measure);
-    return () => cancelAnimationFrame(raf);
-  }, [marks, measure]);
-
-  return activeIndex;
-}
-
-const MISSING_PROMPT = "That message is no longer in the conversation.";
 
 /**
  * Jumps to a prompt. One still in unloaded history is marked pending while its
@@ -147,8 +111,14 @@ function useJumpToMark(
       const scroller = scrollerRef.current;
       const { rowIndex, blockId } = mark;
       if (!scroller || rowIndex === null || blockId === null) return;
-      cancelJumpRef.current = startJump(() =>
-        jumpToRow({ scroller, virtuoso: virtuosoRef.current, blockId, rowIndex }),
+      cancelJumpRef.current = startJump((settled) =>
+        jumpToRow({
+          scroller,
+          virtuoso: virtuosoRef.current,
+          blockId,
+          rowIndex,
+          onSettled: settled,
+        }),
       );
     },
     [startJump, scrollerRef, virtuosoRef],
@@ -164,9 +134,26 @@ function useJumpToMark(
       setPending(key);
       loadPromptTurn(messageDbId).then(
         (found) => {
-          if (!found) fail(() => toast.error(MISSING_PROMPT));
+          if (!found)
+            fail(() =>
+              toast.error(
+                translateUi(
+                  "conversation.stream.useMessageNavigator.thatMessageIsNoLongerInThe",
+                  "That message is no longer in the conversation.",
+                ),
+              ),
+            );
         },
-        (error: unknown) => fail(() => toastError(error, "Could not load that message")),
+        (error: unknown) =>
+          fail(() =>
+            toastError(
+              error,
+              translateUi(
+                "conversation.stream.useMessageNavigator.couldNotLoadThatMessage",
+                "Could not load that message",
+              ),
+            ),
+          ),
       );
     },
     [loadPromptTurn, setPending],
@@ -201,6 +188,15 @@ function useJumpToMark(
   return { jumpTo, pendingKey };
 }
 
+function crossesGap(items: readonly DisplayItem[], fromRow: number, toRow: number): boolean {
+  const start = Math.min(fromRow, toRow);
+  const end = Math.max(fromRow, toRow);
+  for (let i = start + 1; i < end; i += 1) {
+    if (items[i]?.kind === "gap") return true;
+  }
+  return false;
+}
+
 export function useMessageNavigator({
   items,
   virtuosoRef,
@@ -208,29 +204,78 @@ export function useMessageNavigator({
   controls,
   shortcutsEnabled,
 }: UseMessageNavigatorArgs): MessageNavigatorState {
-  const marks = useSessionPromptMarks(items);
-  const rowByBlockId = useRowByBlockId(items);
-  const activeIndex = useActiveMarkIndex(marks, rowByBlockId, scrollerRef);
+  const { marks, hasMoreHistory, isLoadingPrompts, hasServerPrompts, requestFullHistory } =
+    useSessionPromptMarks(items);
+  const rowLookup = useRowLookup(items);
+  const visible = useVisibleMarks(marks, rowLookup, scrollerRef);
   const { jumpTo, pendingKey } = useJumpToMark(marks, virtuosoRef, scrollerRef, controls);
+  const pendingDirectionRef = useRef<-1 | 1 | null>(null);
+
+  const adjacentTarget = useCallback(
+    (direction: -1 | 1): { row: number; target: number } | null => {
+      const scroller = scrollerRef.current;
+      if (!scroller) return null;
+      const { byBlockId, gapRows } = rowLookup();
+      const row = rowAtOffset(scroller, byBlockId, TOP_PROBE_PX);
+      if (row === null) return null;
+      return { row, target: adjacentMarkIndex(markPositions(marks, gapRows), row, direction) };
+    },
+    [marks, rowLookup, scrollerRef],
+  );
 
   const jumpAdjacent = useCallback(
     (direction: -1 | 1): void => {
-      const scroller = scrollerRef.current;
-      if (!scroller) return;
-      const row = rowAtOffset(scroller, rowByBlockId(), TOP_PROBE_PX);
-      if (row === null) return;
-      const target = adjacentMarkIndex(marks, row, direction);
-      if (target >= 0) jumpTo(target);
+      const needsServerHistory = hasMoreHistory && !hasServerPrompts;
+      if (needsServerHistory) requestFullHistory();
+      const found = adjacentTarget(direction);
+      if (!found) return;
+      const { row, target } = found;
+      const targetRow = target >= 0 ? marks[target]?.rowIndex : null;
+      // Do not jump across an unloaded history gap to a far anchor (e.g. prompt
+      // #1) before `/prompts` arrives: wait for the full prompt list instead.
+      const skipsUnloadedGap =
+        needsServerHistory &&
+        (target < 0 || (targetRow != null && crossesGap(items, row, targetRow)));
+      if (skipsUnloadedGap) {
+        pendingDirectionRef.current = direction;
+        return;
+      }
+      if (target >= 0) {
+        pendingDirectionRef.current = null;
+        jumpTo(target);
+      }
     },
-    [jumpTo, marks, rowByBlockId, scrollerRef],
+    [adjacentTarget, hasMoreHistory, hasServerPrompts, items, jumpTo, marks, requestFullHistory],
   );
 
-  const shortcutOptions = { enabled: shortcutsEnabled && marks.length > 0, preventDefault: true };
+  // If ⌥↑ / ⌥↓ hit an unloaded history gap while `/prompts` was loading, finish
+  // the jump as soon as the on-demand prompt list arrives.
+  useEffect(() => {
+    const direction = pendingDirectionRef.current;
+    if (direction === null || !hasServerPrompts) return;
+    pendingDirectionRef.current = null;
+    const found = adjacentTarget(direction);
+    if (found && found.target >= 0) jumpTo(found.target);
+  }, [adjacentTarget, hasServerPrompts, jumpTo]);
+
+  const shortcutOptions = {
+    // The shortcuts belong to the rail: with only the sticky prompt shown they stay free.
+    enabled: shortcutsEnabled && controls.display.rail && (marks.length > 0 || hasMoreHistory),
+    preventDefault: true,
+  };
   useScopedShortcut("agent-previous-message", () => jumpAdjacent(-1), "agent", shortcutOptions);
   useScopedShortcut("agent-next-message", () => jumpAdjacent(1), "agent", shortcutOptions);
 
   return useMemo(
-    () => ({ marks, activeIndex, pendingKey, jumpTo }),
-    [marks, activeIndex, pendingKey, jumpTo],
+    () => ({
+      marks,
+      ...visible,
+      pendingKey,
+      hasMoreHistory,
+      isLoadingPrompts,
+      requestFullHistory,
+      jumpTo,
+    }),
+    [marks, visible, pendingKey, hasMoreHistory, isLoadingPrompts, requestFullHistory, jumpTo],
   );
 }

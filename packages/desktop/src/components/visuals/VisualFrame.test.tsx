@@ -16,7 +16,11 @@ vi.mock("@/lib/visuals/visual-protocol", async (importOriginal) => ({
 
 const THEME: VisualTheme = {
   key: "1",
-  snapshot: { id: "cadencr-dark", appearance: "dark", tokens: { background: "#101010" } },
+  snapshot: {
+    id: "cadencr-dark",
+    appearance: "dark",
+    tokens: { background: "#101010" },
+  },
   fontSans: "sans-serif",
   fontMono: "monospace",
 };
@@ -29,7 +33,10 @@ interface FakeFrameWindow {
 function stubFrameWindow(): FakeFrameWindow {
   const frame = screen.getByTitle("Agent visual");
   const fake: FakeFrameWindow = { postMessage: vi.fn() };
-  Object.defineProperty(frame, "contentWindow", { value: fake, configurable: true });
+  Object.defineProperty(frame, "contentWindow", {
+    value: fake,
+    configurable: true,
+  });
   return fake;
 }
 
@@ -42,6 +49,67 @@ function postFrom(source: unknown, data: unknown) {
 }
 
 describe("VisualFrame", () => {
+  it("drops a visual's action when the user never comes into it", () => {
+    vi.useFakeTimers();
+    try {
+      const onAction = vi.fn();
+      render(<VisualFrame html="<p>hello</p>" theme={THEME} onAction={onAction} />);
+      const frame = stubFrameWindow();
+      postFrom(frame, {
+        type: "cadencr-visual:action",
+        name: "openFile",
+        params: { path: "src/a.ts" },
+      });
+      act(() => vi.advanceTimersByTime(1100));
+      act(() => screen.getByTitle("Agent visual").focus());
+      act(() => vi.advanceTimersByTime(100));
+      expect(onAction).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hands over an action once the click that sent it focuses the frame", async () => {
+    const onAction = vi.fn();
+    render(<VisualFrame html="<p>hello</p>" theme={THEME} onAction={onAction} />);
+    const frame = stubFrameWindow();
+    const action = {
+      type: "cadencr-visual:action",
+      name: "openFile",
+      params: { path: "src/a.ts", line: 3 },
+    };
+    // The frame's message can arrive before the parent sees the focus move.
+    postFrom(frame, action);
+    act(() => screen.getByTitle("Agent visual").focus());
+    await waitFor(() => expect(onAction).toHaveBeenCalledWith(action));
+    // Only `openFile` crosses the bridge: a visual cannot answer the agent.
+    act(() => screen.getByTitle("Agent visual").focus());
+    postFrom(frame, { ...action, name: "submit", params: { values: { a: "hi" } } });
+    postFrom(frame, { ...action, name: "sendToTerminal" });
+    expect(onAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("needs a new click for each action: delivering one takes the focus back", async () => {
+    vi.useFakeTimers();
+    try {
+      const onAction = vi.fn();
+      render(<VisualFrame html="<p>hello</p>" theme={THEME} onAction={onAction} />);
+      const frame = stubFrameWindow();
+      const element = screen.getByTitle("Agent visual");
+      const action = { type: "cadencr-visual:action", name: "openFile", params: { path: "a.ts" } };
+      act(() => element.focus());
+      postFrom(frame, action);
+      expect(onAction).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).not.toBe(element);
+      // A timer inside the visual firing later, with no click: dropped.
+      postFrom(frame, action);
+      act(() => vi.advanceTimersByTime(1100));
+      expect(onAction).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("answers the shell's ready with the assembled document", async () => {
     render(<VisualFrame html="<p>hello</p>" theme={THEME} />);
     const frame = stubFrameWindow();
@@ -89,8 +157,14 @@ describe("VisualFrame", () => {
   it("surfaces script errors once each", () => {
     render(<VisualFrame html="<p>errors</p>" theme={THEME} />);
     const frame = stubFrameWindow();
-    postFrom(frame, { type: "cadencr-visual:error", message: "d3 is not defined" });
-    postFrom(frame, { type: "cadencr-visual:error", message: "d3 is not defined" });
+    postFrom(frame, {
+      type: "cadencr-visual:error",
+      message: "d3 is not defined",
+    });
+    postFrom(frame, {
+      type: "cadencr-visual:error",
+      message: "d3 is not defined",
+    });
     expect(screen.getAllByText("Visual error: d3 is not defined")).toHaveLength(1);
   });
 
@@ -99,5 +173,20 @@ describe("VisualFrame", () => {
     stubFrameWindow();
     postFrom(window, { type: "cadencr-visual:error", message: "spoofed" });
     expect(screen.queryByText(/spoofed/)).not.toBeInTheDocument();
+  });
+
+  it("fills its container in fullscreen mode and forwards Escape from the iframe", () => {
+    const onEscape = vi.fn();
+    render(<VisualFrame html="<p>fs</p>" theme={THEME} variant="fullscreen" onEscape={onEscape} />);
+    const frame = stubFrameWindow();
+    postFrom(frame, { type: "cadencr-visual:size", height: 321 });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.getByTitle("Agent visual").style.height).toBe("");
+
+    postFrom(window, { type: "cadencr-visual:escape" });
+    expect(onEscape).not.toHaveBeenCalled();
+
+    postFrom(frame, { type: "cadencr-visual:escape" });
+    expect(onEscape).toHaveBeenCalledOnce();
   });
 });

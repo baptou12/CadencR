@@ -2,18 +2,28 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clipboard,
+  dialog,
   ipcMain,
   type BrowserWindow,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from "electron";
 
+/** What `whenRuntimeReady` answers: a test holds it to see who waits. */
+const runtimeGate = vi.hoisted(() => ({ ready: Promise.resolve() }));
+
+vi.mock("./runtime-config", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./runtime-config")>()),
+  whenRuntimeReady: () => runtimeGate.ready,
+}));
+
 const electronState = vi.hoisted(() => ({
   isPackaged: false,
   logsPath: "",
+  preferredLanguages: vi.fn(() => ["fr-CA", "en-US"]),
   readClipboardText: vi.fn(() => "terminal paste"),
   openExternal: vi.fn<(_url: string) => Promise<void>>(() => Promise.resolve()),
   openPath: vi.fn<(_path: string) => Promise<string>>(() => Promise.resolve("")),
@@ -34,6 +44,7 @@ vi.mock("electron", () => ({
       return electronState.isPackaged;
     },
     getPath: vi.fn(() => electronState.logsPath),
+    getPreferredSystemLanguages: electronState.preferredLanguages,
     getVersion: vi.fn(() => "0.6.1"),
   },
   dialog: { showOpenDialog: vi.fn() },
@@ -47,6 +58,8 @@ vi.mock("electron", () => ({
   },
 }));
 
+import { uiI18n } from "../../src/shared/ui-i18n";
+import frFR from "../../src/lib/i18n/catalogs/fr-FR.json";
 import {
   assertTrustedSender,
   canonicalFilePath,
@@ -95,6 +108,21 @@ function ipcHandler(channel: string): (event: IpcMainInvokeEvent, payload?: unkn
   return handlerCall?.[1] as (event: IpcMainInvokeEvent, payload?: unknown) => unknown;
 }
 
+function ipcListener(channel: string): (event: IpcMainEvent) => void {
+  const listenerCall = vi
+    .mocked(ipcMain.on)
+    .mock.calls.find(([registeredChannel]) => registeredChannel === channel);
+  expect(listenerCall).toBeDefined();
+  return listenerCall?.[1] as (event: IpcMainEvent) => void;
+}
+
+/** What a synchronous listener answers the sender of `event`. */
+function syncAnswer(channel: string, event: IpcMainInvokeEvent): unknown {
+  const syncEvent = { ...event, returnValue: undefined } as unknown as IpcMainEvent;
+  ipcListener(channel)(syncEvent);
+  return syncEvent.returnValue;
+}
+
 describe("ipc validators", () => {
   beforeEach(() => {
     electronState.isPackaged = false;
@@ -105,12 +133,159 @@ describe("ipc validators", () => {
     vi.mocked(ipcMain.handle).mockClear();
     vi.mocked(ipcMain.on).mockClear();
     clearRegisteredFilePaths();
+    runtimeGate.ready = Promise.resolve();
+  });
+
+  it("answers the runtime config only once the first service is up", async () => {
+    const runtime = Promise.withResolvers<void>();
+    runtimeGate.ready = runtime.promise;
+    registerIpc({ getMainWindow: mainWindow });
+    let answered = false;
+    const answer = Promise.resolve(ipcHandler("runtime-config")(trustedEvent())).then(() => {
+      answered = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(answered).toBe(false);
+    runtime.resolve();
+    await answer;
+    expect(answered).toBe(true);
+  });
+
+  it.each([false, true])(
+    "exposes system locale preferences to the trusted renderer (packaged=%s)",
+    async (packaged) => {
+      electronState.isPackaged = packaged;
+      electronState.preferredLanguages.mockClear();
+      registerIpc({ getMainWindow: mainWindow });
+      const config: unknown = await ipcHandler("runtime-config")(trustedEvent());
+      expect(config).not.toHaveProperty("authToken");
+      expect(config).toHaveProperty("preferredLanguages", ["fr-CA", "en-US"]);
+      expect(electronState.preferredLanguages).toHaveBeenCalledOnce();
+    },
+  );
+
+  describe("interface language", () => {
+    afterEach(async () => {
+      await uiI18n.changeLanguage("en-US");
+    });
+
+    it("changes language only for a trusted renderer and supported locale", async () => {
+      registerIpc({ getMainWindow: mainWindow });
+      const setLanguage = ipcHandler("app:set-interface-language");
+      await expect(setLanguage(ipcEvent(8, "http://127.0.0.1:1420/"), "fr")).rejects.toThrow();
+      await expect(setLanguage(trustedEvent(), "it-IT")).rejects.toThrow(
+        "Unsupported interface language",
+      );
+      expect(uiI18n.language).toBe("en-US");
+
+      await expect(setLanguage(trustedEvent(), "fr")).resolves.toBeUndefined();
+      expect(uiI18n.language).toBe("fr-FR");
+      await expect(setLanguage(trustedEvent(), "pt-PT")).resolves.toBeUndefined();
+      expect(uiI18n.language).toBe("pt-PT");
+      expect(uiI18n.resolvedLanguage).toBe("pt-BR");
+    });
+  });
+
+  it("looks up the project icon dialog labels using the active native language", async () => {
+    registerIpc({ getMainWindow: mainWindow });
+    const pickImageFile = ipcHandler("dialog:pick-image-file");
+    const setLanguage = ipcHandler("app:set-interface-language");
+    vi.mocked(dialog.showOpenDialog)
+      .mockResolvedValueOnce({
+        canceled: false,
+        filePaths: ["/project/icon.svg"],
+      })
+      .mockResolvedValueOnce({ canceled: true, filePaths: [] });
+    try {
+      await setLanguage(trustedEvent(), "fr");
+      await expect(pickImageFile(trustedEvent())).resolves.toBe("/project/icon.svg");
+      expect(dialog.showOpenDialog).toHaveBeenLastCalledWith({
+        title: frFR.ui.project.iconField.chooseProjectIcon,
+        properties: ["openFile"],
+        filters: [
+          {
+            name: frFR.ui.project.iconField.images,
+            extensions: expect.arrayContaining(["svg", "png"]),
+          },
+        ],
+      });
+
+      await setLanguage(trustedEvent(), "en");
+      await expect(pickImageFile(trustedEvent())).resolves.toBeNull();
+      expect(dialog.showOpenDialog).toHaveBeenLastCalledWith({
+        title: "Choose a project icon",
+        properties: ["openFile"],
+        filters: [{ name: "Images", extensions: expect.arrayContaining(["svg", "png"]) }],
+      });
+    } finally {
+      await uiI18n.changeLanguage("en-US");
+    }
   });
 
   it("bounds zoom factors", () => {
     expect(parseZoomFactor(1.25)).toBe(1.25);
     expect(() => parseZoomFactor(0.49)).toThrow(/between 0.5 and 2/);
     expect(() => parseZoomFactor(Number.NaN)).toThrow(/numeric/);
+  });
+
+  describe("app zoom", () => {
+    const platform = process.platform;
+    afterEach(() => Object.defineProperty(process, "platform", { value: platform }));
+
+    function zoomWindow() {
+      const base = mainWindow();
+      const setZoomFactor = vi.fn();
+      const setWindowButtonPosition = vi.fn();
+      const win = {
+        ...base,
+        setWindowButtonPosition,
+        webContents: { ...base.webContents, on: vi.fn(), setZoomFactor },
+      } as unknown as BrowserWindow;
+      return { win, setZoomFactor, setWindowButtonPosition };
+    }
+
+    const currentZoom = (event: IpcMainInvokeEvent): unknown =>
+      syncAnswer("webview:current-zoom", event);
+
+    it("keeps the factor for the next document instead of zooming per URL", async () => {
+      const { win, setZoomFactor } = zoomWindow();
+      registerIpc({ getMainWindow: () => win });
+      await ipcHandler("webview:set-zoom")(trustedEvent(), 1.25);
+
+      // `webContents.setZoomFactor` keys the level by URL; the preload zooms the view.
+      expect(setZoomFactor).not.toHaveBeenCalled();
+      expect(currentZoom(trustedEvent())).toBe(1.25);
+    });
+
+    it("answers another sender with no factor rather than leaving it blocked", async () => {
+      const { win } = zoomWindow();
+      registerIpc({ getMainWindow: () => win });
+      await ipcHandler("webview:set-zoom")(trustedEvent(), 1.25);
+
+      expect(currentZoom(ipcEvent(8, "http://127.0.0.1:1420/"))).toBeNull();
+      expect(currentZoom(trustedEvent("https://example.com/"))).toBeNull();
+    });
+
+    it("refuses an out-of-range factor and keeps the last one", async () => {
+      const { win } = zoomWindow();
+      registerIpc({ getMainWindow: () => win });
+      await ipcHandler("webview:set-zoom")(trustedEvent(), 1.1);
+
+      expect(() => ipcHandler("webview:set-zoom")(trustedEvent(), 3)).toThrow(/between 0.5 and 2/);
+      expect(() => ipcHandler("webview:set-zoom")(ipcEvent(8, null), 1.5)).toThrow(/untrusted/);
+      expect(currentZoom(trustedEvent())).toBe(1.1);
+    });
+
+    it("places the macOS window buttons for the incoming factor", async () => {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      const { win, setWindowButtonPosition } = zoomWindow();
+      registerIpc({ getMainWindow: () => win });
+      await ipcHandler("window:set-traffic-lights-center")(trustedEvent(), 24);
+      await ipcHandler("webview:set-zoom")(trustedEvent(), 1.5);
+
+      // A 24px band center at 150% is 36pt from the top; the 14pt buttons start 7pt above.
+      expect(setWindowButtonPosition).toHaveBeenLastCalledWith({ x: 12, y: 29 });
+    });
   });
 
   it("validates notification options", () => {
@@ -286,16 +461,7 @@ describe("ipc validators", () => {
       getMainWindow: () => mainWindow(),
     });
 
-    const handlerCall = vi.mocked(ipcMain.on).mock.calls.find(([channel]) => {
-      return channel === "context-menu:suppress-next";
-    });
-    expect(handlerCall).toBeDefined();
-    const handler = handlerCall?.[1] as (event: IpcMainEvent) => void;
-    const event = { ...trustedEvent(), returnValue: false } as unknown as IpcMainEvent;
-
-    handler(event);
-
-    expect(event.returnValue).toBe(true);
+    expect(syncAnswer("context-menu:suppress-next", trustedEvent())).toBe(true);
   });
 
   it("registers native window control handlers", () => {

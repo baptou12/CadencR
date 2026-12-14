@@ -1,8 +1,12 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import type { KeyboardEvent, ReactElement } from "react";
 import type { Feature } from "@/api/generated";
 import { Button } from "@/components/ui/button";
 import { KbdShortcut } from "@/components/KbdShortcut";
-import { ArchiveCleanupOptions } from "@/components/ArchiveCleanupOptions";
+import {
+  ArchiveCleanupOptions,
+  useProjectRunsDestroyCommands,
+} from "@/components/ArchiveCleanupOptions";
 import { KillTerminalsOption } from "@/components/KillTerminalsOption";
 import { useKillTerminalsState } from "@/components/use-kill-terminals-state";
 import { useArchiveCleanupState } from "@/components/archive-cleanup-state";
@@ -58,6 +62,7 @@ export function ArchiveFeatureDialog({
     showWorktreeRemoval,
     showBranchRemoval,
   });
+  const runsDestroyCommands = useProjectRunsDestroyCommands(projectId, open && showWorktreeRemoval);
   const relativeState = useArchiveRelativeOptions({
     open,
     featureId: feature?.id,
@@ -106,6 +111,7 @@ export function ArchiveFeatureDialog({
           cleanupState={cleanupState}
           hasLiveWorktree={hasLiveWorktree}
           hasResidualWorktreeDirectory={hasResidualWorktreeDirectory}
+          runsDestroyCommands={runsDestroyCommands}
         />
         <ArchiveDialogFooter
           forceDelete={cleanupState.forceBranchDelete || cleanupState.forceWorktreeDelete}
@@ -129,6 +135,7 @@ function ArchiveOptionsList(props: {
   cleanupState: ReturnType<typeof useArchiveCleanupState>;
   hasLiveWorktree: boolean;
   hasResidualWorktreeDirectory: boolean;
+  runsDestroyCommands: boolean;
 }): ReactElement {
   return (
     <div className="space-y-3">
@@ -145,18 +152,24 @@ function ArchiveOptionsList(props: {
         {...props.cleanupState}
         hasLiveWorktree={props.hasLiveWorktree}
         hasResidualWorktreeDirectory={props.hasResidualWorktreeDirectory}
+        runsDestroyCommands={props.runsDestroyCommands}
       />
     </div>
   );
 }
 
 function ArchiveDialogHeader(): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <DialogHeader>
-      <DialogTitle>Archive session?</DialogTitle>
+      <DialogTitle>
+        {t("conversation.archiveFeatureDialog.archiveSession", "Archive session?")}
+      </DialogTitle>
       <DialogDescription>
-        Archive now, optionally cleaning up its terminals, worktree or branch. An interrupted
-        cleanup can be resumed later.
+        {t(
+          "conversation.archiveFeatureDialog.archiveNowOptionallyCleaningUpItsTerminals",
+          "Archive now, optionally cleaning up its terminals, worktree or branch. An interrupted cleanup can be resumed later.",
+        )}
       </DialogDescription>
     </DialogHeader>
   );
@@ -192,17 +205,22 @@ interface ArchiveDialogFooterProps {
 }
 
 function ArchiveDialogFooter(props: ArchiveDialogFooterProps): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <DialogFooter>
       <Button variant="outline" onClick={props.onCancel}>
-        Cancel
+        {t("conversation.archiveFeatureDialog.cancel", "Cancel")}
       </Button>
       <Button
         variant={props.forceDelete ? "destructive" : "default"}
         disabled={props.disabled}
         onClick={props.onConfirm}
       >
-        <span>{props.forceDelete ? "Archive & force delete" : "Archive"}</span>
+        <span>
+          {props.forceDelete
+            ? t("conversation.archiveFeatureDialog.archiveForceDelete", "Archive & force delete")
+            : t("conversation.archiveFeatureDialog.archive", "Archive")}
+        </span>
         <KbdShortcut keys={SUBMIT_KEYS} variant="hint" />
       </Button>
     </DialogFooter>

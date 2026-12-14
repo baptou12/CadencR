@@ -5,17 +5,18 @@ use tracing::{debug, warn};
 
 use super::helpers::{
     parse_permission_mode, post_plan_approval_fallback_mode_wire, post_plan_approval_mode_wire,
-    send_session_error, state_not_saved_message, SESSION_STATE_NOT_SAVED,
+    report_session_write_failure,
 };
 use super::state::{QueryState, SdkHandle, SdkSessions};
+use crate::domain::agents::adapter::RuntimeCapabilities;
 use crate::domain::agents::adapter::{
     RuntimeError, RuntimePermissionDecision, RuntimePermissionMode, RuntimePermissionResponseKind,
     RuntimeSessionHandle,
 };
 use crate::domain::agents::permission_modes::permission_mode_wire;
-use crate::domain::agents::runtime_adapter;
 use crate::domain::ws_session::persistence::WsSessionPersistence;
 use crate::domain::ws_session::protocol::{ModeChangedPayload, WsEnvelope};
+use crate::domain::ws_session::sender_registry::WsFeatureSenderRegistry;
 
 pub(crate) fn should_transition_after_plan_approval(
     kind: RuntimePermissionResponseKind,
@@ -33,19 +34,19 @@ pub(in crate::domain::ws_session) async fn transition_session_to_post_plan_mode(
     db_session_id: i64,
     write_pool: &sqlx::SqlitePool,
     sender: &impl OutputTarget,
+    feature_senders: &WsFeatureSenderRegistry,
 ) -> Result<Option<String>, RuntimeError> {
-    let (transition, runtime_provider) = {
-        let mut sessions = sdk_sessions.lock().await;
-        let Some(handle) = sessions.get_mut(&db_session_id) else {
-            warn!(
-                db_session_id,
-                "post-plan-approval: session handle missing, skipping mode transition"
-            );
-            return Ok(None);
-        };
+    let (transition, runtime_provider, feature_id) = {
+        let (handle, capabilities) =
+            match super::capabilities::lock_with_capabilities(sdk_sessions, db_session_id).await {
+                Ok(resolved) => resolved,
+                Err(error) if error.code == "SESSION_NOT_FOUND" => return Ok(None),
+                Err(error) => return Err(RuntimeError::new(error.message)),
+            };
         (
-            plan_post_plan_mode_transition(handle),
+            plan_post_plan_mode_transition(&handle, &capabilities),
             handle.runtime_provider.clone(),
+            handle.feature_id,
         )
     };
 
@@ -109,18 +110,29 @@ pub(in crate::domain::ws_session) async fn transition_session_to_post_plan_mode(
     )
     .await
     {
-        warn!(db_session_id, %error, "post-plan-approval: failed to save the permission mode");
-        send_session_error(
-            sender,
-            SESSION_STATE_NOT_SAVED,
-            state_not_saved_message("the permission mode after plan approval", &error),
-        );
+        // A headless sender (HTTP, MCP, a schedule) has nobody to tell; every
+        // viewer of the feature does.
+        report_session_write_failure(
+            feature_senders,
+            feature_id,
+            db_session_id,
+            "the permission mode after plan approval",
+            &error,
+        )
+        .await;
     }
     let envelope = WsEnvelope::session_event(&WsSessionEvent::ModeChanged(ModeChangedPayload {
         mode: applied_wire.clone(),
     }))
     .expect("mode changed payload should serialize");
-    let _ = sender.send(Message::Text(String::from(envelope).into()));
+    // Headless (HTTP, MCP, a schedule), the feature's viewers still learn it.
+    feature_senders
+        .publish(
+            feature_id,
+            sender,
+            Message::Text(String::from(envelope).into()),
+        )
+        .await;
 
     Ok(Some(applied_wire))
 }
@@ -153,20 +165,25 @@ struct PostPlanModeTransition {
     query: Option<RuntimeSessionHandle>,
 }
 
-fn plan_post_plan_mode_transition(handle: &SdkHandle) -> Option<PostPlanModeTransition> {
+fn plan_post_plan_mode_transition(
+    handle: &SdkHandle,
+    capabilities: &RuntimeCapabilities,
+) -> Option<PostPlanModeTransition> {
     let model_for_gate = handle
         .spawned_model
         .as_deref()
         .or(handle.desired_model.as_deref());
-    let target_wire = post_plan_approval_mode_wire(&handle.runtime_provider, model_for_gate);
+    let target_wire = post_plan_approval_mode_wire(
+        &handle.runtime_provider,
+        model_for_gate,
+        capabilities.default_mode.clone(),
+    );
     let target_mode = parse_permission_mode(&target_wire);
 
     // A provider without permission modes (e.g. an installed ACP plugin that
     // still raises an `ExitPlanMode` gate) keeps running as it is: switching
     // it would only fail against a mode it never advertised.
-    if !runtime_adapter(&handle.runtime_provider)
-        .is_some_and(|adapter| adapter.supports_permission_mode(&target_mode))
-    {
+    if !capabilities.supports_permission_mode(&target_mode) {
         debug!(
             provider = %handle.runtime_provider,
             target_mode = %target_wire,
@@ -320,6 +337,7 @@ mod tests {
             runtime_control_endpoint: None,
             resume_session_id: None,
             config: SessionConfig {
+                prompt_receipts: Default::default(),
                 cwd: PathBuf::from("/tmp/test"),
                 canonical_cwd: PathBuf::from("/tmp/test"),
                 permission_mode: Some(RuntimePermissionMode::Plan),
@@ -444,6 +462,7 @@ mod tests {
             runtime_control_endpoint: None,
             resume_session_id: None,
             config: SessionConfig {
+                prompt_receipts: Default::default(),
                 cwd: PathBuf::from("/tmp/test"),
                 canonical_cwd: PathBuf::from("/tmp/test"),
                 permission_mode: Some(RuntimePermissionMode::Plan),
@@ -476,9 +495,15 @@ mod tests {
         );
         let (sender, mut receiver) = mpsc::unbounded_channel::<Message>();
 
-        let changed = transition_session_to_post_plan_mode(&sdk_sessions, 7, &pool, &sender)
-            .await
-            .expect("fallback must succeed silently");
+        let changed = transition_session_to_post_plan_mode(
+            &sdk_sessions,
+            7,
+            &pool,
+            &sender,
+            &crate::domain::ws_session::sender_registry::WsFeatureSenderRegistry::default(),
+        )
+        .await
+        .expect("fallback must succeed silently");
 
         // The orchestrator picked `auto` first, the CLI rejected it, so we
         // ended up in `acceptEdits` — surfaced via the return value, the
@@ -534,9 +559,15 @@ mod tests {
         sdk_sessions.lock().await.insert(7, handle);
         let (sender, mut receiver) = mpsc::unbounded_channel::<Message>();
 
-        let changed = transition_session_to_post_plan_mode(&sdk_sessions, 7, &pool, &sender)
-            .await
-            .expect("no mode switch is not an error");
+        let changed = transition_session_to_post_plan_mode(
+            &sdk_sessions,
+            7,
+            &pool,
+            &sender,
+            &crate::domain::ws_session::sender_registry::WsFeatureSenderRegistry::default(),
+        )
+        .await
+        .expect("no mode switch is not an error");
 
         assert!(changed.is_none());
         assert!(modes.lock().await.is_empty());
@@ -560,7 +591,14 @@ mod tests {
             .insert(7, codex_plan_handle(Arc::clone(&modes)));
         let (sender, mut receiver) = mpsc::unbounded_channel::<Message>();
 
-        let changed = transition_session_to_post_plan_mode(&sdk_sessions, 7, &pool, &sender).await;
+        let changed = transition_session_to_post_plan_mode(
+            &sdk_sessions,
+            7,
+            &pool,
+            &sender,
+            &crate::domain::ws_session::sender_registry::WsFeatureSenderRegistry::default(),
+        )
+        .await;
 
         assert_eq!(changed.unwrap().as_deref(), Some("default"));
         assert_eq!(*modes.lock().await, vec![RuntimePermissionMode::Default]);
@@ -592,5 +630,71 @@ mod tests {
         let envelope: WsEnvelope = serde_json::from_str(&raw).unwrap();
         assert_eq!(envelope.action, "mode.changed");
         assert_eq!(envelope.payload["mode"], "default");
+    }
+
+    /// Approved over HTTP or MCP, nobody holds the sender: the feature's
+    /// viewers still learn the new mode.
+    #[tokio::test]
+    async fn a_headless_transition_tells_the_features_viewers() {
+        let pool = test_pool().await;
+        let modes = Arc::new(Mutex::new(Vec::new()));
+        let sdk_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+        sdk_sessions
+            .lock()
+            .await
+            .insert(7, codex_plan_handle(Arc::clone(&modes)));
+        let viewers =
+            crate::domain::ws_session::sender_registry::WsFeatureSenderRegistry::default();
+        let (viewer, mut viewer_rx) = mpsc::unbounded_channel::<Message>();
+        viewers.register(1, viewer).await;
+
+        let changed = transition_session_to_post_plan_mode(
+            &sdk_sessions,
+            7,
+            &pool,
+            &crate::domain::ws_session::runtime::output::SessionOutput::headless(),
+            &viewers,
+        )
+        .await;
+
+        assert_eq!(changed.unwrap().as_deref(), Some("default"));
+        let Message::Text(raw) = viewer_rx.try_recv().expect("the viewer hears of it") else {
+            panic!("expected mode.changed text envelope");
+        };
+        let envelope: WsEnvelope = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope.action, "mode.changed");
+        assert_eq!(envelope.payload["mode"], "default");
+    }
+
+    /// Approved over a socket: its owner and another device viewing the
+    /// feature each get the new mode exactly once.
+    #[tokio::test]
+    async fn a_socket_transition_reaches_owner_and_viewer_once_each() {
+        let pool = test_pool().await;
+        let modes = Arc::new(Mutex::new(Vec::new()));
+        let sdk_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+        sdk_sessions
+            .lock()
+            .await
+            .insert(7, codex_plan_handle(Arc::clone(&modes)));
+        let viewers =
+            crate::domain::ws_session::sender_registry::WsFeatureSenderRegistry::default();
+        let (owner, mut owner_rx) = mpsc::unbounded_channel::<Message>();
+        let (viewer, mut viewer_rx) = mpsc::unbounded_channel::<Message>();
+        viewers.register(1, owner.clone()).await;
+        viewers.register(1, viewer).await;
+
+        transition_session_to_post_plan_mode(&sdk_sessions, 7, &pool, &owner, &viewers)
+            .await
+            .unwrap();
+
+        for rx in [&mut owner_rx, &mut viewer_rx] {
+            let mut changes = 0;
+            while let Ok(Message::Text(raw)) = rx.try_recv() {
+                let envelope: WsEnvelope = serde_json::from_str(&raw).unwrap();
+                changes += usize::from(envelope.action == "mode.changed");
+            }
+            assert_eq!(changes, 1);
+        }
     }
 }

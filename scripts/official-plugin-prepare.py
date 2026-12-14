@@ -7,24 +7,20 @@ import contextlib
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 
+from official_plugin_git import MAX_FILE, git, read_blobs, tracked_tree
+from official_plugin_media import prepare_media
 from official_plugin_pack import REPOSITORY, digest, fail, json_bytes, pack, parse_json, relative
 from official_plugin_tags import release_tag
 
-MAX_FILE = 32 * 1024 * 1024
-MAX_TREE = 64 * 1024 * 1024
 # LSP archives may reach the core 64 MiB ceiling; one bounded 16 MiB lock accompanies them.
 MAX_LSP_FILE = 64 * 1024 * 1024
 MAX_LSP_TREE = 80 * 1024 * 1024
-
-
-def git(repo, *args):
-    return subprocess.check_output(
-        ["git", "-C", repo, *args], stderr=subprocess.DEVNULL, timeout=30)
+PREPARATION_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
 def source(repo, commit, path, expected_mode="100644"):
@@ -65,47 +61,6 @@ def read_policy(repo, commit, tag, mode):
     return policy, entry, plugin, version
 
 
-def read_blobs(repo, objects, *, max_file=MAX_FILE, max_tree=MAX_TREE):
-    process = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    timer = threading.Timer(60, process.kill)
-    timer.start()
-    remaining = max_tree
-    try:
-        for name, object_id in objects:
-            if not re.fullmatch("[0-9a-f]{40}", object_id):
-                fail("invalid tracked blob identity")
-            process.stdin.write(object_id.encode() + b"\n")
-            process.stdin.flush()
-            header = process.stdout.readline(128).split()
-            if (len(header) != 3 or header[:2] != [object_id.encode(), b"blob"]
-                    or not header[2].isdigit()):
-                fail("invalid tracked blob response")
-            size = int(header[2])
-            if size > max_file or size > remaining:
-                fail("source payload exceeds preparation limit")
-            remaining -= size
-            data = process.stdout.read(size)
-            if len(data) != size or process.stdout.read(1) != b"\n":
-                fail("incomplete tracked blob response")
-            yield name, data
-        process.stdin.close()
-        if process.wait(timeout=30) != 0:
-            fail("tracked blob snapshot failed")
-    finally:
-        timer.cancel()
-        timer.join()
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        process.stdin.close()
-        process.stdout.close()
-
-
 def stage_payload(repo, commit, entry, target, specification, stage):
     if set(specification) - {"directory", "files", "closed_directories"} or not {"directory", "files"} <= set(specification):
         fail("invalid reviewed payload specification")
@@ -128,13 +83,7 @@ def stage_payload(repo, commit, entry, target, specification, stage):
     closed = specification.get("closed_directories", ["."])
     if not isinstance(closed, list) or not closed:
         fail("reviewed closed runtime directories required")
-    actual = {}
-    for record in git(repo, "ls-tree", "-r", "-z", commit, "--", directory + "/").split(b"\0"):
-        if not record:
-            continue
-        header, path = record.decode().split("\t", 1)
-        file_mode, file_type, object_id = header.split()
-        actual[path.removeprefix(directory + "/")] = (file_mode, file_type, object_id)
+    actual = tracked_tree(repo, commit, directory)
     for subtree in closed:
         prefix = "" if subtree == "." else relative(subtree) + "/"
         if ({name for name in actual if name.startswith(prefix)}
@@ -195,6 +144,79 @@ def metadata(repo, commit, entry, version):
     return package, identity
 
 
+def load_cli(mode, work, diagnostics):
+    root = pathlib.Path(os.environ["ROOT"])
+    home = work / "home"
+    home.mkdir()
+    tmp = work / "tmp"
+    tmp.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(tmp)}
+    pin = "scripts/cli-qualification.env" if mode == "qualification" else "tooling/marketplace-registry/ci/released-cli.env"
+    cli = subprocess.check_output(["sh", str(root / "tooling/marketplace-registry/scripts/ci/fetch-released-cli.sh"),
+                                   str(root / pin), str(work / "cli")], env=env, timeout=300).decode().strip()
+
+    def run(*args):
+        label = args[0] + " " + args[1]
+
+        def retain(data):
+            diagnostics.extend(label.encode() + b"\n" + data[:16384] + b"\n")
+            del diagnostics[:-65536]
+
+        try:
+            completed = subprocess.run([cli, *args], env=env, timeout=60,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        except OSError as error:
+            retain(str(error).encode())
+            fail("official plugin " + label + " failed (CLI_START_FAILED)")
+        except subprocess.TimeoutExpired as error:
+            retain(error.stderr or b"")
+            fail("official plugin " + label + " timed out")
+        retain(completed.stderr)
+        if completed.returncode != 0:
+            match = re.search(rb"error\[([A-Z][A-Z0-9_]{0,79})\]", completed.stderr)
+            code = match.group(1).decode() if match else "CLI_OPERATION_FAILED"
+            fail("official plugin " + label + " failed (" + code + ")")
+        return completed.stdout
+
+    return run
+
+
+def report_diagnostics(out, diagnostics):
+    if not diagnostics:
+        return
+    log = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="official-plugin-diagnostics-", suffix=".log",
+                                         dir=out.parent, delete=False) as log:
+            log.write(diagnostics)
+    except OSError:
+        if log is None:
+            print("Could not save private CLI diagnostics beside the requested output.", file=sys.stderr)
+        else:
+            print("Private CLI diagnostics may be incomplete: " + log.name, file=sys.stderr)
+    else:
+        print("Private CLI diagnostics: " + log.name, file=sys.stderr)
+
+
+def write_release(out, work, release, metadata_file, media_assets=None):
+    archives = release["archives"]
+    out.mkdir(mode=0o700)
+    try:
+        for archive in archives:
+            name = archive["name"]
+            shutil.copyfile(work / name, out / name)
+        for name, data in (media_assets or {}).items():
+            (out / name).write_bytes(data)
+        (out / "package.json").write_bytes(metadata_file)
+        shutil.copyfile(work / "submission.json", out / "submission.json")
+        assets = archives + release.get("media", [])
+        (out / "SHA256SUMS").write_text("".join(a["sha256"] + "  " + a["name"] + "\n" for a in assets))
+        (out / "release.json").write_bytes(json_bytes(release))
+    except BaseException:
+        shutil.rmtree(out)
+        raise
+
+
 def prepare(mode, repo, commit, tag, output):
     if mode not in ("production", "qualification", "author-approved"):
         fail("invalid preparation mode")
@@ -221,72 +243,49 @@ def prepare(mode, repo, commit, tag, output):
     if not out.is_absolute() or out.exists() or out.is_symlink() or out.parent.resolve() != out.parent:
         fail("output must be new absolute canonical path")
     package, _ = metadata(repo, commit, entry, version)
-    work = pathlib.Path(tempfile.mkdtemp(prefix="official-plugin-"))
-    print("Private preparation scratch retained: " + str(work), file=sys.stderr)
-    stages = {}
-    payloads = entry.get("payloads")
-    if not isinstance(payloads, dict) or not payloads:
-        fail("reviewed payload targets are PENDING")
-    for index, (target, specification) in enumerate(sorted(payloads.items())):
-        parent = work / ("payload-" + str(index))
-        parent.mkdir()
-        stage = parent / (entry["id"] if entry["kind"] == "tab" else "stage")
-        stage_payload(repo, commit, entry, target, specification, stage)
-        stages[target] = stage
-    root = pathlib.Path(os.environ["ROOT"])
-    home = work / "home"
-    home.mkdir()
-    env = {"PATH": os.environ["PATH"], "HOME": str(home)}
-    pin = "scripts/cli-qualification.env" if mode == "qualification" else "tooling/marketplace-registry/ci/released-cli.env"
-    cli = subprocess.check_output(["sh", str(root / "tooling/marketplace-registry/scripts/ci/fetch-released-cli.sh"),
-                                   str(root / pin), str(work / "cli")], env=env, timeout=300).decode().strip()
-    def run(*args):
-        label = args[0] + " " + args[1]
-        diagnostics = work / "cli-diagnostics.log"
-        def retain(data):
-            previous = diagnostics.read_bytes() if diagnostics.exists() else b""
-            diagnostics.write_bytes((previous + label.encode() + b"\n" + data[:16384] + b"\n")[-65536:])
-            diagnostics.chmod(0o600)
-        try:
-            completed = subprocess.run([cli, *args], env=env, timeout=60,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        except OSError as error:
-            retain(str(error).encode())
-            fail("official plugin " + label + " failed (CLI_START_FAILED); private CLI diagnostics retained in scratch")
-        except subprocess.TimeoutExpired as error:
-            retain(error.stderr or b"")
-            fail("official plugin " + label + " timed out; private CLI diagnostics retained in scratch")
-        retain(completed.stderr)
-        if completed.returncode != 0:
-            match = re.search(rb"error\[([A-Z][A-Z0-9_]{0,79})\]", completed.stderr)
-            code = match.group(1).decode() if match else "CLI_OPERATION_FAILED"
-            fail("official plugin " + label + " failed (" + code + "); private CLI diagnostics retained in scratch")
-        return completed.stdout
-    archives = pack(run, work, entry, package, stages, tag, version)
-    submission = {"schema_version": 2, "package": package,
-                  "source": {"repository": "https://github.com/" + REPOSITORY, "commit": commit, "tag": tag},
-                  "changelog": "Official plugin release " + tag}
-    submission_file = work / "submission.json"
-    submission_file.write_bytes(json_bytes(submission))
-    # Existing Rust submission and publication validators are authoritative.
-    run("registry", "plan-publication", "--submission", str(submission_file),
-        "--repository", REPOSITORY, "--output", str(work / "plan.json"))
-    metadata_file = json_bytes(package)
-    release = {"schema_version": 2, "plugin": plugin, "version": version, "source_repository": REPOSITORY,
-               "source_commit": commit, "source_path": entry["source_path"], "tag": tag,
-               "archives": archives, "package": {"name": "package.json", "sha256": digest(metadata_file), "size": len(metadata_file)},
-               "publication": policy["publication"], "authority": mode}
-    out.mkdir(mode=0o700)
-    for archive in archives:
-        (out / archive["name"]).write_bytes((work / archive["name"]).read_bytes())
-    (out / "package.json").write_bytes(metadata_file)
-    (out / "submission.json").write_bytes(submission_file.read_bytes())
-    (out / "SHA256SUMS").write_text("".join(a["sha256"] + "  " + a["name"] + "\n" for a in archives))
-    (out / "release.json").write_bytes(json_bytes(release))
+    diagnostics = bytearray()
+    try:
+        with tempfile.TemporaryDirectory(prefix="official-plugin-") as scratch:
+            work = pathlib.Path(scratch)
+            stages = {}
+            payloads = entry.get("payloads")
+            if not isinstance(payloads, dict) or not payloads:
+                fail("reviewed payload targets are PENDING")
+            for index, (target, specification) in enumerate(sorted(payloads.items())):
+                parent = work / ("payload-" + str(index))
+                parent.mkdir()
+                stage = parent / (entry["id"] if entry["kind"] == "tab" else "stage")
+                stage_payload(repo, commit, entry, target, specification, stage)
+                stages[target] = stage
+            # Media is checked before the CLI runs; absent, every output is unchanged.
+            media = prepare_media(repo, commit, entry, plugin, tag)
+            run = load_cli(mode, work, diagnostics)
+            archives = pack(run, work, entry, package, stages, tag, version)
+            submission = {"schema_version": 2, "package": package,
+                          "source": {"repository": "https://github.com/" + REPOSITORY, "commit": commit, "tag": tag},
+                          "changelog": "Official plugin release " + tag}
+            if media:
+                submission["media"] = media.submission
+            submission_file = work / "submission.json"
+            submission_file.write_bytes(json_bytes(submission))
+            # Existing Rust submission and publication validators are authoritative.
+            run("registry", "plan-publication", "--submission", str(submission_file),
+                "--repository", REPOSITORY, "--output", str(work / "plan.json"))
+            metadata_file = json_bytes(package)
+            release = {"schema_version": 2, "plugin": plugin, "version": version, "source_repository": REPOSITORY,
+                       "source_commit": commit, "source_path": entry["source_path"], "tag": tag,
+                       "archives": archives, "package": {"name": "package.json", "sha256": digest(metadata_file), "size": len(metadata_file)},
+                       "publication": policy["publication"], "authority": mode}
+            if media:
+                release["media"] = media.records
+            write_release(out, work, release, metadata_file, media and media.assets)
+    except (SystemExit, *PREPARATION_ERRORS):
+        report_diagnostics(out, diagnostics)
+        raise
 
 
 if __name__ == "__main__":
     try:
         prepare(*sys.argv[1:])
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        fail("official plugin preparation failed; inspect reviewed inputs and retained scratch privately")
+    except PREPARATION_ERRORS:
+        fail("official plugin preparation failed; inspect reviewed inputs")

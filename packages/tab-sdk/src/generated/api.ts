@@ -137,6 +137,8 @@ export interface ChangedFile {
    * The frontend uses this to render a "staged" badge next to the file.
    */
   is_staged?: boolean;
+  /** The untracked file could not be read and its additions are unknown. */
+  line_count_unavailable?: boolean;
   /** @nullable */
   old_file?: string | null;
   /**
@@ -247,11 +249,24 @@ export interface ContentMatch {
 
 export interface ContentSearchResponse {
   matches: ContentMatch[];
+  /**
+   * The size above which a file is skipped.
+   * @minimum 0
+   */
+  max_file_bytes: number;
+  /**
+   * Files left unsearched because they are larger than
+   * `max_file_bytes`: a match inside them is not in `matches`.
+   * @minimum 0
+   */
+  skipped_large_files: number;
   truncated: boolean;
 }
 
 export interface DiffResponse {
   diff: string;
+  /** Untracked files that could not be read for a combined diff. */
+  omitted_untracked_files?: string[];
 }
 
 export interface EditorRootResponse {
@@ -490,7 +505,11 @@ export interface FeatureRowSummaryResponse {
 }
 
 export interface FileContent {
-  /** True if either side appears to be a binary blob. */
+  /**
+   * True if either side holds a NUL byte in its first 8 KB or is not valid
+   * UTF-8 — the same verdict `GET /api/git/file-content` reaches. A side
+   * over 16 MiB, which that endpoint refuses, is judged on its first 8 KB.
+   */
   is_binary: boolean;
   /**
    * True if the file is too large to render automatically. When true the
@@ -523,6 +542,23 @@ export interface FileMatchResult {
 
 export interface FileSearchResponse {
   files: FileMatchResult[];
+  /**
+   * Lines of applied ignore files (`.gitignore`, `.ignore`, `info/exclude`,
+   * in the project or a parent folder) the search could not parse and so
+   * did not apply: `files` may hold files they would have hidden. A
+   * `.gitignore` outside the project's repository is not applied and not
+   * counted; an ignore file that can't be read at all is skipped unseen.
+   * @minimum 0
+   */
+  invalid_ignore_rules: number;
+  /**
+   * Entries the search could not read (a folder or file it may not open)
+   * and left out, with everything under them: `files` may be missing
+   * matches when this is not zero. An entry removed mid-search is not
+   * counted: nothing that exists is missing.
+   * @minimum 0
+   */
+  skipped_entries: number;
 }
 
 export interface FileTreeEntry {
@@ -537,6 +573,7 @@ export type GateCloseReason = (typeof GateCloseReason)[keyof typeof GateCloseRea
 export const GateCloseReason = {
   sleep: "sleep",
   escape: "escape",
+  quit: "quit",
 } as const;
 
 export interface GateClosedPayload {
@@ -572,6 +609,12 @@ export interface GitStats {
   deletions: number;
   files_changed: number;
   insertions: number;
+  /**
+   * Number of untracked files whose line counts could not be read.
+   * When nonzero, insertions is the subtotal for files that could be read.
+   * @minimum 0
+   */
+  unavailable_line_counts?: number;
 }
 
 /**
@@ -973,6 +1016,11 @@ export interface Project {
   id: number;
   name: string;
   path: string;
+  /**
+   * The folder is not where the project records it (moved or deleted
+   * outside Cadencr); the user can locate it.
+   */
+  path_missing: boolean;
   /** @nullable */
   plugin_id?: string | null;
 }
@@ -1052,6 +1100,8 @@ export interface UncommittedFile {
   change_kind: string;
   conflict_kind?: null | ConflictKind;
   deletions?: number;
+  /** The untracked file could not be read and its additions are unknown. */
+  line_count_unavailable?: boolean;
   path: string;
   /** Typed equivalent of `status`; new consumers should prefer this field. */
   stage_state?: FileStageState;
@@ -1136,6 +1186,7 @@ export const WsSessionAction = {
   stream_status: "stream_status",
   persistence_status: "persistence_status",
   subagent_updated: "subagent_updated",
+  prompt_steering: "prompt_steering",
 } as const;
 
 /**
@@ -1157,6 +1208,8 @@ export interface SessionInitializedPayload {
   access_mode?: string | null;
   /** @nullable */
   codex_permission_mode?: string | null;
+  /** A live runtime can answer config.get, independently of durable resume support. */
+  config_ready?: boolean;
   /**
    * @minimum 0
    * @nullable
@@ -1184,9 +1237,13 @@ export interface SessionInitializedPayload {
   permission_mode?: string | null;
   /** @nullable */
   profile?: string | null;
+  /** Keep provider-pending prompts in their submission order. */
+  prompt_receipts_at_submission?: boolean;
   /** @nullable */
   provider?: string | null;
   runtime_overrides: RuntimeConfigOverrides;
+  /** @nullable */
+  runtime_session_id?: string | null;
   session_id: string;
   supports_prompt_receipts?: boolean;
   /** @nullable */
@@ -1300,6 +1357,11 @@ export interface SessionErrorPayload {
  * event must preserve the live turn, pending receipts, and permission state.
  */
 export interface SessionWarningPayload {
+  /**
+   * Reason for presenting an auto-naming warning in the interface language.
+   * @nullable
+   */
+  auto_name_reason?: string | null;
   code: string;
   message: string;
 }
@@ -1354,7 +1416,14 @@ export interface McpServerStatusPayload {
 }
 
 export interface SessionMcpServersPayload {
+  /**
+   * Why the servers could not be read; `mcp_servers` is then empty and
+   * says nothing about what the agent has.
+   * @nullable
+   */
+  error?: string | null;
   mcp_servers: McpServerStatusPayload[];
+  session_id: string;
 }
 
 export interface HistoryResultPayload {
@@ -1391,6 +1460,7 @@ export interface ProviderSetOkPayload {
   model: string;
   /** @nullable */
   profile?: string | null;
+  prompt_receipts_at_submission?: boolean;
   provider: string;
   runtime_overrides: RuntimeConfigOverrides;
   supports_prompt_receipts: boolean;
@@ -1515,7 +1585,11 @@ export interface RuntimeOverridesChangedPayload {
 }
 
 export interface RuntimeSessionIdPayload {
+  /** A runtime is present to answer config.get; a saved resume id alone is not enough. */
+  config_ready?: boolean;
   runtime_session_id: string;
+  /** Canonical Cadencr session binding, required when this event is mirrored by feature. */
+  session_id: string;
 }
 
 /**
@@ -1597,6 +1671,11 @@ export interface SubagentRun {
   toolUseId: string;
   /** @nullable */
   totalTokens?: number | null;
+}
+
+export interface SessionPromptSteeringPayload {
+  session_id: string;
+  supported: boolean;
 }
 
 /**
@@ -1766,6 +1845,10 @@ export type WsSessionEvent =
   | {
       action: "subagent_updated";
       payload: SubagentRun;
+    }
+  | {
+      action: "prompt_steering";
+      payload: SessionPromptSteeringPayload;
     };
 
 export type ContentSearchParams = {
@@ -1871,6 +1954,7 @@ export type TreeCountParams = {
 export type ListFeaturesParams = {
   project_id: number;
   include_archived?: boolean;
+  archived_only?: boolean;
 };
 
 export type ListFeatureActivityParams = {
@@ -1907,6 +1991,24 @@ export type GetFeatureAgentStateParams = {
    * @nullable
    */
   before?: string | null;
+  /**
+   * JSON-encoded map of session_id -> exclusive upper bound for an `after`
+   * page: it stops before this message id (a gap in the client's history).
+   * @nullable
+   */
+  until?: string | null;
+  /**
+   * JSON-encoded map of session_id -> exclusive lower bound for a `before`
+   * page: it stops after this message id (a gap in the client's history).
+   * @nullable
+   */
+  since?: string | null;
+  /**
+   * Only this session of the feature (a history page for one conversation
+   * needs no other session's latest page).
+   * @nullable
+   */
+  session?: number | null;
 };
 
 export type GetWorkingDirParams = {

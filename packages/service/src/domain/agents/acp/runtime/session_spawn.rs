@@ -3,11 +3,12 @@
 //! end-to-end spawn flow: subprocess + handshake + struct assembly + event
 //! loop + initial-prompt detach.
 
+use crate::shared::discard::IgnoreClosed;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex as AsyncMutex, RwLock};
+use tokio::sync::{mpsc, RwLock};
 
 use crate::domain::agents::acp::event_hub::AcpReliableEventReceiver;
 use crate::domain::agents::acp::{
@@ -18,12 +19,15 @@ use crate::domain::agents::adapter::{
     RuntimeInitEvent, RuntimeSpawnConfig,
 };
 
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+#[cfg(unix)]
+use crate::domain::mcp::connection::Connections;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 
 use super::events_stream_blocks::EventIndexer;
 use super::lifecycle::{negotiate_session, NegotiatedSession};
 use super::permissions::PendingPermissions;
 use super::prompt_receipts::PendingPromptReceipts;
+use super::prompt_turn_lock::PromptTurns;
 use super::provider_hooks::AcpProviderHooks;
 use super::server_requests::{spawn_event_loop, EventLoopConfig};
 use super::session::{AcpRuntimeSession, MESSAGE_CHANNEL_CAPACITY};
@@ -37,6 +41,7 @@ use super::turn_lifecycle::{drive_initial_prompt, PromptCancel};
 /// Options for [`spawn_acp_runtime_session`].
 pub struct AcpRuntimeSpawnArgs {
     pub command: tokio::process::Command,
+    pub child_session: Option<cli_discovery::ChildSession>,
     pub spawn_guard: Option<Box<dyn Send + 'static>>,
     pub client_info: AcpClientInfo,
     pub stderr_policy: AcpStderrPolicy,
@@ -46,6 +51,9 @@ pub struct AcpRuntimeSpawnArgs {
     /// Provider-resolved context window for the negotiated model.
     pub context_window: Option<u64>,
     pub hooks: Arc<dyn AcpProviderHooks>,
+    /// Provider translation of the wire (see `acp::wire_transform`).
+    pub wire_transform:
+        Option<Arc<dyn crate::domain::agents::acp::wire_transform::AcpWireTransform>>,
 }
 
 /// End-to-end spawn for a generic ACP subprocess: client + handshake +
@@ -56,6 +64,7 @@ pub async fn spawn_acp_runtime_session(
 ) -> Result<Box<dyn AgentRuntimeSession>, RuntimeError> {
     let AcpRuntimeSpawnArgs {
         command,
+        child_session,
         spawn_guard,
         client_info,
         stderr_policy,
@@ -64,6 +73,7 @@ pub async fn spawn_acp_runtime_session(
         initial_content,
         context_window,
         hooks,
+        wire_transform,
     } = args;
     // `session/new` carries the workspace root, and every ACP path also sets it
     // as the child's working directory. An empty one would reach the agent as a
@@ -80,15 +90,28 @@ pub async fn spawn_acp_runtime_session(
             .client_info(client_info)
             .stderr_policy(stderr_policy)
             .process_tree_policy(process_tree_policy)
+            .maybe_child_session(child_session)
+            .exclude_launcher_ports(hooks.exclude_launcher_ports())
             .maybe_spawn_guard(spawn_guard)
+            .maybe_wire_transform(wire_transform)
             .build(),
     )
     .await
     .map_err(|e| RuntimeError::new(format!("failed to spawn ACP subprocess: {e}")))?;
+    #[cfg(unix)]
+    let (config, mcp_connections) = {
+        let mut config = config;
+        let connections = if hooks.observe_attached_mcp_connections() {
+            Connections::attach(config.mcp_servers.as_mut())
+        } else {
+            Connections::default()
+        };
+        (config, connections)
+    };
     let pid = client.pid();
     let mut event_rx = client.subscribe_reliable();
     // Overlaps the handshake: OpenCode lists its own MCP config to decide.
-    let injected = CadencrBrowserTrust::injected_in(config.mcp_servers.as_ref());
+    let injected = CadencrMcpTrust::injected_in(config.mcp_servers.as_ref());
     let (negotiated, browser_trust) = tokio::try_join!(
         negotiate_session(
             &client,
@@ -111,6 +134,7 @@ pub async fn spawn_acp_runtime_session(
         .local_tx(tx.clone())
         .hooks(hooks.clone())
         .indexer(Arc::clone(&indexer))
+        .opened_fresh(config.resume_session_id.is_none())
         .call();
     if negotiated.may_replay_history {
         session
@@ -131,7 +155,18 @@ pub async fn spawn_acp_runtime_session(
     apply_initial_model(&session, &negotiated, &config).await?;
     apply_initial_thinking_effort(&session, &negotiated, &config).await?;
 
+    #[cfg(unix)]
+    let negotiated = {
+        let mut negotiated = negotiated;
+        session.mcp_connections = mcp_connections;
+        session
+            .mcp_connections
+            .apply_initial(&mut negotiated.mcp_servers);
+        negotiated
+    };
     emit_init_event(&tx, &negotiated).await;
+    #[cfg(unix)]
+    session.mcp_connections.publish_changes(&tx);
     if negotiated.may_replay_history {
         let drained = drain_resume_backlog(&mut event_rx);
         if drained > 0 {
@@ -155,9 +190,13 @@ pub async fn spawn_acp_runtime_session(
             terminals: Arc::clone(&session.terminals),
             hooks: hooks.clone(),
             indexer: Arc::clone(&session.indexer),
+            prompt_turn_lock: Arc::clone(&session.prompt_turn_lock),
             replay_suppression: Arc::clone(&session.replay_suppression),
             pending_prompt_receipts: Arc::clone(&session.pending_prompt_receipts),
             browser_trust,
+            attached_mcp: injected,
+            #[cfg(unix)]
+            connected_mcp: session.mcp_connections.observed(),
         },
     );
     session.loop_task = Some(loop_task);
@@ -166,7 +205,10 @@ pub async fn spawn_acp_runtime_session(
     // sub-agent child-session events). Started after the event loop so the
     // listener's emitted events queue behind any spawn-time init events the
     // FE expects to see first.
-    session.side_channel_task = hooks.start_side_channel(
+    *session
+        .side_channel_task
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = hooks.start_side_channel(
         &negotiated.session_id,
         config.cwd.as_path(),
         session.context_window,
@@ -191,6 +233,24 @@ fn drain_resume_backlog(event_rx: &mut AcpReliableEventReceiver) -> usize {
     event_rx.finish_discarding_notifications()
 }
 
+/// The first prompt of a session started idle (null initial content),
+/// detached exactly as a spawn with that prompt would.
+pub(super) fn start_first_prompt(
+    session: &AcpRuntimeSession,
+    content: Value,
+) -> Result<(), RuntimeError> {
+    let closing = session.closing.load(std::sync::atomic::Ordering::SeqCst);
+    match session.local_tx.as_ref() {
+        Some(tx) if !closing && !session.client.is_closed() => {
+            spawn_initial_prompt(session, tx, content);
+            Ok(())
+        }
+        _ => Err(RuntimeError::new(
+            "the ACP agent stopped before its first prompt",
+        )),
+    }
+}
+
 /// Detach: awaiting `session/prompt` here would deadlock the spawn when the
 /// agent's first tool blocks on user input. The initial prompt routes
 /// through the full-turn prompt path; follow-up FE prompts can steer through
@@ -200,6 +260,7 @@ fn spawn_initial_prompt(
     tx: &mpsc::Sender<Result<RuntimeEvent, RuntimeError>>,
     initial_content: Value,
 ) {
+    session.client.note_prompt();
     let session_for_prompt = session.client.clone();
     let session_id_arc = Arc::clone(&session.session_id);
     let current_model_arc = Arc::clone(&session.current_model);
@@ -228,7 +289,7 @@ fn spawn_initial_prompt(
             .call()
             .await
         {
-            let _ = local_tx.send(Err(error)).await;
+            local_tx.send(Err(error)).await.ignore_closed();
         }
     });
 }
@@ -247,14 +308,17 @@ impl AcpRuntimeSession {
         local_tx: mpsc::Sender<Result<RuntimeEvent, RuntimeError>>,
         hooks: Arc<dyn AcpProviderHooks>,
         indexer: Arc<StdMutex<EventIndexer>>,
+        #[builder(default)] opened_fresh: bool,
     ) -> AcpRuntimeSession {
         let prompt_cancel = PromptCancel::new().with_cancel_grace(hooks.cancel_grace());
         AcpRuntimeSession {
+            capabilities: hooks.session_capabilities(negotiated.supports_prompt_steering),
             client: client.clone(),
             session_id: Arc::new(RwLock::new(Some(negotiated.session_id.clone()))),
             // Start as `None` so the first `set_config_option` call doesn't
-            // short-circuit on `current == intent` and skip telling the
-            // agent. See `spawn_initial_config::apply_initial_model`.
+            // short-circuit on `current == intent` and skip telling the agent;
+            // `spawn_initial_config` skips it only for what the `session/new`
+            // snapshot already selects.
             current_model: Arc::new(RwLock::new(None)),
             current_effort: Arc::new(RwLock::new(None)),
             current_mode: Arc::new(RwLock::new(
@@ -281,19 +345,22 @@ impl AcpRuntimeSession {
             pid,
             cwd,
             context_window: negotiated.context_window,
+            #[cfg(unix)]
+            mcp_connections: Default::default(),
             configured_mcp_servers: negotiated.mcp_servers.clone(),
             mcp_servers: Arc::new(RwLock::new(negotiated.mcp_servers.clone())),
             message_rx: Some(rx),
             loop_task: None,
-            side_channel_task: None,
+            side_channel_task: StdMutex::new(None),
             terminals: Arc::new(TerminalRegistry::default()),
             local_tx: Some(local_tx),
             hooks,
             indexer,
             replay_suppression: Arc::new(AtomicBool::new(false)),
             pending_prompt_receipts: Arc::new(PendingPromptReceipts::default()),
-            prompt_turn_lock: Arc::new(AsyncMutex::new(())),
+            prompt_turn_lock: Arc::new(PromptTurns::new(negotiated.supports_prompt_steering)),
             prompt_cancel,
+            opened_fresh,
         }
     }
 }

@@ -10,18 +10,42 @@ use crate::domain::feature_events::FeatureEventAction;
 use crate::domain::sessions::user_messages::{
     persist_user_message, update_delivery_state, NewUserMessage, PersistedUserMessage,
 };
-use crate::domain::ws_session::runtime::application::dispatch_control_prompt_with_message_uuid;
+use crate::domain::ws_session::runtime::application::{
+    dispatch_control_prompt_with_message_uuid, dispatch_live_resume_prompt,
+};
+use crate::domain::ws_session::runtime::prompt::resume_admission::ResumeAdmission;
 use crate::error::AppError;
 
-/// What the agent is told. It names what was lost (the running command,
-/// background work, a pending question) so the agent re-checks or re-asks
-/// instead of assuming it finished. One text for every case: the message
-/// identity is stable per continuation, so its content must be too.
+use super::store::PendingContinuation;
+
+/// What the agent is told when a turn was cut off. It names what was lost
+/// (the running command, background work, a pending question) so the agent
+/// re-checks or re-asks instead of assuming it finished. The message identity
+/// is stable per continuation, so each continuation's text must be too.
 pub(super) const CONTINUE_PROMPT: &str = "Cadencr restarted while you were working (an app \
 update or restart), which interrupted your previous turn. Any command, background task, or \
 sub-agent that was still running was stopped, and any question or permission request you were \
 waiting on the user for was lost. Continue where you left off: re-run anything that was \
 interrupted if it is still needed, and ask again anything you were waiting on the user for.";
+
+/// What the agent is told when its turn had ended but the work it left
+/// running between turns was stopped: its runtime would have started the
+/// next turn once that work settled, and now never will.
+pub(super) const BACKGROUND_WORK_PROMPT: &str = "Cadencr restarted (an app update or \
+restart) after your previous turn ended, while work you had left running was still \
+pending: every background command, agent, or monitor was stopped before it finished, and any \
+wake-up you had scheduled was cancelled, so you will not be notified about them. Check what \
+that work managed to do, re-run what is still needed, and continue where you left off.";
+
+/// The prompt for one captured continuation. Stable per continuation, like
+/// its message identity.
+pub(super) fn prompt_for(continuation: &PendingContinuation) -> &'static str {
+    if continuation.background_work() {
+        BACKGROUND_WORK_PROMPT
+    } else {
+        CONTINUE_PROMPT
+    }
+}
 
 /// `agent_message_origins.note` of the prompt; the frontend renders a message
 /// with this note as an automatic resume rather than as the user's words.
@@ -44,12 +68,50 @@ pub(super) fn message_uuid(continuation_id: i64) -> Uuid {
 /// clients, then start the turn that resumes the provider session.
 pub(super) async fn deliver(
     state: &AppState,
-    feature_id: i64,
-    session_id: i64,
-    continuation_id: i64,
+    continuation: &PendingContinuation,
 ) -> Result<(), AppError> {
-    let message_uuid = message_uuid(continuation_id);
-    let message = persist(state, session_id, message_uuid).await?;
+    deliver_prompt(
+        state,
+        Continuation {
+            feature_id: continuation.feature_id,
+            session_id: continuation.session_id,
+            prompt: prompt_for(continuation),
+            message_uuid: message_uuid(continuation.id),
+            origin_note: ORIGIN_NOTE,
+            admission: None,
+        },
+    )
+    .await
+}
+
+/// One system-generated prompt that resumes a conversation.
+pub(super) struct Continuation {
+    pub feature_id: i64,
+    pub session_id: i64,
+    pub prompt: &'static str,
+    pub message_uuid: Uuid,
+    /// `agent_message_origins.note`: how the frontend words the resume.
+    pub origin_note: &'static str,
+    /// For a resume decided while the service kept running: the conversation
+    /// it expects, re-checked where prompts are admitted.
+    pub admission: Option<ResumeAdmission>,
+}
+
+/// Persist `continuation`'s prompt, show it to connected clients, then start
+/// the turn that resumes the provider session.
+pub(super) async fn deliver_prompt(
+    state: &AppState,
+    continuation: Continuation,
+) -> Result<(), AppError> {
+    let Continuation {
+        feature_id,
+        session_id,
+        prompt,
+        message_uuid,
+        origin_note,
+        admission,
+    } = continuation;
+    let message = persist(state, session_id, message_uuid, prompt, origin_note).await?;
     let origin =
         crate::domain::sessions::repository::get_message_origin(&state.write_pool, message.id)
             .await?;
@@ -68,14 +130,32 @@ pub(super) async fn deliver(
             .feature_events_tx
             .emit(feature_id, None, FeatureEventAction::Reordered);
     }
-    let dispatch = dispatch_control_prompt_with_message_uuid(
-        state,
-        feature_id,
-        session_id,
-        CONTINUE_PROMPT,
-        true,
-        Some(message_uuid),
-    );
+    let dispatch = async {
+        match admission {
+            Some(admission) => {
+                dispatch_live_resume_prompt(
+                    state,
+                    feature_id,
+                    session_id,
+                    prompt,
+                    message_uuid,
+                    admission,
+                )
+                .await
+            }
+            None => {
+                dispatch_control_prompt_with_message_uuid(
+                    state,
+                    feature_id,
+                    session_id,
+                    prompt,
+                    true,
+                    Some(message_uuid),
+                )
+                .await
+            }
+        }
+    };
     let result = match tokio::time::timeout(DISPATCH_TIMEOUT, dispatch).await {
         Ok(result) => result.map(|outcome| outcome.delivery_confirmed()),
         Err(_) => Err(AppError::internal(format!(
@@ -104,13 +184,15 @@ async fn persist(
     state: &AppState,
     session_id: i64,
     message_uuid: Uuid,
+    content: &str,
+    origin_note: &str,
 ) -> Result<PersistedUserMessage, AppError> {
     let mut tx = state.write_pool.begin().await?;
     let message = persist_user_message(
         &mut tx,
         NewUserMessage {
             session_id,
-            content: CONTINUE_PROMPT,
+            content,
             message_uuid,
             delivery_state: Some("pending_agent"),
         },
@@ -122,7 +204,7 @@ async fn persist(
              VALUES (?, 'system_generated', ?)",
         )
         .bind(message.id)
-        .bind(ORIGIN_NOTE)
+        .bind(origin_note)
         .execute(&mut *tx)
         .await?;
     }
@@ -147,8 +229,24 @@ mod tests {
         let session_id = super::super::store::tests::session(&pool, feature_id, "paused").await;
         let state = AppState::with_pool(pool.clone());
 
-        let first = persist(&state, session_id, message_uuid(1)).await.unwrap();
-        let second = persist(&state, session_id, message_uuid(1)).await.unwrap();
+        let first = persist(
+            &state,
+            session_id,
+            message_uuid(1),
+            CONTINUE_PROMPT,
+            ORIGIN_NOTE,
+        )
+        .await
+        .unwrap();
+        let second = persist(
+            &state,
+            session_id,
+            message_uuid(1),
+            CONTINUE_PROMPT,
+            ORIGIN_NOTE,
+        )
+        .await
+        .unwrap();
 
         assert!(first.inserted);
         assert!(!second.inserted);

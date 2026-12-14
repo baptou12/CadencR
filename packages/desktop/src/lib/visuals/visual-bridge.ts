@@ -10,7 +10,11 @@ import { MAX_VISUAL_ERROR_LENGTH, VISUAL_MESSAGE } from "./visual-protocol";
  * Runs first in the visual's `<head>`: reports the content height (the frame
  * grows to fit) and every script error or blocked resource to the renderer,
  * and exposes `window.cadencr` — `color(name)` resolves a theme variable for
- * canvas libraries, `palette` holds the categorical series colors.
+ * canvas libraries, `palette` holds the categorical series colors, and
+ * `openFile(path, line?)` asks the app to open a workspace file (the host
+ * decides whether to: see `VISUAL_MESSAGE.action`). A visual cannot answer
+ * the agent: its buttons are the agent's own drawing, so nothing proves the
+ * user pressed them; answers go through a `cadencr-ui` widget.
  */
 export function visualBridgeScript(palette: readonly string[]): string {
   return `(function () {
@@ -44,7 +48,16 @@ export function visualBridgeScript(palette: readonly string[]): string {
     if (d[3] === 255) return "rgb(" + d[0] + ", " + d[1] + ", " + d[2] + ")";
     return "rgba(" + d[0] + ", " + d[1] + ", " + d[2] + ", " + (d[3] / 255).toFixed(3) + ")";
   }
-  window.cadencr = { color: color, palette: palette.slice() };
+  function act(name, params) { post({ type: "${VISUAL_MESSAGE.action}", name: name, params: params }); }
+  window.cadencr = {
+    color: color,
+    palette: palette.slice(),
+    openFile: function (path, line) {
+      var params = { path: String(path) };
+      if (typeof line === "number") params.line = line;
+      act("openFile", params);
+    }
+  };
   var lastHeight = -1;
   function report() {
     var height = Math.ceil(document.documentElement.getBoundingClientRect().height);
@@ -54,6 +67,11 @@ export function visualBridgeScript(palette: readonly string[]): string {
   }
   new ResizeObserver(report).observe(document.documentElement);
   window.addEventListener("load", report);
+  window.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !event.defaultPrevented) {
+      post({ type: "${VISUAL_MESSAGE.escape}" });
+    }
+  });
 })();`;
 }
 

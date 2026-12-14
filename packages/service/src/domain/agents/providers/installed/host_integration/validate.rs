@@ -22,6 +22,12 @@ pub struct HostIntegration {
     /// Project-relative paths copied into new worktrees.
     pub worktree_config_paths: Vec<String>,
     pub resume_command: Option<ProviderResumeCommand>,
+    /// The connector and its immediate children only host runtime infrastructure.
+    pub exclude_launcher_ports: bool,
+    /// A session opened with `session/new` and closed without a prompt leaves
+    /// nothing in the agent's history, so the host may open one before the
+    /// user's first prompt.
+    pub prewarm: bool,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +36,10 @@ struct RawHostIntegration {
     compact_command: Option<String>,
     worktree_config_paths: Option<Vec<String>>,
     resume_command: Option<RawResumeCommand>,
+    #[serde(default)]
+    exclude_launcher_ports: bool,
+    #[serde(default)]
+    prewarm: bool,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +64,8 @@ pub fn parse_host_integration(bytes: &[u8]) -> Result<HostIntegration, String> {
         compact_command: raw.compact_command,
         worktree_config_paths: paths,
         resume_command,
+        exclude_launcher_ports: raw.exclude_launcher_ports,
+        prewarm: raw.prewarm,
     })
 }
 
@@ -145,9 +157,12 @@ mod tests {
             "compactCommand": "compress",
             "worktreeConfigPaths": [".cursor/rules", ".cursor/mcp.json"],
             "resumeCommand": { "program": "agent", "args": ["--resume", "{session_id}"] },
+            "prewarm": true,
             "futureField": 1
         }))
         .unwrap();
+        assert!(parsed.prewarm);
+        assert!(!parse(json!({})).unwrap().prewarm, "prewarm is opt-in");
         assert_eq!(parsed.compact_command.as_deref(), Some("compress"));
         assert_eq!(parsed.worktree_config_paths.len(), 2);
         let resume = parsed.resume_command.unwrap();

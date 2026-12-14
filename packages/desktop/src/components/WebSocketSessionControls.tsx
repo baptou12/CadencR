@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import {
   useCallback,
   useEffect,
@@ -21,8 +22,11 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { apiErrorMessage } from "@/lib/api-errors";
+import { providerAccessModeConfig } from "@/lib/provider-access-modes";
+import { useSessionModes } from "@/hooks/useSessionModes";
 import { useResolvedModelContext } from "@/contexts/ResolvedModelContext";
-import { useWebSocketSession } from "@/hooks/useWebSocketSession";
+import { useWebSocketSessionControls } from "@/hooks/useWebSocketSession";
+import { useSessionConfigLoader } from "@/hooks/useSessionConfigLoader";
 import { useEnabledOptInModes } from "@/hooks/useEnabledOptInModes";
 import {
   DEFAULT_WORKTREE_MODE_KEY,
@@ -39,16 +43,13 @@ import type { PermissionMode } from "@/types/permission-mode";
 import type { AccessMode } from "@/types/access-mode";
 import { useAccessModeSetting } from "@/hooks/useAccessModeSetting";
 import {
-  EMPTY_PROVIDER_MODES,
   usePermissionModeSet,
   usePermissionModeToggle,
 } from "@/components/WebSocketSessionPermissionMode";
 import type { ClaudeProfileSelection } from "@/components/agent-session/useClaudeProfileSelection";
 import { useAgentProfileSelection } from "@/components/agent-session/useAgentProfileSelection";
 
-type WsSession = ReturnType<typeof useWebSocketSession>;
-const EMPTY_PROVIDER_ACCESS_MODES: readonly RuntimeProviderAccessModeOption[] = [];
-
+type WsSession = ReturnType<typeof useWebSocketSessionControls>;
 interface WorktreePreferenceControls {
   worktreeMode: WorktreeMode;
   setWorktreeMode: (mode: WorktreeMode) => void;
@@ -61,7 +62,7 @@ interface RuntimeSelectionControls {
   activeProviderId: string;
   supportedThinkingEfforts: ReturnType<typeof supportedThinkingEffortLevels>;
   enabledOptInModes: PermissionMode[];
-  providerModes: readonly RuntimeProviderModeOption[];
+  providerModes: readonly RuntimeProviderModeOption[] | undefined;
   providerAccessModes: readonly RuntimeProviderAccessModeOption[];
   /** Whether the session's model can hold an `auto`-risk mode (unknown: undefined). */
   modelSupportsAutoMode: boolean | undefined;
@@ -135,7 +136,19 @@ function useWorktreePreference(projectId: number): WorktreePreferenceControls {
           },
           onError: (err) =>
             toast.error(
-              `Could not save the project's worktree default: ${apiErrorMessage(err, "Unknown error")}`,
+              translateUi(
+                "conversation.webSocketSessionControls.couldNotSaveWorktreeDefault",
+                "Could not save the project's worktree default: {{message}}",
+                {
+                  message: apiErrorMessage(
+                    err,
+                    translateUi(
+                      "conversation.webSocketSessionControls.unknownError",
+                      "Unknown error",
+                    ),
+                  ),
+                },
+              ),
             ),
         },
       );
@@ -159,7 +172,6 @@ function useRuntimeSelection(
     provider: catalogClaudeProfile ? activeProviderId : undefined,
     profile: catalogClaudeProfile,
     enabled: agentCatalogEnabled,
-    staleTime: 30_000,
   });
   const resolvedModelId = resolveModel("session");
   // `currentSelection` is the backend-confirmed pair; before it arrives, fall
@@ -175,11 +187,16 @@ function useRuntimeSelection(
     : undefined;
   const supportedThinkingEfforts = supportedThinkingEffortLevels(activeSessionModel);
   const enabledOptInModes = useEnabledOptInModes(activeProviderId);
-  const providerModes = activeProvider?.modes ?? EMPTY_PROVIDER_MODES;
-  const providerAccessModes = activeProvider?.access_modes ?? EMPTY_PROVIDER_ACCESS_MODES;
+  const { providerModes, providerAccessModes } = useSessionModes(
+    ws,
+    activeProviderId,
+    activeProvider,
+  );
   const modelSupportsAutoMode = activeSessionModel?.supports_auto_mode ?? undefined;
   // Unknown (catalog still loading) keeps today's behavior: Enter steers.
-  const steeringAcknowledged = !ws.isCompacting && (activeProvider?.steering_acknowledged ?? true);
+  const steeringAcknowledged =
+    !ws.isCompacting &&
+    (ws.supportsPromptReceipts ?? activeProvider?.steering_acknowledged ?? true);
   const compactAction = activeProvider?.compact_action ?? false;
   return useMemo(
     () => ({
@@ -211,7 +228,13 @@ function useRuntimeSelection(
   );
 }
 
-function useAccessControls(ws: WsSession, providerId: string): AccessControls {
+function useAccessControls(ws: WsSession, runtime: RuntimeSelectionControls): AccessControls {
+  const { activeProviderId, providerAccessModes } = runtime;
+  const provider = runtime.agentCatalog.data?.providers.find(({ id }) => id === activeProviderId);
+  const config = providerAccessModeConfig(activeProviderId, {
+    label: provider?.label ?? activeProviderId,
+    accessModes: providerAccessModes,
+  });
   const {
     globalAccessMode,
     isPending,
@@ -219,10 +242,12 @@ function useAccessControls(ws: WsSession, providerId: string): AccessControls {
     isError,
     providerLabel,
     handleAccessModeChange: handleGlobalAccessModeChange,
-  } = useAccessModeSetting(providerId);
-  const hasStartedConversation = ws.blocks.length > 0 || ws.runtimeSessionId !== "";
+  } = useAccessModeSetting(config);
+  const hasStartedConversation = ws.hasBlocks || ws.runtimeSessionId !== "";
   const followsDefault = !!providerLabel && !hasStartedConversation;
-  const defaultReady = followsDefault && !isError && !isLoading && !isPending;
+  const supported =
+    !providerAccessModes.length || providerAccessModes.some(({ id }) => id === globalAccessMode);
+  const defaultReady = followsDefault && supported && !isError && !isLoading && !isPending;
   const { accessMode: sessionAccessMode, setAccessMode } = ws;
   const accessMode = defaultReady ? globalAccessMode : sessionAccessMode;
   const isAccessModePending = isPending || (followsDefault && isLoading);
@@ -270,7 +295,7 @@ export function useSessionControls(
   effectiveCwd: string,
   options?: { agentCatalogEnabled?: boolean; loadPersistedState?: boolean },
 ): SessionControls {
-  const ws = useWebSocketSession(sessionId, featureId, {
+  const ws = useWebSocketSessionControls(sessionId, featureId, {
     loadPersisted: options?.loadPersistedState ?? true,
   });
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null);
@@ -307,23 +332,8 @@ export function useSessionControls(
     supportsProfiles ? claudeProfile.catalogProfile : undefined,
     resolvedProviderId,
   );
-  useEffect(() => {
-    if (
-      ws.runtimeSessionId &&
-      ws.sessionConfigSupported === null &&
-      !ws.sessionConfigLoading &&
-      !ws.sessionConfigError
-    ) {
-      void ws.requestSessionConfig();
-    }
-  }, [
-    ws.requestSessionConfig,
-    ws.runtimeSessionId,
-    ws.sessionConfigError,
-    ws.sessionConfigLoading,
-    ws.sessionConfigSupported,
-  ]);
-  const access = useAccessControls(ws, runtime.activeProviderId);
+  useSessionConfigLoader(ws);
+  const access = useAccessControls(ws, runtime);
   const handlePermissionModeToggle = usePermissionModeToggle(
     sessionId,
     runtime.activeProviderId,

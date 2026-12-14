@@ -21,7 +21,7 @@ const workspace = parse(read("pnpm-workspace.yaml"));
 const safeVersions = {
   "@vitest/mocker": ">=4.1.11",
   "@xmldom/xmldom": ">=0.8.15",
-  astro: ">=7.2.8",
+  astro: ">=7.4.7",
   axios: ">=1.20.0",
   "baseline-browser-mapping": ">=2.11.0",
   "brace-expansion": "^1.1.21 || ^2.1.7 || >=5.0.12",
@@ -29,6 +29,7 @@ const safeVersions = {
   dompurify: ">=3.4.16",
   electron: "^42.11.16 || ^43.8.1 || >=44.9.1",
   "fast-uri": "^2.4.8 || ^3.1.9 || >=4.2.3",
+  "fast-xml-parser": ">=5.11.3",
   "follow-redirects": ">=1.16.2",
   "happy-dom": ">=21.0.4",
   "http-cache-semantics": ">=4.3.0",
@@ -134,6 +135,8 @@ test("desktop, landing, coverage and Vitest internals stay on one patched versio
   assert.equal(desktop.devDependencies["@vitest/coverage-v8"], version);
   assert.equal(landing.devDependencies.vitest, version);
   for (const key of Object.keys(lock.packages)) {
+    // The @vitest/istanbul-lib-* forks keep their own version line.
+    if (key.startsWith("@vitest/istanbul-lib-")) continue;
     if (key.startsWith("@vitest/") || key.startsWith("vitest@")) {
       assert.equal(key.slice(key.lastIndexOf("@") + 1), version, `${key} is out of sync`);
     }

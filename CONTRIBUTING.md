@@ -10,6 +10,8 @@ By participating, you agree to the [Code of Conduct](./.github/CODE_OF_CONDUCT.m
 
 Setup (prerequisites, `pnpm setup:dev`, `pnpm doctor`, worktrees) lives in the [README — Run from source](./README.md#run-from-source). Follow that first. The notes below assume your dev environment is running; when it is not, `pnpm doctor` names the problem and its fix.
 
+See the [architecture guide](./docs/ARCHITECTURE.md) to find the process, package or source file that owns a change.
+
 ## Common Commands
 
 The shared [command reference](./AGENTS.md#commands) lists development, build,
@@ -29,6 +31,80 @@ Run a task for a single package:
 pnpm --filter @cadencr/desktop <script>
 pnpm --filter @cadencr/service <script>
 ```
+
+For cyclomatic complexity, dependency cycles, duplication, fragmentation and
+files that frequently change together, see the [complexity checks](scripts/complexity/README.md).
+
+### Isolated QA runs
+
+`pnpm qa:up` starts the app on throwaway state for manual or agent QA, and
+`pnpm qa:down <run>` stops and removes exactly what that run created. Several
+runs can live side by side; the [`qa` skill](./.agents/skills/qa/SKILL.md) is
+the full workflow.
+
+```bash
+pnpm qa:build                       # checks + Rust build, never times out
+pnpm qa:up --skip-build             # --surface electron|renderer|service
+pnpm -s qa env "<run>"              # shell exports: URLs, token, CDP port
+pnpm -s qa cdp "<run>" screenshot x # also eval, click, type, key, targets
+pnpm qa:down "<run>"                # --purge also drops evidence and logs
+```
+
+A run lives in `$CADENCR_QA_ROOT/<run-id>` (default `$TMPDIR/cadencr-qa`). It
+owns a fresh database, a settings dir, free ports, a browser profile and a data
+root passed as the service's `--data-dir` (`CADENCR_DATA_DIR`). That root
+replaces `~/.cadencr` (macOS) or the XDG directories (Linux) for worktrees,
+marketplace LSP servers, forge and remote credentials and caches, while `HOME`
+stays real so agent CLIs keep their login. Without the flag the service
+resolves those paths exactly as before. `pnpm qa:build --marketplace` compiles a
+service with the repository's public catalog pins into `target/qa-marketplace`
+to test marketplace installs.
+
+### Electron conversation regressions
+
+Run `pnpm qa:electron` from a configured checkout on macOS or Linux with
+Python 3.9+ and a display. After `pnpm qa:build`, use
+`pnpm qa:electron --skip-build` for repeated runs. On a headless Linux machine:
+
+```bash
+xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- pnpm qa:electron
+```
+
+The runner uses the same startup and cleanup as `qa:up` and `qa:down`.
+It seeds two Git projects via HTTP, drives the development Electron window
+over CDP and uses the real Rust service. The service runs with a throwaway
+home and local provider executables. Claude supplies a model catalog and Codex
+emits controlled deltas and launches real child processes. No provider account
+is required. To inspect these fixtures manually, use
+`pnpm qa:up --fixture-providers` and stop the run yourself with `pnpm qa:down`.
+
+The runner exercises 20 scenarios in one isolated environment, in the following order.
+
+- Provider and model selection, streaming across navigation, WebSocket
+  recovery, Stop while another project streams, and **Stop agents and quit**
+  followed by a restart with the same database and profile.
+- Independent edits to the same file, saving an inactive tab, cancelling a
+  batch close and keeping modified drafts beyond the tab limit.
+- Cancelling and confirming archive cleanup for a disposable conversation,
+  checking the worktree and branch with Git.
+- External edits, deletion, stale overwrites and read-only files. Run as a
+  user without elevated privileges so the write denial is real.
+- Lost queue responses, retries, intentional repeats, edits and removal.
+- Command approval and denial, question responses and history pagination
+  across a conversation switch. Each history turn must finish in the service
+  before the runner sends the next prompt.
+- Recovery after a crash of the run's own service while Electron stays open.
+  Only the eligible turn should resume. A user-stopped turn must stay stopped.
+
+Fixture runs disable Chromium's HTTP cache to avoid exhausting resources
+loading Vite modules on relaunch. The packaged Linux launch smoke test remains
+separate.
+
+The runner stops at the first failed scenario and shuts down the run. It keeps
+`evidence.md`, logs and a failure screenshot when the renderer is reachable.
+If the harness itself is killed, use `pnpm -s qa list`
+and `pnpm qa:down "<run>"` for that run only. Treat local state and logs as
+private. CI uploads only the summary and failure screenshot.
 
 ### Packaged local builds
 
@@ -123,10 +199,18 @@ Precompile the Rust targets used by `pnpm dev` without starting the app:
 pnpm dev:precompile
 ```
 
+Development precompiles and isolated QA Rust warm-ups share one build slot
+across linked worktrees of the same repository. Cargo targets stay isolated
+per worktree. On Linux, install `flock` from the `util-linux` package.
+
 For Cadencr-managed worktrees, set the project's worktree setup commands to
 `pnpm install && pnpm dev:configure-worktree && pnpm dev:precompile`. The setup
 runs in the new worktree, so it gets its own `.env` ports and a warm local
 `target/` before the first `pnpm dev`.
+Set its destroy commands to `pnpm dev:destroy-worktree`: it runs in the
+worktree before CadencR removes it and releases what lives outside the folder
+(processes, QA runs, Electron dev profile, CodeGraph entry, Linux container
+volumes, Claude Code scratchpads).
 
 Inspect and clean storage with dry-run-first commands:
 
@@ -160,7 +244,8 @@ them cheap:
   hold data of its own, so every later migration backs up as usual. A database
   the worktree already had (rerunning the script never replaces it), a custom
   `CADENCR_DB_PATH` that may name a shared database, the main checkout and
-  release builds always back up before migrating.
+  release builds always back up before migrating. Git ignores the marker, so a
+  worktree whose service never started still removes cleanly.
 
 `pnpm rust:storage` lists every dev database and the installed app's
 `~/.cadencr/database`, and names the backups the service never rotates (legacy
@@ -245,7 +330,7 @@ Release tags (`vX.Y.Z`) are always cut from `main`. Pushing a tag triggers
 GitHub release, and updates the Homebrew cask — so a tag reaches users immediately and its version number
 is spent for good. Linux ships as an alpha, by hand: once the release is published,
 [`desktop-linux-release.yml`](./.github/workflows/desktop-linux-release.yml) builds the same tag for Linux
-and attaches the packages to it (`gh workflow run desktop-linux-release.yml -f release_tag=vX.Y.Z`).
+and publishes a dedicated `vX.Y.Z-linux-alpha` prerelease (`gh workflow run desktop-linux-release.yml -f release_tag=vX.Y.Z`).
 
 **Why a version branch.** A feature is usually merged before it is polished. When the integration branch
 is also the release source, that half-finished feature blocks every unrelated fix from shipping until the
@@ -391,7 +476,7 @@ output and stopping at the first failure with the exact command to rerun:
 | desktop `src/lib/shortcuts/**`, `src/shared/**`                                                                                                                       | landing checks too (it imports the shortcut registry)                                    |
 | `packages/brand/src/**`                                                                                                                                               | desktop and landing checks too, tracing desktop tests that import the brand file         |
 | `packages/service/src`, `packages/desktop/src`                                                                                                                        | provider-boundary scan                                                                   |
-| Rust: `packages/service`, any `packages/*-rs`, `packages/cli-discovery`, `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`                                             | `@cadencr/service` `format:check`, `lint` (clippy), `test` for the whole Cargo workspace |
+| Rust: any Cargo workspace member (`members` in the root `Cargo.toml`), `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`                                               | `@cadencr/service` `format:check`, `lint` (clippy), `test` for the whole Cargo workspace |
 | release scripts, `homebrew/**`, `desktop-release.yml`, `desktop-linux-release.yml`                                                                                    | `pnpm run test:release-scripts`                                                          |
 | root tooling: `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `turbo.json`, `.oxlintrc.json`, `.oxfmtrc.json`, `.npmrc`, `.nvmrc`, `.husky/**`, `patches/**` | everything                                                                               |
 
@@ -406,6 +491,91 @@ CADENCR_PRECOMMIT_FULL=1 git commit
 Checks run against your working tree, so unstaged edits in the same files are
 checked too. CI always runs everything, so a scoped pass locally is not a
 guarantee.
+
+### Interpreters
+
+The root script tests need Python 3.11+, and the desktop tests need the Node of
+`.nvmrc` (Node ≥ 25 ships its own `localStorage`, which breaks them). The hook
+picks both itself, without changing your `PATH`:
+
+- `python3` on `PATH` when it is 3.11+; otherwise the newest `python3.1x` found
+  on `PATH`, then in pyenv, uv, `~/.local/bin`, Homebrew (`/opt/homebrew/bin`,
+  `/usr/local/bin`) on macOS, or Linuxbrew and `/usr/bin` on Linux.
+- the running `node` when it satisfies `engines.node`; otherwise the `.nvmrc`
+  version installed by fnm, nvm, volta, mise or asdf.
+
+When one is replaced, the hook prints which, and the checks run with a private
+directory holding only `python3` / `node` links (under
+`node_modules/.cache/cadencr-toolchain/`) first on their `PATH`. It stops with
+the fix when no compatible Python exists, or when the running Node is outside
+`engines.node` and no compatible install is found. `pnpm run test:scripts` does the same, and
+`pnpm doctor` reports the interpreter the hook will use. To run another command
+the same way: `node scripts/toolchain-env.mjs -- <command>`.
+
+### Rust test threads
+
+Many Rust tests spawn processes and bound how long a child may take, so a
+full-width suite on a machine other sessions already load starves its own
+children. Every Cargo command run through `pnpm rust` or the package scripts
+(the hook's Rust tests included) therefore sets `RUST_TEST_THREADS` when you
+have not: every CPU while they are idle, down to half of them (at least four,
+libtest's own default on a 4-CPU CI runner) as the load average takes them.
+The hook prints the value it uses and passes it to every step, Turbo's
+included. Set `RUST_TEST_THREADS` yourself, or pass `--test-threads`, to
+override it.
+
+### Intermittent test failures
+
+1. Record the tested SHA (`git rev-parse HEAD`), any local changes, the test
+   name, and the exact failing command and suite or CI shard. Include the OS,
+   toolchain and relevant environment, such as the effective `RUST_TEST_THREADS`
+   and concurrent load. Save the failure output or CI run link in the PR test
+   plan or existing issue, and link the issue from the PR when one exists.
+2. Rerun the original suite with the same SHA and local changes under comparable
+   conditions. If an isolated run helps narrow the cause, record its command and
+   result separately from the suite rerun. An isolated pass only establishes
+   that the test can pass on its own. A failure and a pass in comparable suite
+   runs support classifying the failure as intermittent. Keep the classification
+   open if the evidence is unclear.
+3. Fix the cause and keep the test in the suite. Rerun the affected suite under
+   the conditions that exposed the failure, and record the fixed SHA, command
+   and results alongside the original evidence. Mark the classification fixed
+   when the change addresses the observed cause and the affected suite passes
+   under comparable conditions. Link the fix in the existing issue, if any, and
+   follow the [issue lifecycle](#issue-lifecycle).
+
+### Disk space
+
+Steps that compile the Rust workspace or run every suite (Rust clippy and
+tests, the full workspace check), `pnpm dev:precompile`, `pnpm build`,
+`pnpm build:local` and `pnpm test` stop first when less than 10 GiB is free on
+the checkout's volume, and print what to clean (`pnpm rust:storage`,
+`pnpm rust:prune`). Set `CADENCR_MIN_FREE_DISK_GIB` to change the threshold
+(`0` disables the check).
+
+### Verifying a series of commits
+
+Before you push several commits, check each one on its own the way the hook
+would have:
+
+```bash
+pnpm verify:commits                       # main..HEAD
+pnpm verify:commits -- origin/main..HEAD --keep-going
+pnpm verify:commits -- HEAD~3..HEAD --full
+pnpm verify:commits -- --dry-run          # list the commits and their plans
+```
+
+It creates one temporary detached worktree (under the system temp directory, or
+`CADENCR_VERIFY_DIR`, for instance when `/tmp` is RAM-backed), checks out each
+commit in turn, installs dependencies when the lockfile changes, routes the
+files the commit changed with this checkout's `scripts/pre-commit.mjs`, runs
+those steps in the commit's tree with its own scripts, prints a summary, and
+removes the worktree, also after a failure or Ctrl-C. Your checkout, branch,
+index, uncommitted edits and `target/` are never touched: Rust builds go to
+`target/verify-commits`, kept between runs (the first one builds the
+dependencies; `pnpm rust:clean` removes it with the rest of `target/`).
+Without `--keep-going` it stops at the first failing commit; Ctrl-C always
+stops the series. Free space is checked on both volumes first.
 
 ## Pull Request Process
 

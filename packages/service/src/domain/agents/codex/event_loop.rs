@@ -1,3 +1,4 @@
+use crate::shared::discard::IgnoreClosed;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,10 +15,18 @@ use super::event_turn_state::{update_turn_state, RootTurnTracker};
 use super::events::{notification_events, rerouted_model};
 use super::permissions::PendingCodexRequest;
 use super::prompt_receipts::PendingPromptReceipts;
-use crate::domain::agents::adapter::{KnownSubagent, RuntimeError, RuntimeEvent};
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::agents::adapter::{
+    stall_check_interval, KnownSubagent, RuntimeError, RuntimeEvent,
+};
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 
+mod background_terminals;
+mod command_output;
+mod liveness;
 mod server_requests;
+
+use command_output::enrich_command_output;
+use liveness::TurnStall;
 
 #[bon::builder]
 pub(super) fn spawn_event_loop(
@@ -33,7 +42,10 @@ pub(super) fn spawn_event_loop(
     compaction: Arc<super::session::compaction::CompactionState>,
     /// Sub-agents earlier runtimes spawned: a rehydrated child keeps its carrier.
     known_subagents: Vec<KnownSubagent>,
-    browser_trust: CadencrBrowserTrust,
+    automatic_mcp: Arc<Mutex<super::trusted_mcp::McpApprovalTurn>>,
+    mcp_trust: CadencrMcpTrust,
+    /// Values masked in the app-server's stderr when its death is reported.
+    stderr_secrets: Vec<String>,
 ) {
     let event_loop = EventLoop {
         client,
@@ -45,7 +57,9 @@ pub(super) fn spawn_event_loop(
         model,
         closing,
         compaction,
-        browser_trust,
+        mcp_trust,
+        automatic_mcp,
+        stderr_secrets,
     };
     tokio::spawn(async move { event_loop.run(source_rx, known_subagents).await });
 }
@@ -60,12 +74,16 @@ struct EventLoop {
     model: Arc<RwLock<Option<String>>>,
     closing: Arc<AtomicBool>,
     compaction: Arc<super::session::compaction::CompactionState>,
-    browser_trust: CadencrBrowserTrust,
+    automatic_mcp: Arc<Mutex<super::trusted_mcp::McpApprovalTurn>>,
+    mcp_trust: CadencrMcpTrust,
+    stderr_secrets: Vec<String>,
 }
 
 struct NotificationState {
     index_state: IndexState,
     lifecycle: SessionLifecycle,
+    terminals: background_terminals::BackgroundTerminals,
+    stall: TurnStall,
 }
 
 impl EventLoop {
@@ -75,59 +93,88 @@ impl EventLoop {
         let mut state = NotificationState {
             index_state,
             lifecycle: SessionLifecycle::default(),
+            terminals: Default::default(),
+            stall: TurnStall::new(&self.turns.root_thread_id),
         };
+        let mut stall_check = stall_check_interval();
         loop {
-            match source.recv().await {
-                Some(AppServerEvent::Notification { method, params }) => {
-                    if !self.notification(method, params, &mut state).await {
+            let refresh = state.terminals.next_refresh();
+            let received = tokio::select! {
+                received = source.recv() => received,
+                () = tokio::time::sleep_until(refresh.unwrap_or_else(tokio::time::Instant::now)),
+                    if refresh.is_some() =>
+                {
+                    let events = self.refresh_background_terminals(&mut state).await;
+                    if !self.send_all(events).await {
                         return;
                     }
+                    continue;
+                }
+                _ = stall_check.tick(), if state.stall.is_armed() => {
+                    if !self.check_stall(&mut state).await {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            if !self.send_all(state.stall.activity()).await {
+                return;
+            }
+            let keep_going = match received {
+                Some(AppServerEvent::Notification { method, params }) => {
+                    self.notification(method, params, &mut state).await
                 }
                 Some(AppServerEvent::ServerRequest { id, method, params }) => {
-                    if !self.server_request(id, &method, params).await {
-                        return;
-                    }
+                    self.server_request(id, &method, params).await
                 }
-                Some(AppServerEvent::TransportError { message }) => {
-                    self.pending_prompt_receipts.clear();
-                    if self.closing.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    tracing::warn!(%message, "Codex app-server transport failed");
-                    let _ = self
-                        .tx
-                        .send(Err(RuntimeError::new(format!(
-                            "Codex app-server transport failed: {message}"
-                        ))))
-                        .await;
-                    return;
+                ended => {
+                    self.stream_ended(ended, &mut source).await;
+                    false
                 }
-                Some(AppServerEvent::ProcessExited { status, signal }) => {
-                    if self.closing.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    tracing::warn!(?status, ?signal, "Codex app-server exited");
-                    let _ = self
-                        .tx
-                        .send(Err(RuntimeError::new("Codex app-server exited")))
-                        .await;
-                    return;
-                }
-                None => {
-                    if self.closing.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let _ = self
-                        .tx
-                        .send(Err(RuntimeError::new(
-                            "Codex app-server event stream closed",
-                        )))
-                        .await;
-                    return;
-                }
+            };
+            if !keep_going {
+                return;
             }
         }
     }
+
+    /// A periodic check while a root turn runs.
+    async fn check_stall(&self, state: &mut NotificationState) -> bool {
+        let waiting_on_user = !self.pending_requests.lock().await.is_empty();
+        self.send_all(state.stall.check(waiting_on_user)).await
+    }
+
+    /// The app-server's stream ended (`ended` says how; `None` when it
+    /// closed without a word). Reported unless Cadencr closed it on purpose.
+    async fn stream_ended(
+        &self,
+        ended: Option<AppServerEvent>,
+        source: &mut AppServerEventReceiver,
+    ) {
+        if matches!(ended, Some(AppServerEvent::TransportError { .. })) {
+            self.pending_prompt_receipts.clear();
+        }
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let error = match ended {
+            Some(AppServerEvent::TransportError { message }) => {
+                tracing::warn!(%message, "Codex app-server transport failed");
+                let message = format!("Codex app-server transport failed: {message}");
+                liveness::stream_broke(source, &self.client, &self.stderr_secrets, message).await
+            }
+            Some(AppServerEvent::ProcessExited { status, signal }) => {
+                tracing::warn!(?status, ?signal, "Codex app-server exited");
+                liveness::process_ended(&self.client, &self.stderr_secrets, status, signal)
+            }
+            _ => RuntimeError::new("Codex app-server event stream closed"),
+        };
+        // Waiting for the exit gave a close the time to start.
+        if !self.closing.load(Ordering::SeqCst) {
+            self.tx.send(Err(error)).await.ignore_closed();
+        }
+    }
+
     async fn notification(
         &self,
         method: String,
@@ -136,6 +183,16 @@ impl EventLoop {
     ) -> bool {
         if super::event_turn_state::belongs_to_root_thread(&params, &self.turns.root_thread_id) {
             self.compaction.observe(&method, &params);
+        }
+        if params["threadId"] == self.turns.root_thread_id.as_str() {
+            let turn = params
+                .pointer("/turn/id")
+                .and_then(serde_json::Value::as_str);
+            match (method.as_str(), turn) {
+                ("turn/started", Some(id)) => self.automatic_mcp.lock().await.started(id),
+                ("turn/completed", id) => self.automatic_mcp.lock().await.completed(id),
+                _ => {}
+            }
         }
         // Codex multiplexes every thread (root + each sub-agent) onto one
         // stream; item caches are kept per thread so a root turn/started
@@ -149,6 +206,7 @@ impl EventLoop {
                 .observe_turn_started(thread, |child| live.contains_key(child));
         }
         self.track(&method, &params).await;
+        state.stall.observe(&method, &params);
         if matches!(
             method.as_str(),
             "item/commandExecution/outputDelta" | "command/exec/outputDelta" | "item/completed"
@@ -206,6 +264,10 @@ impl EventLoop {
             &mut state.lifecycle,
         );
         let mut events = recovery.await;
+        state.terminals.observe(&method, &params);
+        let completed_turn_thread = (method == "turn/completed")
+            .then(|| params["threadId"].as_str().map(ToOwned::to_owned))
+            .flatten();
         events.extend(notification_events(
             &method,
             params,
@@ -226,12 +288,34 @@ impl EventLoop {
                 .await
                 .clone_from(&state.lifecycle.children);
         }
+        // Before the turn's `Result`: the reader may retire an unviewed
+        // runtime as soon as it sees it, before any listing is answered.
+        if let Some(thread) = completed_turn_thread.as_deref() {
+            let hold = state
+                .terminals
+                .hold_provisionally(thread, tokio::time::Instant::now());
+            if !self.send_all(hold).await {
+                return false;
+            }
+        }
         for event in events {
             if async_question_id(&event).is_some()
                 && !self.async_questions.lock().await.enqueue(&event)
             {
                 continue;
             }
+            if self.tx.send(Ok(event)).await.is_err() {
+                return false;
+            }
+        }
+        let terminals = self
+            .observe_background_terminals(completed_turn_thread.as_deref(), state)
+            .await;
+        self.send_all(terminals).await
+    }
+
+    async fn send_all(&self, events: impl IntoIterator<Item = RuntimeEvent>) -> bool {
+        for event in events {
             if self.tx.send(Ok(event)).await.is_err() {
                 return false;
             }
@@ -277,62 +361,6 @@ async fn clear_resolved_request(
     }
 }
 
-fn enrich_command_output(
-    method: &str,
-    params: &mut serde_json::Value,
-    command_outputs: &mut HashMap<String, String>,
-) {
-    match method {
-        "item/commandExecution/outputDelta" | "command/exec/outputDelta" => {
-            let Some(item_id) = params.get("itemId").and_then(serde_json::Value::as_str) else {
-                return;
-            };
-            let delta = params
-                .get("delta")
-                .or_else(|| params.get("message"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let output = command_outputs.entry(item_id.to_string()).or_default();
-            // Keep the completion fallback, but do not clone the growing output
-            // into every delta: that makes large command streams quadratic.
-            output.push_str(delta);
-        }
-        "item/completed" => enrich_completed_command(params, command_outputs),
-        _ => {}
-    }
-}
-
-fn enrich_completed_command(
-    params: &mut serde_json::Value,
-    command_outputs: &mut HashMap<String, String>,
-) {
-    let Some(item) = params
-        .get_mut("item")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    if item.get("type").and_then(serde_json::Value::as_str) != Some("commandExecution") {
-        return;
-    }
-    let Some(item_id) = item
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-    else {
-        return;
-    };
-    if !item.contains_key("aggregatedOutput") {
-        if let Some(output) = command_outputs.get(&item_id) {
-            item.insert(
-                "aggregatedOutput".to_string(),
-                serde_json::Value::String(output.clone()),
-            );
-        }
-    }
-    command_outputs.remove(&item_id);
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -344,7 +372,7 @@ mod tests {
     use super::super::event_system::request_key;
     use super::super::permissions::PendingCodexRequest;
     use super::super::server_request_method::CodexServerRequestMethod;
-    use super::{clear_resolved_request, enrich_command_output};
+    use super::clear_resolved_request;
 
     #[tokio::test]
     async fn server_request_resolved_clears_matching_pending_request() {
@@ -366,37 +394,5 @@ mod tests {
         .await;
 
         assert!(pending.lock().await.is_empty());
-    }
-
-    #[test]
-    fn command_output_deltas_are_attached_to_completed_command() {
-        let mut outputs = HashMap::new();
-        let mut first = json!({ "itemId": "cmd_1", "delta": "hello " });
-        let mut second = json!({ "itemId": "cmd_1", "delta": "world" });
-        enrich_command_output(
-            "item/commandExecution/outputDelta",
-            &mut first,
-            &mut outputs,
-        );
-        enrich_command_output(
-            "item/commandExecution/outputDelta",
-            &mut second,
-            &mut outputs,
-        );
-
-        assert!(first.get("aggregatedOutput").is_none());
-        assert!(second.get("aggregatedOutput").is_none());
-
-        let mut completed = json!({
-            "item": {
-                "type": "commandExecution",
-                "id": "cmd_1",
-                "command": "echo hello"
-            }
-        });
-        enrich_command_output("item/completed", &mut completed, &mut outputs);
-
-        assert_eq!(completed["item"]["aggregatedOutput"], json!("hello world"));
-        assert!(outputs.is_empty());
     }
 }

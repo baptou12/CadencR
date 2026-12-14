@@ -1,10 +1,11 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { memo, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { displayVersion, type MarketplaceListing } from "@/lib/marketplace-listings";
 import { cn } from "@/lib/utils";
 import { KINDS, type MarketplaceKind } from "./kinds";
 import { PluginArt } from "./PluginArt";
-import { describe, KindChips, PluginStateBadge } from "./PluginBits";
+import { describe, KindChips, PluginMark, PluginStateBadge } from "./PluginBits";
 
 /** A tile's frame: artwork, then name and badge, a meta line, a description and kind chips. */
 export function TileFrame({
@@ -16,6 +17,7 @@ export function TileFrame({
   description,
   chips,
   art,
+  mark,
 }: {
   kind: MarketplaceKind;
   id: string;
@@ -25,6 +27,8 @@ export function TileFrame({
   description: string;
   chips: readonly MarketplaceKind[];
   art: ReactNode;
+  /** The listing's identity mark beside its name. */
+  mark?: ReactNode;
 }): React.JSX.Element {
   return (
     <Link
@@ -38,6 +42,7 @@ export function TileFrame({
       <div className="mp-tile-art">{art}</div>
       <div className="flex flex-1 flex-col gap-1.5 p-3">
         <div className="flex items-start gap-2">
+          {mark}
           <h3 className="min-w-0 flex-1 truncate text-[13.5px] font-semibold leading-5">{name}</h3>
           {badge}
         </div>
@@ -59,6 +64,7 @@ export const MarketplaceTile = memo(function MarketplaceTile({
 }: {
   listing: MarketplaceListing;
 }): React.JSX.Element {
+  const { t } = useUiTranslation();
   const version = displayVersion(listing);
   return (
     <TileFrame
@@ -73,9 +79,10 @@ export const MarketplaceTile = memo(function MarketplaceTile({
           {version && <span className="font-mono text-[10.5px]">v{version}</span>}
         </>
       }
-      description={describe(listing)}
+      description={describe(listing, t)}
       chips={listing.contributes}
       art={<PluginArt listing={listing} variant="tile" />}
+      mark={<PluginMark listing={listing} size={20} />}
     />
   );
 });

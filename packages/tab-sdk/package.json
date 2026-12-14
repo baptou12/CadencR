@@ -1,6 +1,6 @@
 {
   "name": "@cadencr/tab-sdk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "SDK for Cadencr custom tabs: connect to the host, read context and theme, call the plugin API, subscribe to streams.",
   "keywords": [
     "cadencr",
@@ -87,14 +87,15 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "happy-dom": "21.0.4",
-    "knip": "^6.41.0",
-    "orval": "8.41.0",
-    "oxfmt": "^0.72.0",
-    "oxlint": "^1.87.0",
-    "react": "^19.3.0",
-    "react-dom": "^19.3.0",
+    "knip": "^6.47.0",
+    "orval": "8.48.0",
+    "oxfmt": "^0.79.0",
+    "oxlint": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.7.0",
-    "vitest": "4.1.12"
+    "vite": "8.3.8",
+    "vitest": "5.1.1"
   },
   "peerDependencies": {
     "react": "^19.0.0",

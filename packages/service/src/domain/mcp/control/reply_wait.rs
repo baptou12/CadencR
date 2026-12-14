@@ -1,9 +1,15 @@
 use serde::Deserialize;
 
+use super::merge_follow::{take_over, TurnEnd};
 use super::reply_wait_delivery::claim_and_deliver;
 use crate::app_state::AppState;
-use crate::domain::mcp::message_queries::latest_assistant_text_after;
 use crate::error::AppError;
+
+mod archived;
+mod turn;
+pub(crate) use archived::cancel_archived;
+pub(super) use archived::settle_archived;
+pub(crate) use turn::{TurnReplies, Waiting};
 
 #[derive(Debug, Deserialize, sqlx::FromRow)]
 pub(super) struct ReplyWait {
@@ -17,6 +23,7 @@ pub(super) struct ReplyWait {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplyOutcome {
     Completed,
+    Waiting,
     Failed,
 }
 
@@ -24,13 +31,14 @@ impl ReplyOutcome {
     pub(super) fn envelope_status(self) -> &'static str {
         match self {
             Self::Completed => "completed",
+            Self::Waiting => "waiting",
             Self::Failed => "failed",
         }
     }
 
     pub(super) fn wait_status(self) -> &'static str {
         match self {
-            Self::Completed => "delivered",
+            Self::Completed | Self::Waiting => "delivered",
             Self::Failed => "failed",
         }
     }
@@ -64,9 +72,13 @@ pub(crate) async fn arm(
     let result = sqlx::query(
         "UPDATE agent_session_reply_waits
          SET status = 'armed', armed_at = datetime('now'), delivered_at = NULL, error = NULL,
-             delivery_claim_token = NULL, delivery_started_at = NULL
+             delivery_claim_token = NULL, delivery_started_at = NULL,
+             delivery_message_uuid = CASE WHEN delivered_at IS NULL THEN delivery_message_uuid END
          WHERE responder_session_id = ? AND request_message_id = ?
-           AND status IN ('pending', 'armed', 'failed')",
+           AND status IN ('pending', 'armed', 'failed') AND delivery_claim_token IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM agent_sessions s JOIN features f ON f.id = s.feature_id
+               WHERE s.id IN (requester_session_id, responder_session_id) AND f.status = 'archived')",
     )
     .bind(responder_session_id)
     .bind(request_message_id)
@@ -80,26 +92,35 @@ pub(crate) async fn arm(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn deliver_completed(
     state: &AppState,
     responder_session_id: i64,
 ) -> Result<(), AppError> {
-    let waits = load_armed_waits(&state.write_pool, responder_session_id).await?;
-    for wait in waits {
-        let text = latest_assistant_text_after(
-            &state.read_pool,
-            responder_session_id,
-            wait.request_message_id.unwrap_or(0),
-        )
-        .await?;
-        let (outcome, body) = match text {
-            Some(text) => (ReplyOutcome::Completed, text),
-            None => (
-                ReplyOutcome::Failed,
-                "The responder completed without a final assistant text response.".to_string(),
-            ),
-        };
-        claim_and_deliver(state, &wait, outcome, &body).await?;
+    TurnReplies::capture(&state.write_pool, responder_session_id)
+        .await?
+        .complete(state, 0)
+        .await
+}
+
+/// A refused steer did not end the work that was already running.
+pub(super) async fn dispatch_failed(
+    state: &AppState,
+    responder: i64,
+    request: i64,
+    reason: &str,
+) -> Result<(), AppError> {
+    let wait = sqlx::query_as(
+        "SELECT id, requester_session_id, responder_session_id, request_message_id, kind
+         FROM agent_session_reply_waits
+         WHERE responder_session_id = ? AND request_message_id = ? AND status = 'armed'",
+    )
+    .bind(responder)
+    .bind(request)
+    .fetch_optional(&state.write_pool)
+    .await?;
+    if let Some(wait) = wait {
+        claim_and_deliver(state, &wait, ReplyOutcome::Failed, reason).await?;
     }
     Ok(())
 }
@@ -109,13 +130,14 @@ pub(crate) async fn deliver_failed(
     responder_session_id: i64,
     reason: &str,
 ) -> Result<(), AppError> {
-    let waits = load_armed_waits(&state.write_pool, responder_session_id).await?;
-    for wait in waits {
-        claim_and_deliver(state, &wait, ReplyOutcome::Failed, reason).await?;
-    }
-    Ok(())
+    TurnReplies::capture(&state.write_pool, responder_session_id)
+        .await?
+        .failed(state, reason)
+        .await
 }
 
+/// An MCP steer is armed before dispatch. A concurrent old result must
+/// leave it alone until there is a receipt or actual assistant activity.
 async fn load_armed_waits(
     pool: &sqlx::SqlitePool,
     responder_session_id: i64,
@@ -124,20 +146,60 @@ async fn load_armed_waits(
         "SELECT id, requester_session_id, responder_session_id, request_message_id, kind
          FROM agent_session_reply_waits
          WHERE responder_session_id = ? AND status = 'armed'
-           AND delivery_claim_token IS NULL ORDER BY id",
+           AND delivery_claim_token IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM agent_messages request
+               JOIN agent_message_dispatches d ON d.message_id = request.id
+               WHERE request.id = request_message_id AND d.status = 'dispatching'
+                 AND request.delivery_state = 'pending_agent'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM agent_messages answer
+                     WHERE answer.session_id = request.session_id AND answer.id > request.id
+                       AND answer.role = 'assistant' AND answer.parent_tool_use_id IS NULL))
+         ORDER BY id",
     )
     .bind(responder_session_id)
     .fetch_all(pool)
     .await;
     match result {
         Ok(waits) => Ok(waits),
-        Err(error) if missing_reply_wait_table(&error) => Ok(Vec::new()),
+        Err(error) if missing_table(&error, "agent_session_reply_waits") => Ok(Vec::new()),
         Err(error) => Err(error.into()),
     }
 }
 
-fn missing_reply_wait_table(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::Database(error) if error.message().contains("no such table: agent_session_reply_waits"))
+/// The waits delivered one by one: a merge follow's lead gets its reply in
+/// the grouped report instead.
+fn unreported(waits: Vec<ReplyWait>, reported_to: Option<i64>) -> impl Iterator<Item = ReplyWait> {
+    waits
+        .into_iter()
+        .filter(move |wait| Some(wait.requester_session_id) != reported_to)
+}
+
+/// Marks `requester`'s armed waits on `responder` delivered: a merge follow
+/// report carries that reply.
+pub(super) async fn consume_armed(
+    conn: &mut sqlx::SqliteConnection,
+    responder_session_id: i64,
+    requester_session_id: i64,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE agent_session_reply_waits
+         SET status = 'delivered', delivered_at = datetime('now')
+         WHERE responder_session_id = ? AND requester_session_id = ?
+           AND status = 'armed' AND delivery_claim_token IS NULL",
+    )
+    .bind(responder_session_id)
+    .bind(requester_session_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Partial test schemas lack the tables of features they do not exercise.
+pub(super) fn missing_table(error: &sqlx::Error, table: &str) -> bool {
+    matches!(error, sqlx::Error::Database(error)
+        if error.message().contains(&format!("no such table: {table}")))
 }
 
 #[cfg(test)]
@@ -282,7 +344,7 @@ mod tests {
         .unwrap();
         assert_eq!(delivery_state, "delivery_failed");
         let queued: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM agent_session_message_queue WHERE target_session_id = 777",
+            "SELECT COUNT(*) FROM agent_session_prompt_queue WHERE session_id = 777",
         )
         .fetch_one(&pool)
         .await
@@ -290,7 +352,7 @@ mod tests {
         assert_eq!(queued, 0, "automatic replies must steer instead of queue");
     }
 
-    async fn test_state() -> (sqlx::SqlitePool, AppState) {
+    pub(super) async fn test_state() -> (sqlx::SqlitePool, AppState) {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         run_migrations(&MigrationContext {
             pool: &pool,

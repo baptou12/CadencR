@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useCallback, useMemo } from "react";
 import {
   useDeleteSessionQueuedPrompt,
@@ -16,8 +17,8 @@ export interface PromptQueueApi {
   /** False when the conversation has no DB session yet (nothing to queue on). */
   available: boolean;
   items: QueuedPrompt[];
-  /** Resolves on success; rejects (after a toast) so the send runner keeps the text. */
-  enqueue: (content: string) => Promise<void>;
+  /** The composer owns the intent and handles an unconfirmed response. */
+  enqueue: (content: string, messageUuid: string) => Promise<QueuedPrompt>;
   /** The rest resolve to whether the server accepted the change (a refusal is toasted). */
   update: (id: number, content: string) => Promise<boolean>;
   remove: (id: number) => Promise<boolean>;
@@ -27,8 +28,9 @@ export interface PromptQueueApi {
 }
 
 /**
- * A session's prompts queued for after the current turn. The list is the
- * server's: every change is confirmed by the backend (and re-broadcast as
+ * A session's prompts queued for after the current turn: the user's own, then
+ * those other conversations' agents queued for it. The list is the server's:
+ * every change is confirmed by the backend (and re-broadcast as
  * `prompt_queue_changed`) before it shows, never applied optimistically.
  */
 export function usePromptQueue(sessionId: number | undefined): PromptQueueApi {
@@ -61,31 +63,41 @@ export function usePromptQueue(sessionId: number | undefined): PromptQueueApi {
   );
 
   const enqueue = useCallback(
-    async (content: string) => {
-      const queued = await run(
-        () => enqueueAsync({ sessionId: id, data: { content } }),
-        "Couldn't queue the message",
-      );
-      if (!queued) throw new Error("The message was not queued");
-    },
-    [enqueueAsync, id, run],
+    (content: string, messageUuid: string) =>
+      enqueueAsync({ sessionId: id, data: { content, message_uuid: messageUuid } }),
+    [enqueueAsync, id],
   );
   const update = useCallback(
     (promptId: number, content: string) =>
       run(
         () => updateAsync({ sessionId: id, id: promptId, data: { content } }),
-        "Couldn't update the queued message",
+        translateUi(
+          "conversation.composer.usePromptQueue.updateFailed",
+          "Couldn't update the queued message",
+        ),
       ),
     [id, run, updateAsync],
   );
   const remove = useCallback(
     (promptId: number) =>
-      run(() => deleteAsync({ sessionId: id, id: promptId }), "Couldn't remove the queued message"),
+      run(
+        () => deleteAsync({ sessionId: id, id: promptId }),
+        translateUi(
+          "conversation.composer.usePromptQueue.removeFailed",
+          "Couldn't remove the queued message",
+        ),
+      ),
     [deleteAsync, id, run],
   );
   const sendNow = useCallback(
     (promptId: number) =>
-      run(() => sendNowAsync({ sessionId: id, id: promptId }), "Couldn't send the queued message"),
+      run(
+        () => sendNowAsync({ sessionId: id, id: promptId }),
+        translateUi(
+          "conversation.composer.usePromptQueue.sendFailed",
+          "Couldn't send the queued message",
+        ),
+      ),
     [id, run, sendNowAsync],
   );
 

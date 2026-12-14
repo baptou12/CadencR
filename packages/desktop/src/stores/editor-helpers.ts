@@ -1,8 +1,9 @@
-import type {
-  EditorFeatureState,
-  EditorPaneState,
-  EditorSplitNode,
-  EditorTab,
+import {
+  isUntitledPath,
+  type EditorFeatureState,
+  type EditorPaneState,
+  type EditorSplitNode,
+  type EditorTab,
 } from "./editor-store-types";
 
 // ---------------------------------------------------------------------------
@@ -24,6 +25,26 @@ export const defaultFeatureState: EditorFeatureState = {
   activePaneId: DEFAULT_PANE_ID,
   sidebarVisible: true,
 };
+
+export function needsProtection(tab: EditorTab): boolean {
+  return tab.isDirty || Boolean(tab.pendingWrites) || isUntitledPath(tab.filePath);
+}
+
+export function appendTab(pane: EditorPaneState, tab: EditorTab, limit: number): EditorPaneState {
+  // A soft limit: never evict a draft or the tab we are about to activate.
+  const tabs = [...pane.tabs];
+  if (limit > 0 && tabs.length >= limit) {
+    const index = tabs.findIndex((candidate) => !needsProtection(candidate));
+    if (index >= 0) tabs.splice(index, 1);
+  }
+  tabs.push(tab);
+  return { tabs: disambiguateTabNames(tabs), activeFilePath: tab.filePath };
+}
+
+export function hasUnsavedEditorWork(feature: EditorFeatureState | undefined): boolean {
+  if (feature === undefined) return false;
+  return Object.values(feature.panes).some((pane) => pane.tabs.some(needsProtection));
+}
 
 export function getFileName(filePath: string): string {
   return filePath.split("/").at(-1) ?? filePath;

@@ -101,7 +101,7 @@ export const UnifiedAgentCard = memo(function UnifiedAgentCard({
       className={baseClass}
     >
       <AgentCardAttentionMark featureId={entry.feature.id} />
-      <ResolvedModelProvider featureId={entry.feature.id}>
+      <ResolvedModelProvider featureId={entry.feature.id} cwd={entry.project.path}>
         <WebSocketSessionFeatureBlock
           sessionId={wsSessionIdFromFeature(entry.feature.id)}
           cwd={entry.project.path}
@@ -239,8 +239,6 @@ function buildUnifiedSessionPatch(
   const patch: Partial<SessionEntry> = {
     contextUsage: buildContextUsage(entry),
     hasFileChanges: entry.session.hasFileChanges,
-    hasMore: entry.session.hasMore,
-    oldestMessageId: entry.session.oldestMessageId,
     featureId: entry.feature.id,
     sessionDbId: entry.session.sessionDbId,
     ...(permissionMode ? { permissionMode } : {}),

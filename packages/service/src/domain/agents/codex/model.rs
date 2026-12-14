@@ -24,16 +24,18 @@ pub fn access_mode_wire(mode: &RuntimeAccessMode) -> &'static str {
     }
 }
 
-pub async fn configured_access_mode(read_pool: &sqlx::SqlitePool) -> String {
-    settings::resolve_setting(
+pub async fn configured_access_mode(
+    read_pool: &sqlx::SqlitePool,
+) -> Result<String, crate::error::AppError> {
+    Ok(settings::resolve_setting(
         read_pool,
         ACCESS_MODE_SETTING_KEY,
         None,
         None,
         Some(DEFAULT_ACCESS_MODE_WIRE),
     )
-    .await
-    .unwrap_or_else(|| DEFAULT_ACCESS_MODE_WIRE.to_string())
+    .await?
+    .unwrap_or_else(|| DEFAULT_ACCESS_MODE_WIRE.to_string()))
 }
 
 pub fn canonical_access_mode_wire(raw_mode: &str) -> Option<String> {
@@ -47,9 +49,9 @@ pub fn approval_policy(
     match (mode, access_mode) {
         (_, Some(RuntimeAccessMode::FullAccess))
         | (Some(RuntimePermissionMode::BypassPermissions), _)
-        | (Some(RuntimePermissionMode::DontAsk), _) => {
-            serde_json::Value::String("never".to_string())
-        }
+        | (Some(RuntimePermissionMode::DontAsk), _)
+        // Read-only Q&A: nothing to approve, and no one to ask.
+        | (Some(RuntimePermissionMode::Ask), _) => serde_json::Value::String("never".to_string()),
         _ => serde_json::Value::String("on-request".to_string()),
     }
 }
@@ -76,6 +78,7 @@ pub fn sandbox_mode(
         | (Some(RuntimePermissionMode::DontAsk), _) => {
             serde_json::Value::String("danger-full-access".to_string())
         }
+        (Some(RuntimePermissionMode::Ask), _) => serde_json::Value::String("read-only".to_string()),
         _ => serde_json::Value::String("workspace-write".to_string()),
     }
 }
@@ -89,6 +92,9 @@ pub fn sandbox_policy(
         (_, Some(RuntimeAccessMode::FullAccess))
         | (Some(RuntimePermissionMode::BypassPermissions), _) => {
             serde_json::json!({ "type": "dangerFullAccess" })
+        }
+        (Some(RuntimePermissionMode::Ask), _) => {
+            serde_json::json!({ "type": "readOnly", "networkAccess": false })
         }
         _ => serde_json::json!({
             "type": "workspaceWrite",
@@ -129,6 +135,25 @@ mod tests {
         workspace_writable_roots_with_ssh_parent, CodexAccessMode, RuntimePermissionMode,
     };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn ask_mode_is_read_only_and_never_asks() {
+        let ask = Some(&RuntimePermissionMode::Ask);
+        assert_eq!(approval_policy(ask, None), serde_json::json!("never"));
+        assert_eq!(
+            super::sandbox_mode(ask, None),
+            serde_json::json!("read-only")
+        );
+        assert_eq!(
+            sandbox_policy(ask, None, Path::new("/tmp")),
+            serde_json::json!({ "type": "readOnly", "networkAccess": false })
+        );
+        // Full access stays an explicit choice even then.
+        assert_eq!(
+            super::sandbox_mode(ask, Some(&CodexAccessMode::FullAccess)),
+            serde_json::json!("danger-full-access")
+        );
+    }
 
     #[test]
     fn approval_policy_uses_interactive_on_request_for_codex_escalations() {

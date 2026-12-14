@@ -1,8 +1,12 @@
+import { translateUi, useUiTranslation } from "@/lib/i18n/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import type { Text } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
-import { apiErrorMessage, toastError } from "@/lib/api-errors";
+import { toastError } from "@/lib/api-errors";
 import { useEditorStore } from "@/stores/editor-store";
-import { useEditorWrite } from "./useEditorWrite";
+import { EditorOperationError, editorErrorMessage, editorSyncFailed } from "./editor-error-message";
+import { unsavedChangesError } from "./editorSaveRegistry";
+import { useEditorWrite, useSaveQueue } from "./useEditorWrite";
 import { useFreshFileContentSync } from "./useFreshFileContentSync";
 
 interface UseEditorSaveArgs {
@@ -12,6 +16,7 @@ interface UseEditorSaveArgs {
   filePath: string;
   /** Loaded file content, forwarded to the fresh-content sync hook. */
   content: string | undefined;
+  revision?: string;
   viewRef: RefObject<EditorView | null>;
   /**
    * Optional pre-save step (format-on-save). Runs and is awaited BEFORE the
@@ -23,6 +28,7 @@ interface UseEditorSaveArgs {
 }
 
 interface UseEditorSaveResult {
+  draft: Text | undefined;
   /** Save the current buffer; surfaces errors via toast. */
   save: () => Promise<void>;
   /** Rejects failures and concurrent edits so close/leave guards cannot discard them. */
@@ -45,28 +51,19 @@ interface UseEditorSaveResult {
  * the dirty flag, and the transient "Auto-saved" indicator. Extracted from
  * `CodeMirrorEditor` to keep that component under the file-size cap.
  */
-export function useEditorSave({
-  projectId,
-  featureId,
-  paneId,
-  filePath,
-  content,
-  viewRef,
-  beforeWrite,
-}: UseEditorSaveArgs): UseEditorSaveResult {
+export function useEditorSave(args: UseEditorSaveArgs): UseEditorSaveResult {
+  const { projectId, featureId, paneId, filePath, content, revision, viewRef, beforeWrite } = args;
+  const { buffer, enqueue } = useSaveQueue(featureId, paneId, filePath);
   const setDirty = useEditorStore((s) => s.setDirty);
-  const [autoSavedVisible, setAutoSavedVisible] = useState(false);
-  const [pendingSaveCount, setPendingSaveCount] = useState(0);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const autoSavedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   const onDirtyChange = useCallback(
-    (dirty: boolean) => {
-      setDirty(featureId, paneId, filePath, dirty);
-    },
+    (dirty: boolean) => setDirty(featureId, paneId, filePath, dirty),
     [featureId, paneId, filePath, setDirty],
   );
-  const sync = useFreshFileContentSync({ content, viewRef, onDirtyChange });
+  const sync = useFreshFileContentSync({ buffer, content, revision, viewRef, onDirtyChange });
+  const [autoSavedVisible, setAutoSavedVisible] = useState(false);
+  const [pendingSaveCount, setPendingSaveCount] = useState(0);
+  const autoSavedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const { write, reload } = useEditorWrite({
     projectId,
     featureId,
@@ -74,31 +71,28 @@ export function useEditorSave({
     viewRef,
     beforeWrite,
     sync,
+    enqueue,
   });
 
-  const run = useCallback(async (operation: () => Promise<unknown>, propagate = false) => {
-    setPendingSaveCount((count) => count + 1);
-    setErrorMessage(null);
-    try {
-      await operation();
-    } catch (err) {
-      setErrorMessage(apiErrorMessage(err, "Failed to synchronize file"));
-      toastError(err, "Failed to synchronize file");
-      if (propagate) throw err;
-    } finally {
-      setPendingSaveCount((count) => Math.max(0, count - 1));
-    }
-  }, []);
+  const { clear, report, errorMessage } = useEditorSyncError();
+  const run = useCallback(
+    async (operation: () => Promise<unknown>, propagate = false) => {
+      setPendingSaveCount((count) => count + 1);
+      clear();
+      try {
+        await operation();
+      } catch (err) {
+        report(err, propagate);
+        if (propagate) throw err;
+      } finally {
+        setPendingSaveCount((count) => Math.max(0, count - 1));
+      }
+    },
+    [clear, report],
+  );
   const save = useCallback(() => run(() => write(false)), [run, write]);
   const saveForClose = useCallback(
-    () =>
-      run(async () => {
-        await write(false);
-        if (sync.dirtyRef.current)
-          throw new Error(
-            "The buffer still has unsaved changes. Please save again before closing.",
-          );
-      }, true),
+    () => run(() => writeAndCheckDirty(write, sync.dirtyRef), true),
     [run, write, sync.dirtyRef],
   );
   const overwriteDisk = useCallback(() => run(() => write(false, true)), [run, write]);
@@ -123,10 +117,11 @@ export function useEditorSave({
 
   return useMemo(
     () => ({
+      draft: buffer?.doc,
       save,
       saveQuiet,
       saveForClose,
-      autoSavedVisible,
+      autoSavedVisible: autoSavedVisible && !sync.diskChanged && !errorMessage,
       isSaving: pendingSaveCount > 0,
       errorMessage,
       diskChanged: sync.diskChanged,
@@ -135,6 +130,7 @@ export function useEditorSave({
       overwriteDisk,
     }),
     [
+      buffer,
       autoSavedVisible,
       errorMessage,
       pendingSaveCount,
@@ -147,4 +143,31 @@ export function useEditorSave({
       overwriteDisk,
     ],
   );
+}
+
+async function writeAndCheckDirty(
+  write: ReturnType<typeof useEditorWrite>["write"],
+  dirtyRef: RefObject<boolean>,
+) {
+  if ((await write(false)) === null || dirtyRef.current) {
+    throw unsavedChangesError();
+  }
+}
+
+function useEditorSyncError() {
+  const { t } = useUiTranslation();
+  const [failure, setFailure] = useState<{ reason: unknown } | null>(null);
+  const clear = useCallback(() => setFailure(null), []);
+  const report = useCallback((reason: unknown, handledByCaller: boolean) => {
+    setFailure({ reason });
+    // Close, leave and LSP callers already show the propagated error.
+    if (handledByCaller) return;
+    const fallback =
+      reason instanceof EditorOperationError
+        ? reason.localize(translateUi)
+        : editorSyncFailed(translateUi);
+    toastError(reason instanceof EditorOperationError ? null : reason, fallback);
+  }, []);
+  const errorMessage = failure ? editorErrorMessage(failure.reason, editorSyncFailed(t), t) : null;
+  return { clear, report, errorMessage };
 }

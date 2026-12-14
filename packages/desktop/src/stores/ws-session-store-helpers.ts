@@ -1,10 +1,14 @@
+import { CLIENT_TRANSCRIPT_ERRORS } from "@/lib/client-transcript-errors";
 import type { SessionEntry } from "./ws-session-types";
+import type { PromptSource } from "@/api/generated";
 import type { PromptDispatchOptions, WsEnvelope } from "@/lib/ws-envelope";
 import { createAccessModeSet, createModeSet, createPromptSend } from "@/lib/ws-envelope";
 import type { QueuedPrompt } from "./ws-session-types";
 import { blocksPatchWithDerived } from "./ws-block-mutations";
 import type { AgentBlockData } from "@/types/agent-block";
-import { canReplayPermissionMode } from "@/lib/provider-modes";
+import { parsePermissionMode, type PermissionMode } from "@/types/permission-mode";
+import { canReplayPermissionMode, providerAcceptsMode } from "@/lib/provider-modes";
+import { workspaceProvider } from "@/lib/workspace-provider";
 import { providerAccessModeConfig } from "@/lib/provider-access-modes";
 export { buildSlashCommandsKey } from "@/lib/slash-command-key";
 
@@ -42,6 +46,22 @@ export function appendErrorBlockPatch(
   return blocksPatchWithDerived(session.streamingState, [...session.blocks, errorBlock]);
 }
 
+export function appendClientTranscriptErrorPatch(
+  session: SessionEntry,
+  code: keyof typeof CLIENT_TRANSCRIPT_ERRORS,
+): Pick<SessionEntry, "blocks" | "rootBlocks" | "toolResultMap"> {
+  return appendErrorBlockPatch(session, CLIENT_TRANSCRIPT_ERRORS[code].message, { code });
+}
+
+/**
+ * A widget's answer waits for the agent's receipt whenever the provider
+ * gives one, between turns too: one that never reached the agent unlocks its
+ * widget instead of reading as sent.
+ */
+export function alwaysTracksReceipt(source: PromptSource | undefined): boolean {
+  return source === "ui_submission";
+}
+
 export function buildQueuedPromptPatch(
   session: SessionEntry,
   text: string,
@@ -55,39 +75,70 @@ export function buildQueuedPromptPatch(
     queuedPrompt.attachments = options.attachments;
   if (options.branchSetup) queuedPrompt.branchSetup = options.branchSetup;
   if (options.claudeProfile) queuedPrompt.claudeProfile = options.claudeProfile;
+  if (options.source) queuedPrompt.source = options.source;
   return {
     queuedPrompts: [...session.queuedPrompts, queuedPrompt],
   };
+}
+
+/**
+ * The initialization reply owns the current mode. Keep an explicit chip
+ * choice only while the replay still has to send it to the confirmed provider.
+ */
+export function initializedPermissionMode(
+  session: SessionEntry,
+  provider: string | undefined,
+  reported: string | undefined,
+): PermissionMode | null {
+  const providerId = provider ?? session.currentSelection?.providerId;
+  const pending = session.pendingInitPermissionMode;
+  if (!reported) return null;
+  if (
+    providerId &&
+    pending &&
+    providerAcceptsMode(
+      providerId,
+      pending,
+      workspaceProvider(session.worktreePath ?? session.cwd, providerId)?.modes ?? [],
+    )
+  )
+    return pending;
+  return parsePermissionMode(reported);
 }
 
 export function buildQueuedInitEnvelopes(session: SessionEntry): WsEnvelope[] {
   if (!session.serverSessionId) return [];
 
   const envelopes: WsEnvelope[] = [];
-  // `session.init` already carries the FE-selected mode, so this `mode.set`
-  // is only needed for the narrow window where the user toggled the chip
-  // *after* `session.init` left the wire but *before* `session.initialized`
-  // came back (during which `setPermissionMode` writes locally because
-  // there is no `serverSessionId` yet). Sending the current local mode for
-  // every value — not just `"plan"` — closes that race for `acceptEdits`,
-  // `default`, `bypassPermissions`, and `auto` too. Idempotent on the
-  // backend: `handle_mode_set`'s Pending branch just overwrites
-  // `options.permission_mode` on the still-pending `SdkHandle`, and this
-  // envelope is emitted before any queued `prompt.send` so the spawn picks
-  // up the corrected mode.
-  // Providers without a built-in mode table hold exactly the modes their
-  // catalog declares (possibly none), so the built-in frontend fallback is
-  // never replayed to them. An empty provider is kept for older `session.initialized` payloads, where
-  // preserving the existing replay behavior is safer than dropping a
-  // legitimate selection.
+  // Replay an explicit choice the init reply has not acknowledged before any
+  // queued `prompt.send` so the spawn picks it up. The current mode is never
+  // replayed: on a reconnect it is the confirmed value from before the
+  // outage, and a setting changed meanwhile waits in the outbound queue —
+  // replaying the old mode after it would silently undo the user's choice.
+  // A choice the provider can't run was replaced by the backend's report in
+  // `handleInitialized`; it is dropped. Providers without a built-in mode
+  // table get only the modes their catalog declares.
   const providerId = session.currentSelection?.providerId;
-  if (!providerId || canReplayPermissionMode(providerId, session.permissionMode)) {
-    envelopes.push(createModeSet(session.serverSessionId, session.permissionMode));
+  const provider = providerId
+    ? workspaceProvider(session.worktreePath ?? session.cwd, providerId)
+    : undefined;
+  const pendingMode = session.pendingInitPermissionMode;
+  if (
+    pendingMode !== null &&
+    pendingMode === session.permissionMode &&
+    (!providerId || canReplayPermissionMode(providerId, pendingMode, provider?.modes ?? []))
+  ) {
+    envelopes.push(createModeSet(session.serverSessionId, pendingMode));
   }
   // Initialization reports the persisted mode, which can predate a chip change.
-  // Replay the explicit pre-init choice before the first prompt starts Codex.
-  if (session.pendingInitAccessMode && (!providerId || providerAccessModeConfig(providerId))) {
-    envelopes.push(createAccessModeSet(session.serverSessionId, session.pendingInitAccessMode));
+  const pendingAccess = session.pendingInitAccessMode;
+  if (
+    pendingAccess &&
+    (!providerId ||
+      providerAccessModeConfig(providerId, null) ||
+      provider?.access_modes?.some(({ id }) => id === pendingAccess))
+  ) {
+    envelopes.push(createAccessModeSet(session.serverSessionId, pendingAccess));
   }
   for (const prompt of session.queuedPrompts) {
     envelopes.push(
@@ -96,6 +147,8 @@ export function buildQueuedInitEnvelopes(session: SessionEntry): WsEnvelope[] {
         branchSetup: prompt.branchSetup,
         claudeProfile: prompt.claudeProfile,
         messageUuid: prompt.messageUuid,
+        source: prompt.source,
+        trackPromptReceipt: session.supportsPromptReceipts && alwaysTracksReceipt(prompt.source),
       }),
     );
   }

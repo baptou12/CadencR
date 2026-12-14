@@ -1,3 +1,4 @@
+import { translateUi, uiI18n } from "@/lib/i18n/ui";
 import type { ThemeChrome as ApiThemeChrome, ThemeDocument, UserTheme } from "@/api/generated";
 import { PLAIN_CHROME, type ThemeChrome } from "./chrome";
 import { CADENCR_THEME_LOGOS } from "./logos";
@@ -70,9 +71,8 @@ export function toThemeDefinition(
  * Fill in a chrome block the file left partly unsaid.
  *
  * Every field is optional over the wire — the backend defaults them so a theme
- * written before chrome existed still loads — while the renderer wants a total
- * value it can read without a chain of `?.`. An older theme therefore lands on
- * exactly the plain chrome it had before.
+ * written before chrome existed still loads. The renderer normalizes layer
+ * defaults and keeps motion optional so older themes use local drift.
  */
 function toThemeChrome(chrome: ApiThemeChrome | undefined): ThemeChrome {
   if (!chrome) return PLAIN_CHROME;
@@ -86,6 +86,9 @@ function toThemeChrome(chrome: ApiThemeChrome | undefined): ThemeChrome {
       image: texture?.image ?? null,
       grain: texture?.grain ?? null,
       veil: texture?.veil ?? false,
+      motion: texture?.motion ?? undefined,
+      drift: texture?.drift ?? null,
+      intensity: texture?.intensity ?? 1.0,
     },
   };
 }
@@ -143,10 +146,20 @@ export function readThemeCssVars(themeId: string, cssVars?: ThemeCssVars): Theme
     const fromTheme = readTokensWithThemeApplied(root, themeId);
     const missing = THEME_TOKEN_KEYS.filter((key) => fromTheme[key] === "");
     if (missing.length > 0) {
-      const shown = missing.slice(0, 3).join(", ");
-      const rest = missing.length > 3 ? ` and ${missing.length - 3} more` : "";
+      const tokens = missing.slice(0, 3).join(", ");
+      const count = missing.length - 3;
       throw new Error(
-        `Theme "${themeId}" has no value for ${shown}${rest} — its stylesheet may not have loaded.`,
+        count > 0
+          ? translateUi(
+              "appearance.library.missingTokensAndMore",
+              'Theme "{{themeId}}" has no value for {{tokens}} and {{count, number}} more — its stylesheet may not have loaded.',
+              { themeId, tokens, count, formatParams: { count: { locale: uiI18n.language } } },
+            )
+          : translateUi(
+              "appearance.library.missingTokens",
+              'Theme "{{themeId}}" has no value for {{tokens}} — its stylesheet may not have loaded.',
+              { themeId, tokens },
+            ),
       );
     }
     return fromTheme;

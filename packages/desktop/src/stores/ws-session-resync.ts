@@ -1,116 +1,192 @@
+import { HistoryReadError } from "@/lib/history-read-error";
 /**
  * Stream-loss recovery. Separate persistence recovery replaces captured unsaved
  * copies only after confirmed repair and a complete, unchanged, idle snapshot.
- *   1. Orphan-delta synthesis  — live, in-turn, zero-network.
- *      `ws-message-processing-stream.ts` `processContentBlockDelta`. When a
- *      `content_block_delta` arrives for an index whose `content_block_start`
- *      was never applied (lost start envelope, or a start for a block type we
- *      couldn't render), it synthesises the block from the first surviving
- *      delta so this and every later chunk render. Repairs one in-flight block
- *      instantly with no DB round-trip.
- *   2. Seq-gap detection       — mid-turn trigger. `trackStreamSeq` (below).
- *      Every `session.message` carries a per-stream monotonic `seq`; a skip
- *      means a whole envelope was dropped in transit. It reacts two ways:
- *      fires layer 3 *immediately* (surface any wholly-missed message now, not
- *      hours later on a long/background turn) and arms layer 4 for the turn end.
- *   3. Canonical resync        — reconnect / manual / gap. `resyncMessagesOnReconnect`.
- *      Pulls every persisted row after the last server-confirmed cursor and
- *      appends the ones we lack, upserted by message UUID / DB id. Triggered by
- *      socket reconnect (onOpen, e.g. a mobile client waking), the manual
- *      "Sync from CLI" action, or a layer-2 gap. Append-ONLY: it cannot fix a
- *      block we already hold whose deltas were truncated, because that block
- *      is already present — that is layer 4's job.
- *   4. Post-turn tail repair    — turn-end. `repairPersistedBlocksAfterTurn` +
- *      `repairBlockTree`. Runs at `turn_complete` when layer 2 saw a gap
- *      (`tailRepairNeeded`). With no more deltas racing in, the DB transcript is
- *      authoritative: overwrite any held block the DB has strictly more of, and
- *      graft server children that never arrived. Overwrites AND appends.
- *
- * Why layers 2+4 are not merged into one path (they look like they should be):
- * they cover complementary halves of a gap. Layer 3 (which layer 2 invokes)
- * only *appends* wholly-missed messages, and must do so immediately — the
- * guarantee that matters when a background agent streams for hours. Layer 4
- * only *overwrites/grafts* already-held blocks, and can only run once deltas
- * stop, because an in-place rewrite mid-turn would race live appends. They are
- * the two halves of one repair, split by *when each half is safe to run*, not
- * two redundant safety nets — so both stay.
+ *   1. Orphan deltas synthesise an in-flight block; rebind restates unflushed text.
+ *   2. A per-stream sequence gap triggers an immediate canonical resync and arms
+ *      tailRepairNeeded.
+ *   3. Reconnect, manual and gap resyncs append missed persisted rows, deduped
+ *      by UUID / DB id. Live deltas can still race these reads.
+ *   4. At turn completion repairPersistedBlocksAfterTurn can safely replace
+ *      truncated content and graft missing children from the DB.
  *
  * Cursor note (layers 3/4): only a completed server snapshot/resync advances
  * `lastAppliedMessageId`. A later live DB id is not a safe cursor because an
  * earlier envelope may have been dropped. Resync intentionally overlaps live
  * blocks, then merges the batch by canonical UUID / DB id.
  */
+import type { WsConnection } from "@/lib/ws-connection";
+import {
+  isLiveSocket,
+  recoverConnectedHistory,
+  recoverDisconnectedHistory,
+  withoutReconnectNotices,
+} from "./ws-session-history-recovery";
 import { getFeatureAgentState } from "@/api/generated";
-import { serverBlocksToAgentBlocks } from "@/hooks/useFeatureAgentState";
-import { applyToolCallUpdates } from "@/hooks/useFeatureAgentState-merge";
+import { drainResyncPages, type DrainedResyncPages } from "./ws-history-pages";
+import {
+  serverBlocksToAgentBlocks,
+  applyToolCallUpdates,
+} from "@/hooks/useFeatureAgentState-merge";
 import type { AgentBlockData } from "@/types/agent-block";
 import { blocksPatchWithDerived, type StreamingState } from "./ws-message-processing";
-import { updateSession, WS_RECONNECTING_CODE, type ResyncTarget } from "./ws-session-types";
-import type { StoreAccessors } from "./ws-envelope-handler";
-import { blockMessageDbId, mergeCanonicalBlocks } from "./ws-user-message-reconciliation";
+import {
+  sameTranscript,
+  updateSession,
+  type ResyncTarget,
+  type SessionEntry,
+} from "./ws-session-types";
+import type { StoreAccessors } from "./ws-envelope-types";
+import { pendingPromptFetchCursor } from "./ws-pending-prompts";
+import { mergeCanonicalBlocks } from "./ws-user-message-reconciliation";
 import { isServiceStopMarker } from "@/lib/agent-message-origin";
 import { invalidateFeatureSubagents } from "@/hooks/useFeatureSubagents";
 import {
+  type PersistenceRepairPlan,
   capturePersistenceRepair,
   removeRepairedSyntheticTail,
 } from "./ws-persistence-repair-plan";
 
-const reconnectResyncs = new Map<string, Promise<void>>();
+// Streaming state survives socket changes, but is fresh on clear or release,
+// even when another viewer uses the same store key and database id.
+const reconnectResyncs = new WeakMap<
+  StreamingState,
+  { connection: WsConnection | null; dbId: number; pending: Promise<void> }
+>();
 
 /** One guarded cold repair; an active/racing turn retries at its next completion. */
 export async function resyncRecoveredPersistence(
   ctx: StoreAccessors,
   sessionId: string,
 ): Promise<void> {
-  await reconnectResyncs.get(sessionId);
+  const owner = ctx.get().sessions[sessionId];
+  if (!owner) return;
+  await reconnectResyncs.get(owner.streamingState)?.pending;
   const session = ctx.get().sessions[sessionId];
-  if (session && capturePersistenceRepair(session)) {
-    await performMessageResync(ctx, sessionId, undefined, true);
+  if (!sameTranscript(session, owner)) return;
+  const repair = capturePersistenceRepair(session);
+  if (repair) {
+    if (session.featureId) invalidateFeatureSubagents(session.featureId);
+    await performMessageResync(ctx, sessionId, undefined, repair);
   }
 }
 
+/**
+ * Without a target, a failed read never rejects: it is shown as the session's
+ * `historyLoadFailure` or left to the socket's reconnect (see
+ * `ws-session-history-recovery`). A targeted read rejects for its caller to report.
+ */
 export function resyncMessagesOnReconnect(
   ctx: StoreAccessors,
   sessionId: string,
   target?: ResyncTarget,
 ): Promise<void> {
-  if (target) return performMessageResync(ctx, sessionId, target);
-  const existing = reconnectResyncs.get(sessionId);
-  if (existing) return existing;
-  const pending = performMessageResync(ctx, sessionId).finally(() => {
-    if (reconnectResyncs.get(sessionId) === pending) reconnectResyncs.delete(sessionId);
+  if (target) {
+    invalidateFeatureSubagents(target.featureId);
+    return performMessageResync(ctx, sessionId, target);
+  }
+  const session = ctx.get().sessions[sessionId];
+  if (!session?.featureId || !session.sessionDbId) return Promise.resolve();
+  const { featureId, sessionDbId: dbId, streamingState } = session;
+  const existing = reconnectResyncs.get(streamingState);
+  const connection = ctx.transport.get(sessionId)?.conn ?? null;
+  if (existing?.connection === connection && existing.dbId === dbId) return existing.pending;
+  // A read started on a previous socket can predate this disconnect's missed rows.
+  // Finish it first so the new read uses the last confirmed cursor, even if the old read failed.
+  const read = async () => {
+    if ((ctx.transport.get(sessionId)?.conn ?? null) !== connection) return;
+    if (!sameTranscript(ctx.get().sessions[sessionId], session, dbId)) return;
+    invalidateFeatureSubagents(featureId);
+    const fetchHistory = () => performMessageResync(ctx, sessionId);
+    // Checked when the read runs: it may have waited for the previous socket's read.
+    if (connection?.isOpen()) {
+      await recoverConnectedHistory(ctx, sessionId, connection, fetchHistory);
+    } else {
+      await recoverDisconnectedHistory(ctx, sessionId, connection, fetchHistory);
+    }
+  };
+  const pending = (existing ? existing.pending.then(read, read) : read()).finally(() => {
+    if (reconnectResyncs.get(streamingState)?.pending === pending)
+      reconnectResyncs.delete(streamingState);
   });
-  reconnectResyncs.set(sessionId, pending);
+  reconnectResyncs.set(streamingState, { connection, dbId, pending });
   return pending;
+}
+
+/** Overlap pending prompts and unsaved content without moving the confirmed cursor back. */
+function planResync(
+  session: SessionEntry,
+  target: ResyncTarget | undefined,
+  persistenceRepair: PersistenceRepairPlan | null,
+) {
+  const featureId = target?.featureId ?? session.featureId;
+  const sessionDbId = target?.sessionDbId ?? session.sessionDbId;
+  if (!featureId || !sessionDbId) return null;
+  const cursor = target?.cursor ?? session.lastAppliedMessageId ?? 0;
+  const fetchCursor = target ? cursor : pendingPromptFetchCursor(session.blocks, cursor);
+  const revisionCursor = session.lastAppliedContentRevision ?? 0;
+  return {
+    initialDbId: session.sessionDbId,
+    cursor,
+    target,
+    persistenceRepair,
+    request: {
+      featureId,
+      sessionDbId,
+      fetchCursor: persistenceRepair
+        ? Math.min(fetchCursor, persistenceRepair.cursor)
+        : fetchCursor,
+      revisionCursor,
+      fullSnapshot: !persistenceRepair && !target && fetchCursor === 0,
+    },
+  };
 }
 
 async function performMessageResync(
   ctx: StoreAccessors,
   sessionId: string,
   target?: ResyncTarget,
-  repairPersistence = false,
+  persistenceRepair: PersistenceRepairPlan | null = null,
 ): Promise<void> {
   const session = ctx.get().sessions[sessionId];
   if (!session) return;
-  const featureId = target?.featureId ?? session.featureId;
-  const sessionDbId = target?.sessionDbId ?? session.sessionDbId;
-  if (!featureId || !sessionDbId) return;
-  // Sub-agent pushes sent while disconnected are gone too.
-  invalidateFeatureSubagents(featureId);
-  const cursor = target?.cursor ?? session.lastAppliedMessageId ?? 0;
-  const fetchCursor = target ? cursor : reconnectFetchCursor(session.blocks, cursor);
-  const revisionCursor = session.lastAppliedContentRevision ?? 0;
-  const persistenceRepair = repairPersistence ? capturePersistenceRepair(session) : null;
-  const pages = await drainResyncPages({
-    featureId,
-    sessionDbId,
-    fetchCursor: persistenceRepair ? Math.min(fetchCursor, persistenceRepair.cursor) : fetchCursor,
-    revisionCursor,
-    fullSnapshot: !persistenceRepair && !target && fetchCursor === 0,
-  });
-  if (!pages) return;
+  const plan = planResync(session, target, persistenceRepair);
+  if (!plan) return;
+  const { initialDbId, request } = plan;
+  const connection = !target && !persistenceRepair ? ctx.transport.get(sessionId)?.conn : null;
+  const pages = await drainResyncPages(request);
+  if (!pages) {
+    if (connection?.isOpen()) throw new HistoryReadError("notFound");
+    return;
+  }
+  if (connection && pages.stalled) {
+    if (!connection.isOpen()) return;
+    throw new HistoryReadError("stalled");
+  }
   const current = ctx.get().sessions[sessionId];
-  if (!current) return;
+  // A targeted import may have bound an initially unbound session while reading.
+  if (
+    !sameTranscript(current, session, initialDbId) &&
+    !sameTranscript(current, session, request.sessionDbId)
+  )
+    return;
+  const caughtUp = !!connection && isLiveSocket(ctx, sessionId, connection);
+  ctx.set(updateSession(ctx.get(), sessionId, resyncPatch(current, plan, pages, caughtUp)));
+}
+
+/** Reconcile against the live entry at completion, including deltas received during the read. */
+function resyncPatch(
+  current: SessionEntry,
+  plan: NonNullable<ReturnType<typeof planResync>>,
+  pages: DrainedResyncPages,
+  caughtUp: boolean,
+): Partial<SessionEntry> {
+  const {
+    cursor,
+    target,
+    persistenceRepair,
+    request: { sessionDbId },
+  } = plan;
   const idPatch = current.sessionDbId === sessionDbId ? {} : { sessionDbId };
   const currentWithUpdates = applyToolCallUpdates(
     removeRepairedSyntheticTail(
@@ -127,137 +203,27 @@ async function performMessageResync(
     pages.toolCallUpdates,
     pages.truncatedToolCallUpdateIds,
   );
-  const merged = dropStaleReconnectNotices(
-    mergeCanonicalBlocks(currentWithUpdates, incomingWithUpdates),
+  const blocks = mergeCanonicalBlocks(
+    currentWithUpdates,
     incomingWithUpdates,
+    current.promptReceiptsAtSubmission,
   );
-  ctx.set(
-    updateSession(ctx.get(), sessionId, {
-      ...idPatch,
-      ...(merged === current.blocks ? {} : blocksPatchWithDerived(current.streamingState, merged)),
-      lastAppliedMessageId: Math.max(
-        current.lastAppliedMessageId ?? 0,
-        cursor,
-        pages.messageCursor,
-      ),
-      lastAppliedContentRevision: Math.max(
-        current.lastAppliedContentRevision ?? 0,
-        pages.revisionCursor,
-      ),
-    }),
-  );
-}
-
-/**
- * "Connection lost while streaming. Reconnecting…" is this client's guess at
- * why the stream stopped. When the catch-up brings the server's own account —
- * the turn was cut off by a Cadencr restart (usually resumed) or quit — the guess
- * is stale and would read as the agent failing.
- */
-function dropStaleReconnectNotices(
-  blocks: AgentBlockData[],
-  incoming: readonly AgentBlockData[],
-): AgentBlockData[] {
-  if (!incoming.some(isServiceStopMarker)) return blocks;
-  const kept = blocks.filter((block) => block.errorCode !== WS_RECONNECTING_CODE);
-  return kept.length === blocks.length ? blocks : kept;
-}
-
-interface ResyncPageRequest {
-  featureId: number;
-  sessionDbId: number;
-  fetchCursor: number;
-  revisionCursor: number;
-  fullSnapshot: boolean;
-}
-
-interface DrainedResyncPages {
-  blocks: AgentBlockData[];
-  toolCallUpdates: Record<string, string | null>;
-  truncatedToolCallUpdateIds: Set<string>;
-  messageCursor: number;
-  revisionCursor: number;
-  complete: boolean;
-  settled: boolean;
-}
-
-async function drainResyncPages(request: ResyncPageRequest): Promise<DrainedResyncPages | null> {
-  let messageCursor = request.fetchCursor;
-  let revisionCursor = request.revisionCursor;
-  let blocks: AgentBlockData[] = [];
-  const toolCallUpdates: Record<string, string | null> = {};
-  const truncatedToolCallUpdateIds = new Set<string>();
-  let firstPage = true;
-  let settled = true;
-  let complete = false;
-  let incremental = true;
-
-  while (true) {
-    const data =
-      firstPage && request.fullSnapshot
-        ? await getFeatureAgentState(request.featureId)
-        : await getFeatureAgentState(request.featureId, {
-            after: JSON.stringify({ [request.sessionDbId]: messageCursor }),
-            after_revisions: JSON.stringify({ [request.sessionDbId]: revisionCursor }),
-          });
-    const serverSession = data?.sessions?.find(
-      (candidate) => candidate.sessionDbId === request.sessionDbId,
-    );
-    if (!serverSession) return null;
-    settled &&= ["idle", "completed", "error"].includes(serverSession.status);
-    incremental &&= serverSession.isIncremental === true;
-    firstPage = false;
-
-    blocks = mergeCanonicalBlocks(
-      blocks,
-      serverBlocksToAgentBlocks(serverSession.blocks as never[]),
-    );
-    const pageTruncatedIds = new Set(serverSession.truncatedToolCallUpdateIds ?? []);
-    for (const [id, content] of Object.entries(serverSession.toolCallUpdates ?? {})) {
-      toolCallUpdates[id] = content;
-      if (pageTruncatedIds.has(id)) truncatedToolCallUpdateIds.add(id);
-      else truncatedToolCallUpdateIds.delete(id);
-    }
-
-    const nextMessageCursor = Math.max(messageCursor, serverSession.maxMessageId ?? messageCursor);
-    const nextRevisionCursor = Math.max(
-      revisionCursor,
-      serverSession.maxContentRevision ?? revisionCursor,
-    );
-    const continueMessages =
-      serverSession.hasMoreIncrementalMessages && nextMessageCursor > messageCursor;
-    const continueRevisions =
-      serverSession.hasMoreContentRevisions && nextRevisionCursor > revisionCursor;
-    messageCursor = nextMessageCursor;
-    revisionCursor = nextRevisionCursor;
-    if (!continueMessages && !continueRevisions) {
-      complete =
-        incremental &&
-        !serverSession.hasMoreIncrementalMessages &&
-        !serverSession.hasMoreContentRevisions;
-      break;
-    }
-  }
-
+  const merged =
+    caughtUp || incomingWithUpdates.some(isServiceStopMarker)
+      ? withoutReconnectNotices(blocks)
+      : blocks;
   return {
-    blocks,
-    toolCallUpdates,
-    truncatedToolCallUpdateIds,
-    messageCursor,
-    revisionCursor,
-    complete,
-    settled,
+    ...idPatch,
+    ...(merged === current.blocks ? {} : blocksPatchWithDerived(current.streamingState, merged)),
+    lastAppliedMessageId:
+      target && current.sessionDbId === sessionDbId && cursor > (current.lastAppliedMessageId ?? 0)
+        ? current.lastAppliedMessageId
+        : Math.max(current.lastAppliedMessageId ?? 0, cursor, pages.messageCursor),
+    lastAppliedContentRevision: Math.max(
+      current.lastAppliedContentRevision ?? 0,
+      pages.revisionCursor,
+    ),
   };
-}
-
-function reconnectFetchCursor(blocks: AgentBlockData[], confirmedCursor: number): number {
-  let cursor = confirmedCursor;
-  for (const block of blocks) {
-    if (block.type !== "user_message" || block.promptDeliveryState !== "pending_agent") continue;
-    const messageId = blockMessageDbId(block);
-    if (messageId != null) cursor = Math.min(cursor, messageId - 1);
-  }
-  return Math.max(0, cursor);
 }
 
 /**
@@ -282,9 +248,8 @@ export function trackStreamSeq(
     received: seq,
   });
   state.tailRepairNeeded = true;
-  resyncMessagesOnReconnect(ctx, sessionId).catch((err: unknown) => {
-    console.warn("[ws-session] gap resync failed; tail repair will retry at turn end", err);
-  });
+  // Never rejects: a failed read is shown as the history failure, or retried by the reconnect.
+  void resyncMessagesOnReconnect(ctx, sessionId);
 }
 
 /**
@@ -302,13 +267,14 @@ export async function repairPersistedBlocksAfterTurn(
   const session = ctx.get().sessions[sessionId];
   if (!session?.featureId || !session.sessionDbId) return;
 
-  const data = await getFeatureAgentState(session.featureId);
-  const serverSession = data.sessions.find((s) => s.sessionDbId === session.sessionDbId);
+  const { sessionDbId } = session;
+  const data = await getFeatureAgentState(session.featureId, { session: sessionDbId });
+  const serverSession = data.sessions.find((s) => s.sessionDbId === sessionDbId);
   if (!serverSession) return;
 
-  const fetched = serverBlocksToAgentBlocks(serverSession.blocks as never[]);
   const current = ctx.get().sessions[sessionId];
-  if (!current) return;
+  if (!sameTranscript(current, session, sessionDbId)) return;
+  const fetched = serverBlocksToAgentBlocks(serverSession.blocks);
 
   const serverById = new Map<string, AgentBlockData>();
   collectBlockTree(fetched, serverById);
@@ -319,7 +285,7 @@ export async function repairPersistedBlocksAfterTurn(
   };
   const repaired = current.blocks.map((block) => repairBlockTree(block, serverById, markChanged));
 
-  const merged = mergeCanonicalBlocks(repaired, fetched);
+  const merged = mergeCanonicalBlocks(repaired, fetched, current.promptReceiptsAtSubmission);
   const appended = merged.length - repaired.length;
 
   if (!changed && appended === 0 && merged === repaired) return;
@@ -351,8 +317,13 @@ function collectBlockTree(blocks: AgentBlockData[], into: Map<string, AgentBlock
 
 /**
  * Overwrite a held block's content with the persisted version when the DB has
- * strictly more of it (a lost delta always leaves the client behind, never
- * ahead — the backend persists before it forwards). Recurses into children and
+ * strictly more of it. This runs at turn end, once the backend has written
+ * every delta: it forwards text/thinking deltas before writing them (they are
+ * buffered for up to one flush window), so mid-turn the DB can be *behind*
+ * what was streamed, but by turn end a lost delta can only leave the client
+ * behind the DB. A viewer attaching mid-stream is caught up separately, by the
+ * reader's `content_block_snapshot` (`ws-message-processing-stream.ts`), since
+ * its history snapshot may lack text already streamed. Recurses into children and
  * grafts on any server children that never arrived (a lost `content_block_start`
  * under a task/tool parent), so a whole subtree isn't left missing. Returns the
  * original reference when nothing changed so React sees no-ops.

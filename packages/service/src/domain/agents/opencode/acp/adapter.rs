@@ -1,8 +1,8 @@
-use super::adapter_normalize::normalize_edit_input;
+use super::adapter_normalize::{normalize_edit_input, normalize_tool_name, opencode_mode};
 use super::browser_trust::opencode_browser_trust;
 use super::events_subagent_synthesis::{extract_subagent_body, synthesize_subagent_text_event};
 use super::events_tool_call_question::{question_start_event, question_update_event};
-use super::mcp_status::merge_configured_mcp_servers;
+use super::mcp_status::opencode_mcp_statuses;
 use super::permission_reply::route_subagent_permission_reply;
 use super::prompt_usage::prompt_response_usage;
 use super::question_sidecar::QuestionSidecar;
@@ -10,7 +10,8 @@ use super::resolved_mcp::ResolvedMcpConfig;
 use super::task_completion::TaskCompletion;
 use super::tool_result_flatten::flatten_tool_result_content;
 use super::upstream_workaround::{
-    spawn_side_channel_listeners, PendingSubagentState, PendingSubagentTasks, PermissionRegistry,
+    background_work_change, spawn_side_channel_listeners, PendingSubagentState,
+    PendingSubagentTasks, PermissionRegistry, UsagePollWindow,
 };
 use crate::domain::agents::acp::runtime::events_stream_blocks::EventIndexer;
 use crate::domain::agents::acp::runtime::provider_hooks::{
@@ -22,11 +23,9 @@ use crate::domain::agents::adapter::{
     RuntimePermissionResponse, RuntimeSlashCommand, RuntimeUsage,
 };
 use crate::domain::agents::mcp_tool_names::McpToolNameResolver;
+use crate::domain::agents::opencode::commands::LiveCommandCatalog;
 use crate::domain::agents::opencode::questions::extract_question_answers;
-use crate::domain::agents::opencode::tool_names::{
-    canonical_acp_tool_name, canonical_cadencr_tool_name,
-};
-use crate::domain::mcp::trusted::CadencrBrowserTrust;
+use crate::domain::mcp::trusted::CadencrMcpTrust;
 use async_trait::async_trait;
 use opencode_sdk_rs::OpenCodeClient;
 use serde_json::Value;
@@ -44,10 +43,21 @@ pub struct OpenCodeAcpAdapter {
     cwd: String,
     pending_subagent_calls: PendingSubagentTasks,
     permissions: PermissionRegistry,
+    /// When the side channel polls root usage: around turns only.
+    usage_window: Arc<UsagePollWindow>,
+    live_commands: LiveCommandCatalog,
     mcp_tool_names: McpToolNameResolver,
     resolved_mcp: ResolvedMcpConfig,
+    /// An auto-naming session: one short answer, so no side channel and no
+    /// `opencode debug config` read for MCP statuses it never shows.
+    naming: bool,
 }
 impl OpenCodeAcpAdapter {
+    pub fn for_naming(mut self, naming: bool) -> Self {
+        self.naming = naming;
+        self
+    }
+
     pub fn new(question_sidecar: QuestionSidecar, opencode_http_port: u16, cwd: &Path) -> Self {
         Self {
             question_sidecar,
@@ -55,8 +65,11 @@ impl OpenCodeAcpAdapter {
             cwd: cwd.to_string_lossy().into_owned(),
             pending_subagent_calls: Arc::new(StdMutex::new(PendingSubagentState::default())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
+            usage_window: Arc::default(),
+            live_commands: LiveCommandCatalog::default(),
             mcp_tool_names: McpToolNameResolver::default(),
             resolved_mcp: ResolvedMcpConfig::default(),
+            naming: false,
         }
     }
 }
@@ -81,10 +94,7 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
     }
 
     fn normalize_tool_name(&self, raw: &str) -> String {
-        let canonical = canonical_cadencr_tool_name(&canonical_acp_tool_name(raw));
-        self.mcp_tool_names
-            .canonical_name(&canonical)
-            .unwrap_or(canonical)
+        normalize_tool_name(&self.mcp_tool_names, raw)
     }
     fn normalize_tool_input(&self, tool_name: &str, input: Value) -> Value {
         normalize_edit_input(tool_name, input)
@@ -93,11 +103,7 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
         flatten_tool_result_content(blocks)
     }
     fn mode_for_permission_mode(&self, mode: RuntimePermissionMode) -> Option<String> {
-        Some(match mode {
-            RuntimePermissionMode::Plan => "plan".to_string(),
-            RuntimePermissionMode::OpenCodeAgent(name) => name,
-            _ => "build".to_string(),
-        })
+        Some(opencode_mode(mode))
     }
     fn model_config_id(&self) -> Option<&str> {
         Some("model")
@@ -111,7 +117,15 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
     fn compact_prompt(&self) -> Option<String> {
         Some("/compact".to_string())
     }
+    /// Every prompt passes here right before it is sent: the turn's usage
+    /// starts moving.
+    fn validate_prompt_blocks(&self, _blocks: &[Value]) -> Result<(), RuntimeError> {
+        self.usage_window.extend_activity();
+        Ok(())
+    }
+    /// Called once per settled prompt (and compaction): drain the usage poll.
     fn prompt_response_usage(&self, response: &Value) -> Option<RuntimeUsage> {
+        self.usage_window.settle();
         prompt_response_usage(response)
     }
     async fn available_mcp_servers(
@@ -119,31 +133,16 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
         cwd: &Path,
         configured: Vec<RuntimeMcpServerStatus>,
     ) -> Vec<RuntimeMcpServerStatus> {
+        if self.naming {
+            return configured;
+        }
         // The browser trust shares this read; a failed one falls back to
         // the config files or `opencode mcp list` for statuses.
         let listed = match self.resolved_mcp.servers(cwd).await {
             Ok(servers) => Ok(servers.as_ref().clone()),
             Err(_) => opencode_sdk_rs::list_mcp_servers_without_resolved_config(Some(cwd)).await,
         };
-        let servers = match listed {
-            Ok(servers) if !servers.is_empty() => merge_configured_mcp_servers(
-                servers
-                    .into_iter()
-                    .map(|server| RuntimeMcpServerStatus {
-                        name: server.name,
-                        status: server.status,
-                    })
-                    .collect(),
-                configured,
-            ),
-            Ok(_) => configured,
-            Err(error) => {
-                tracing::warn!(%error, "failed to read OpenCode MCP server statuses");
-                configured
-            }
-        };
-        self.mcp_tool_names.remember(&servers);
-        servers
+        opencode_mcp_statuses(listed.as_ref(), configured, &self.mcp_tool_names)
     }
     fn supports_durable_resume(&self) -> bool {
         true
@@ -229,15 +228,18 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
         if !completion.update.patch.is_empty() {
             events.push(RuntimeEvent::subagent_signal(vec![completion.update]));
         }
+        events.extend(background_work_change(&self.pending_subagent_calls));
         events
     }
     fn record_tool_call_start(&self, tool_call_id: &str, tool_name: &str) {
+        self.usage_window.extend_activity();
         if is_subagent_tool_name(tool_name) {
             self.with_pending(|pending| pending.push_tool_call(tool_call_id.to_string()));
         }
     }
 
     fn observe_tool_call_update(&self, tool_call_id: &str, tool_name: &str, body: &Value) {
+        self.usage_window.extend_activity();
         if !(tool_name.eq_ignore_ascii_case("task") || tool_name.eq_ignore_ascii_case("agent")) {
             return;
         }
@@ -260,9 +262,12 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
         session_id: &str,
         cwd: &Path,
         context_window: Option<u64>,
-        browser_trust: CadencrBrowserTrust,
+        browser_trust: CadencrMcpTrust,
         tx: mpsc::Sender<Result<RuntimeEvent, RuntimeError>>,
     ) -> Option<JoinHandle<()>> {
+        if self.naming {
+            return None;
+        }
         Some(
             spawn_side_channel_listeners()
                 .client(self.http.clone())
@@ -272,23 +277,26 @@ impl AcpProviderHooks for OpenCodeAcpAdapter {
                 .pending_tasks(Arc::clone(&self.pending_subagent_calls))
                 .permissions(Arc::clone(&self.permissions))
                 .browser_trust(browser_trust)
+                .usage_window(Arc::clone(&self.usage_window))
                 .runtime_tx(tx)
                 .call(),
         )
     }
+    async fn discard_unprompted_session(&self, session_id: &str) -> Result<(), RuntimeError> {
+        super::discard_unprompted(&self.http, session_id, &self.cwd).await
+    }
     async fn cadencr_browser_trust(
         &self,
         cwd: &Path,
-        injected: CadencrBrowserTrust,
-    ) -> CadencrBrowserTrust {
+        injected: CadencrMcpTrust,
+    ) -> CadencrMcpTrust {
         if !injected.is_trusted() {
             return injected;
         }
         opencode_browser_trust(injected, self.resolved_mcp.servers(cwd).await)
     }
     async fn record_available_commands(&self, cwd: &Path, commands: Vec<RuntimeSlashCommand>) {
-        let cwd = cwd.to_string_lossy().into_owned();
-        crate::domain::agents::opencode::commands::record_snapshot(&cwd, commands).await;
+        self.live_commands.record(cwd, commands).await;
     }
     async fn respond_permission_fallback(
         &self,
@@ -387,6 +395,35 @@ mod tests {
             std::path::Path::new("/tmp"),
         )
     }
+    #[tokio::test]
+    async fn a_naming_session_skips_the_side_channel_and_the_config_read() {
+        let adapter = adapter().for_naming(true);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        assert!(adapter
+            .start_side_channel(
+                "ses",
+                std::path::Path::new("/tmp"),
+                None,
+                crate::domain::mcp::trusted::CadencrMcpTrust::default(),
+                tx,
+            )
+            .is_none());
+        // The servers Cadencr configured, as given: no `opencode debug config`
+        // read (which `/nonexistent` would fail) to merge in.
+        let configured = vec![RuntimeMcpServerStatus {
+            name: "cadencr-project".to_string(),
+            status: "pending".to_string(),
+        }];
+        let statuses = adapter
+            .available_mcp_servers(std::path::Path::new("/nonexistent"), configured)
+            .await;
+        let statuses: Vec<_> = statuses
+            .iter()
+            .map(|server| (server.name.as_str(), server.status.as_str()))
+            .collect();
+        assert_eq!(statuses, [("cadencr-project", "pending")]);
+    }
+
     #[test]
     fn adapter_normalizes_lowercase_acp_tool_names() {
         let adapter = adapter();
@@ -567,6 +604,27 @@ mod tests {
             .lock()
             .unwrap()
             .is_background("call_OTHER"));
+    }
+    #[test]
+    fn background_launch_holds_the_runtime() {
+        let adapter = adapter();
+        let body = json!({ "rawOutput": {
+            "output": "<task id=\"ses_bg\" state=\"running\"></task>",
+            "metadata": { "sessionId": "ses_bg", "background": true },
+        }});
+        let events = adapter.synthesize_tool_call_completion(
+            "call_BG",
+            "Task",
+            &body,
+            "completed",
+            &metadata(),
+            &mut EventIndexer::default(),
+        );
+        let counts: Vec<_> = events
+            .iter()
+            .filter_map(super::RuntimeEvent::background_task_count)
+            .collect();
+        assert_eq!(counts, vec![1]);
     }
     #[test]
     fn synthesize_tool_call_completion_returns_empty_for_non_subagent_or_blank_body() {

@@ -48,6 +48,7 @@ pub use connection::ws_handler;
 pub(crate) use session_control::{
     owner_sessions, stop_session, suspend_session, AGENT_STARTING, NOTHING_TO_STOP,
 };
+pub(crate) use session_gate::{close_gate, notify_gate_closed_on_quit, GateCloseRequest};
 pub use session_prompt::user_shell_recovery::recover_user_shell_context;
 
 #[cfg(test)]
@@ -55,7 +56,7 @@ pub(crate) use session_control::handle_permission_respond;
 
 // Public type for crate-wide use (referenced via `handler::SdkHandle`).
 pub use types::SdkHandle;
-pub(crate) use types::SdkSessions;
+pub(crate) use types::{new_sdk_sessions, SdkSessions};
 
 // Process-global registry of which connection owns each session's live turn.
 // Held on `AppState` so cross-device permission/question/plan answers and the
@@ -71,8 +72,8 @@ use dispatch::dispatch_envelope;
 #[allow(unused_imports)]
 use helpers::{
     default_permission_mode, default_permission_mode_wire, parse_permission_mode, parse_session_id,
-    persist_and_close_query, post_plan_approval_mode_wire, provider_supports_mode,
-    seed_known_subagents, send_error, send_runtime_session_id,
+    persist_and_close_query, post_plan_approval_mode_wire, seed_known_subagents, send_error,
+    send_runtime_session_id,
 };
 #[allow(unused_imports)]
 use types::{QueryState, SessionConfig, WsSender};

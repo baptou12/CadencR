@@ -2,13 +2,14 @@
 //! `enrich_snapshot` helper shared with the file-watcher.
 //! Target-branch persistence lives in [`super::target_branch`].
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::app_state::AppState;
+use crate::domain::git::feature_dir::resolve_feature_dir;
 use crate::domain::git::git_status::{self, GitStatusSnapshot, SharedFeatureRef};
 use crate::domain::git::models::{CompareUrlResponse, GetCompareUrlParams, GetGitStatusParams};
 use crate::domain::git::repository;
-use crate::domain::git::service::resolve_feature_working_path;
 use crate::error::AppError;
 
 use super::target_branch::resolve_target_branch;
@@ -21,20 +22,29 @@ pub async fn get_git_status(
     state: &AppState,
     params: GetGitStatusParams,
 ) -> Result<GitStatusSnapshot, AppError> {
-    let git_path = resolve_feature_working_path(state, params.feature_id)
+    let checkout = resolve_feature_dir(&state.read_pool, params.feature_id)
         .await?
         .ok_or_else(|| {
             AppError::NotFound(format!("feature {} has no git path", params.feature_id))
         })?;
-    let target = resolve_target_branch(state, params.feature_id, Path::new(&git_path)).await?;
-    // `compute_status_or_empty` returns a degraded snapshot when the worktree
-    // path doesn't exist yet (or has been deleted) instead of bubbling a 500.
-    // That keeps the header chip + action button populated rather than stuck
-    // on "Loading…", and avoids spamming the error log on every refetch.
-    let mut snapshot =
-        git_status::compute_status_or_empty(Path::new(&git_path), params.feature_id, &target)
-            .await?;
-    enrich_snapshot(state, &mut snapshot, &git_path).await;
+    checkout
+        .checked_read(async |git_path| {
+            let target = resolve_target_branch(state, params.feature_id, git_path).await?;
+            compute_feature_status(state, params.feature_id, git_path, &target).await
+        })
+        .await
+}
+
+pub(crate) async fn compute_feature_status(
+    state: &AppState,
+    feature_id: i64,
+    git_path: &Path,
+    target: &str,
+) -> Result<GitStatusSnapshot, AppError> {
+    // A project directory is allowed to have no Git metadata. Callers
+    // validate assigned linked checkouts separately.
+    let mut snapshot = git_status::compute_status_or_empty(git_path, feature_id, target).await?;
+    enrich_snapshot(state, &mut snapshot, &git_path.to_string_lossy()).await;
     Ok(snapshot)
 }
 
@@ -71,8 +81,6 @@ async fn enrich_with_sharing(
             }
         };
 
-    let canonical_self = canonicalize_str(worktree_path);
-
     let lookup = match repository::get_worktree_feature_lookup(&state.read_pool, project_id).await {
         Ok(rows) => rows,
         Err(err) => {
@@ -85,17 +93,50 @@ async fn enrich_with_sharing(
         }
     };
 
-    snapshot.shared_with = lookup
-        .into_iter()
-        .filter(|row| {
-            row.feature_id != snapshot.feature_id
-                && canonicalize_str(&row.worktree_path) == canonical_self
-        })
-        .map(|row| SharedFeatureRef {
-            feature_id: row.feature_id,
-            title: row.feature_title,
-        })
-        .collect();
+    let feature_id = snapshot.feature_id;
+    let self_path = worktree_path.to_string();
+    match tokio::task::spawn_blocking(move || find_shared_features(feature_id, &self_path, lookup))
+        .await
+    {
+        Ok(shared) => snapshot.shared_with = shared,
+        Err(err) => {
+            tracing::warn!(
+                feature_id,
+                error = %err,
+                "git status: skipping shared-worktree enrichment (canonicalize task failed)"
+            );
+        }
+    }
+}
+
+fn find_shared_features(
+    feature_id: i64,
+    worktree_path: &str,
+    lookup: Vec<repository::WorktreeFeatureLookup>,
+) -> Vec<SharedFeatureRef> {
+    let canonical_self = canonicalize_str(worktree_path);
+    let mut canonical_by_raw = HashMap::<&str, String>::new();
+    let mut shared = Vec::new();
+    for row in &lookup {
+        if row.feature_id == feature_id {
+            continue;
+        }
+        let matches = if row.worktree_path == worktree_path {
+            true
+        } else {
+            let canonical = canonical_by_raw
+                .entry(row.worktree_path.as_str())
+                .or_insert_with(|| canonicalize_str(&row.worktree_path));
+            *canonical == canonical_self
+        };
+        if matches {
+            shared.push(SharedFeatureRef {
+                feature_id: row.feature_id,
+                title: row.feature_title.clone(),
+            });
+        }
+    }
+    shared
 }
 
 /// Canonicalize a path for symlink-safe equality. Falls back to the input

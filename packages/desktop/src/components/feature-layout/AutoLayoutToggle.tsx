@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { type ReactNode } from "react";
 import { LoaderCircleIcon, PanelRightDashedIcon, TriangleAlertIcon } from "lucide-react";
 
@@ -6,12 +7,11 @@ import { Button } from "@/components/ui/button";
 import { useShortcut } from "@/hooks/useShortcut";
 import { apiErrorMessage } from "@/lib/api-errors";
 import { useAutoLayoutMode } from "@/lib/auto-layout/auto-layout-mode";
-import { formatCombo } from "@/lib/shortcuts/format";
-import { useResolvedShortcut } from "@/lib/shortcuts/overrides";
 import { cn } from "@/lib/utils";
 import { useAutoLayoutStore } from "@/stores/auto-layout-store";
 
 import { useFeatureLayoutContext } from "./FeatureLayoutContext";
+import { useShortcutKeys } from "@/hooks/useShortcutLabel";
 
 /** Length of the ring's one-shot animation (`auto-layout-pulse` in auto-layout.css). */
 const PULSE_DURATION_MS = 1_100;
@@ -22,6 +22,7 @@ const PULSE_DURATION_MS = 1_100;
  * change reads as the mode's doing rather than a glitch.
  */
 export function AutoLayoutToggle({ featureId }: { featureId: number }): ReactNode {
+  const { t } = useUiTranslation();
   const { active, isLoading, error, isSaving, setActive } = useAutoLayoutMode(featureId);
   const pulsedAt = useAutoLayoutStore((s) => s.pulsedAt[featureId] ?? 0);
   // The button remounts on every feature switch, undo or reset — and on the
@@ -31,7 +32,7 @@ export function AutoLayoutToggle({ featureId }: { featureId: number }): ReactNod
   // return a different snapshot on every call.)
   const pulsing = Date.now() - pulsedAt < PULSE_DURATION_MS;
   const hotkeysEnabled = useFeatureLayoutContext()?.hotkeysEnabled ?? true;
-  const { keys } = useResolvedShortcut("layout-auto-toggle");
+  const keys = useShortcutKeys("layout-auto-toggle");
   const failed = error !== null;
   const busy = isLoading || isSaving || failed;
   useShortcut(
@@ -43,17 +44,28 @@ export function AutoLayoutToggle({ featureId }: { featureId: number }): ReactNod
     { enabled: hotkeysEnabled },
   );
   const label = failed
-    ? `Auto layout unavailable: ${apiErrorMessage(error, "its setting could not be loaded")}`
+    ? t("workspace.tools.autoLayoutToggle.unavailable", "Auto layout unavailable: {{message}}", {
+        message: apiErrorMessage(
+          error,
+          t(
+            "workspace.tools.autoLayoutToggle.settingUnavailable",
+            "its setting could not be loaded",
+          ),
+        ),
+      })
     : active
-      ? "Auto layout on: opened pages split beside the agent"
-      : "Auto layout off";
+      ? t(
+          "workspace.tools.autoLayoutToggle.autoLayoutOnOpenedPagesSplitBeside",
+          "Auto layout on: opened pages split beside the agent",
+        )
+      : t("workspace.tools.autoLayoutToggle.autoLayoutOff", "Auto layout off");
 
   return (
-    <ShortcutTooltip label={label} keys={formatCombo(keys)} alignRight>
+    <ShortcutTooltip label={label} keys={keys} alignRight>
       <Button
         variant="ghost"
         size="icon"
-        aria-label="Auto layout"
+        aria-label={t("workspace.tools.autoLayoutToggle.autoLayout", "Auto layout")}
         aria-pressed={active}
         data-state={active ? "on" : "off"}
         disabled={busy}
@@ -69,7 +81,13 @@ export function AutoLayoutToggle({ featureId }: { featureId: number }): ReactNod
         {failed ? (
           <TriangleAlertIcon className="size-4 text-destructive" />
         ) : isSaving ? (
-          <LoaderCircleIcon className="size-4 animate-spin" aria-label="Saving auto layout" />
+          <LoaderCircleIcon
+            className="size-4 animate-spin"
+            aria-label={t(
+              "workspace.tools.autoLayoutToggle.savingAutoLayout",
+              "Saving auto layout",
+            )}
+          />
         ) : (
           <PanelRightDashedIcon className="size-4" />
         )}

@@ -16,11 +16,8 @@ use crate::discovery::resolved_codex_command;
 use crate::error::SdkError;
 use crate::event_queue::EventHub;
 use crate::parse::{parse_model, parse_turn_handle};
-use crate::protocol::{app_server_args, mcp_server_status_list_params};
-use crate::types::{
-    parse_mcp_server_status_list, AppServerClientInfo, AppServerEvent, CodexMcpServerStatus,
-    CodexModel, TurnHandle,
-};
+use crate::protocol::app_server_args;
+use crate::types::{AppServerClientInfo, AppServerEvent, CodexModel, TurnHandle};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 // `view_image` results contain base64-encoded image data in one JSONL frame.
@@ -46,6 +43,8 @@ pub struct AppServerSpawnOptions {
     pub client_info: AppServerClientInfo,
     pub request_timeout: Option<Duration>,
     pub max_line_bytes: Option<usize>,
+    /// A host-owned process session, kept until its child processes settle.
+    pub child_session: Option<cli_discovery::ChildSession>,
 }
 
 impl CodexAppServerClient {
@@ -57,6 +56,7 @@ impl CodexAppServerClient {
             &args,
             options.env.as_ref(),
             &options.env_unset,
+            options.child_session.as_ref(),
         );
         if let Some(cwd) = options.cwd {
             command.current_dir(cwd);
@@ -66,7 +66,10 @@ impl CodexAppServerClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command.spawn()?;
+        let mut child = match &options.child_session {
+            Some(session) => session.spawn(command).await?,
+            None => command.spawn()?,
+        };
         let pid = child.id();
         let stdin = child
             .stdin
@@ -131,6 +134,7 @@ impl CodexAppServerClient {
                 pending,
                 inner.events.clone(),
                 Arc::clone(&inner.exit),
+                options.child_session,
             ));
         Ok(Self { inner })
     }
@@ -247,37 +251,6 @@ impl CodexAppServerClient {
         )
         .await
         .map(|_| ())
-    }
-
-    pub async fn mcp_server_status_list(&self) -> Result<Value, SdkError> {
-        let mut cursor = Value::Null;
-        let mut data = Vec::new();
-        loop {
-            let result = self
-                .request(
-                    "mcpServerStatus/list",
-                    mcp_server_status_list_params(cursor),
-                )
-                .await?;
-            data.extend(
-                result
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
-            cursor = result.get("nextCursor").cloned().unwrap_or(Value::Null);
-            if cursor.is_null() {
-                break;
-            }
-        }
-        Ok(json!({ "data": data }))
-    }
-
-    pub async fn available_mcp_servers(&self) -> Result<Vec<CodexMcpServerStatus>, SdkError> {
-        let response = self.mcp_server_status_list().await?;
-        Ok(parse_mcp_server_status_list(&response))
     }
 
     pub async fn respond_server_request(&self, id: Value, result: Value) -> Result<(), SdkError> {

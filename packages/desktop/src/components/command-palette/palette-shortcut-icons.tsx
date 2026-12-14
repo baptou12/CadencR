@@ -3,7 +3,6 @@ import {
   ArchiveIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
-  BotIcon,
   CheckCheckIcon,
   CodeIcon,
   GitBranchIcon,
@@ -12,6 +11,7 @@ import {
   GlobeIcon,
   KeyboardIcon,
   LayoutPanelLeftIcon,
+  Maximize2Icon,
   PanelLeftIcon,
   PlayIcon,
   ScanSearchIcon,
@@ -27,6 +27,7 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from "lucide-react";
+import { AgentIcon } from "@/components/AgentIcon";
 import type { PaletteShortcutId } from "@/lib/command-palette/palette-shortcut-commands";
 
 /** The glyph each listed shortcut wears in the palette. */
@@ -34,6 +35,7 @@ export const PALETTE_SHORTCUT_ICONS: Record<PaletteShortcutId, ReactNode> = {
   "navigate-back": <ArrowLeftIcon />,
   "navigate-forward": <ArrowRightIcon />,
   "toggle-sidebar": <PanelLeftIcon />,
+  "layout-fullscreen": <Maximize2Icon />,
   "zoom-in": <ZoomInIcon />,
   "zoom-out": <ZoomOutIcon />,
   "zoom-reset": <SearchIcon />,
@@ -44,7 +46,7 @@ export const PALETTE_SHORTCUT_ICONS: Record<PaletteShortcutId, ReactNode> = {
   "feature-settings": <SlidersHorizontalIcon />,
   "for-me-done": <CheckCheckIcon />,
   "content-search": <TextSearchIcon />,
-  "pane-agent": <BotIcon />,
+  "pane-agent": <AgentIcon />,
   "pane-terminal": <TerminalIcon />,
   "pane-git": <GitBranchIcon />,
   "pane-editor": <CodeIcon />,

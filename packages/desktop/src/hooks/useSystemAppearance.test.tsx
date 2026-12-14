@@ -11,6 +11,7 @@ function bridge(overrides: Partial<CadencrDesktopBridge>): CadencrDesktopBridge 
   return {
     isElectron: true,
     runtimeConfig: vi.fn(),
+    setInterfaceLanguage: vi.fn().mockResolvedValue(undefined),
     readFileBase64: vi.fn(),
     onFileDrop: vi.fn(() => () => undefined),
     revealInFinder: vi.fn(),
@@ -46,6 +47,7 @@ function bridge(overrides: Partial<CadencrDesktopBridge>): CadencrDesktopBridge 
     fetchChangelog: vi.fn(() => Promise.resolve(null)),
     fetchChangelogImage: vi.fn(),
     installUpdate: vi.fn(() => Promise.resolve()),
+    setInstallWhenAgentsFinish: vi.fn(),
     getUpdateState: vi.fn(),
     onUpdateState: vi.fn(() => () => undefined),
     ...overrides,

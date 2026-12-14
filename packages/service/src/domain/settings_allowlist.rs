@@ -385,6 +385,19 @@ mod tests {
         assert!(!is_project_key_allowed("agent_message_navigator_enabled"));
     }
     #[test]
+    fn workspace_accepts_agent_transcript_reading_aids() {
+        // Persisted by Settings → Appearance → Agent transcript ("Visible
+        // range", "Sticky prompt") via useSetting; without this they 400.
+        for key in [
+            "agent_message_navigator_range_enabled",
+            "agent_sticky_prompt_enabled",
+        ] {
+            assert!(is_workspace_key_allowed(key), "{key}");
+            assert!(!is_feature_key_allowed(key), "{key}");
+            assert!(!is_project_key_allowed(key), "{key}");
+        }
+    }
+    #[test]
     fn auto_layout_keys_are_scoped() {
         // Workspace default from Settings → Browser; per-feature override
         // from the auto layout toggle beside the layout menu.
@@ -395,12 +408,30 @@ mod tests {
     }
 
     #[test]
+    fn layout_shortcuts_are_workspace_wide() {
+        // Saved layouts are workspace-wide, and so are the keys bound to them.
+        assert!(is_workspace_key_allowed("layout_shortcuts"));
+        assert!(!is_feature_key_allowed("layout_shortcuts"));
+        assert!(is_workspace_key_allowed("layout_fullscreen_keep_on_switch"));
+        assert!(!is_feature_key_allowed("layout_fullscreen_keep_on_switch"));
+    }
+
+    #[test]
     fn workspace_accepts_animations_enabled() {
         // Master switch for fluid UI animations, persisted from the Welcome
         // onboarding step and the Settings → Appearance toggle.
         assert!(is_workspace_key_allowed("animations_enabled"));
         assert!(!is_feature_key_allowed("animations_enabled"));
         assert!(!is_project_key_allowed("animations_enabled"));
+    }
+
+    #[test]
+    fn workspace_accepts_season_mode() {
+        // Holiday season-mode overlay toggle, persisted from the Settings →
+        // Appearance switch, the sidebar button, and the command palette.
+        assert!(is_workspace_key_allowed("season_mode"));
+        assert!(!is_feature_key_allowed("season_mode"));
+        assert!(!is_project_key_allowed("season_mode"));
     }
 
     #[test]

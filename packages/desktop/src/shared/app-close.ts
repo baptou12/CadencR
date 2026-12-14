@@ -4,23 +4,18 @@
  * and its agents, keep running in the Dock.
  */
 export interface AppCloseRequest {
+  id: number;
   quitting: boolean;
 }
 
-/** What a quit does with the agents still working. */
-export interface AppCloseChoice {
-  /** Resume them on the next start (the default), or leave them stopped. */
+/** What a quit does with the agent turns still in progress. */
+export interface AppCloseAnswer {
+  /**
+   * Resume them on the next launch (the default), or leave them stopped.
+   * Background work alone stays stopped either way.
+   */
   resumeAgents: boolean;
 }
 
-export const RESUME_AGENTS: AppCloseChoice = { resumeAgents: true };
-
-/** Validate a choice the renderer sent; none means the default. */
-export function parseAppCloseChoice(raw: unknown): AppCloseChoice {
-  if (raw === undefined) return RESUME_AGENTS;
-  if (typeof raw === "object" && raw !== null && "resumeAgents" in raw) {
-    const { resumeAgents } = raw;
-    if (typeof resumeAgents === "boolean") return { resumeAgents };
-  }
-  throw new Error("Invalid close choice: expected { resumeAgents: boolean }");
-}
+/** A quit nobody answered (no window, no agent working) resumes its turns. */
+export const RESUME_ON_NEXT_LAUNCH: AppCloseAnswer = { resumeAgents: true };

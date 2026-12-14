@@ -1,6 +1,8 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { useId, type ReactElement, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { ChangedFile } from "@/api/generated";
+import { displayGitPath } from "@/lib/git-display-path";
 import type { ThemeAppearance } from "@/lib/themes";
 import { CopyButton } from "./CopyButton";
 import { NumStat } from "@/components/NumStat";
@@ -50,6 +52,9 @@ function DiffFileHeaderPrefix({
   statusIcon,
   onToggle,
 }: DiffFileHeaderPrefixProps): ReactElement {
+  const { t } = useUiTranslation();
+  // The copy button copies the real path; the label shows control characters escaped.
+  const shownName = displayGitPath(displayName);
   return (
     <>
       <CopyButton
@@ -64,7 +69,13 @@ function DiffFileHeaderPrefix({
             ? "flex min-w-0 flex-1 items-center gap-2 text-left"
             : "inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
         }
-        aria-label={isCollapsed ? `Expand ${displayName}` : `Collapse ${displayName}`}
+        aria-label={
+          isCollapsed
+            ? t("workspace.git.diffFileHeader.expandFile", "Expand {{file}}", { file: shownName })
+            : t("workspace.git.diffFileHeader.collapseFile", "Collapse {{file}}", {
+                file: shownName,
+              })
+        }
         onClick={onToggle}
       >
         {isCollapsed ? (
@@ -75,7 +86,7 @@ function DiffFileHeaderPrefix({
         {statusIcon}
         {/* Sans, 12px — matches Pierre's expanded [data-title] so the filename
             doesn't switch fonts between collapsed and expanded states. */}
-        {showName && <span className="min-w-0 flex-1 truncate text-xs">{displayName}</span>}
+        {showName && <span className="min-w-0 flex-1 truncate text-xs">{shownName}</span>}
       </button>
     </>
   );
@@ -87,6 +98,7 @@ function DiffFileHeaderViewed({
   onMarkViewed,
   onUnmarkViewed,
 }: DiffFileHeaderViewedProps): ReactElement {
+  const { t } = useUiTranslation();
   const checkboxId = useId();
   const pendingDescriptionId = `${checkboxId}-pending`;
   return (
@@ -107,11 +119,11 @@ function DiffFileHeaderViewed({
         htmlFor={checkboxId}
         className={`select-none ${isPending ? "cursor-not-allowed opacity-50" : "cursor-pointer"}`}
       >
-        Viewed
+        {t("workspace.git.diffFileHeader.viewed", "Viewed")}
       </label>
       {isPending && (
         <span id={pendingDescriptionId} className="sr-only">
-          Updating viewed state
+          {t("workspace.git.diffFileHeader.updatingViewedState", "Updating viewed state")}
         </span>
       )}
     </div>
@@ -137,6 +149,7 @@ export function DiffFileHeader({
   onMarkViewed,
   onUnmarkViewed,
 }: DiffFileHeaderProps): ReactElement {
+  const { t } = useUiTranslation();
   const countColors = pierreDiffCountColors(themeAppearance);
   return (
     <>
@@ -155,6 +168,11 @@ export function DiffFileHeader({
           deletions={deletions}
           addColor={countColors.add}
           delColor={countColors.del}
+          notice={
+            file.line_count_unavailable
+              ? t("workspace.git.diff.lineCountUnavailable", "Line count unavailable")
+              : undefined
+          }
           className="text-xs shrink-0"
         />
         <GitDiffFileHeaderActions

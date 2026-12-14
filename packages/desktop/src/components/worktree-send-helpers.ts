@@ -1,7 +1,9 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
  * First-prompt worktree side effects for the agent send handler: switching the
  * project repo to a picked branch ("On branch"), and persisting the feature
- * settings the backend's `ensure_worktree` reads for the provisioning modes.
+ * settings the backend's `ensure_worktree` reads to reuse a branch (a new
+ * worktree's choice travels with the prompt instead).
  * Extracted from `WebSocketSessionFeatureBlockTabs` to keep that file small.
  */
 import type { QueryClient } from "@tanstack/react-query";
@@ -42,43 +44,49 @@ export async function checkoutSelectedBranch(params: {
 }): Promise<boolean> {
   const { branch, projectId, featureId, queryClient, checkoutMutateAsync } = params;
   try {
-    await checkoutMutateAsync({ data: { project_id: projectId, branch } });
+    await checkoutMutateAsync({ data: { project_id: projectId, feature_id: featureId, branch } });
     invalidateAfterBranchMove(queryClient, projectId, featureId);
     return true;
   } catch (err) {
-    toast.error(apiErrorMessage(err, "git checkout failed"));
+    toast.error(
+      apiErrorMessage(
+        err,
+        translateUi("conversation.worktreeSendHelpers.gitCheckoutFailed", "git checkout failed"),
+      ),
+    );
     return false;
   }
 }
 
-/** Persist the feature settings for a worktree-provisioning mode (`reuse` /
- *  `new`). Throws (after toasting) on failure so the caller can abort the send. */
+/** Persist the feature settings for an existing branch's worktree (`reuse`).
+ *  Throws (after toasting) on failure so the caller can abort the send. */
 export async function saveWorktreeChoice(params: {
-  choice: Extract<ResolvedWorktreeChoice, { backendMode: "reuse" | "new" }>;
+  choice: Extract<ResolvedWorktreeChoice, { backendMode: "reuse" }>;
   featureId: number;
   setFeatureSetting: ReturnType<typeof useSetFeatureSetting>;
 }): Promise<void> {
   const { choice, featureId, setFeatureSetting } = params;
   try {
-    if (choice.backendMode === "reuse") {
-      await setFeatureSetting.mutateAsync({
-        id: featureId,
-        data: { key: "worktree_reuse_branch", value: choice.reuseBranch },
-      });
-    } else if (choice.baseBranch) {
-      // `new` forks from the picked base; null means current HEAD.
-      await setFeatureSetting.mutateAsync({
-        id: featureId,
-        data: { key: "worktree_base_branch", value: choice.baseBranch },
-      });
-    }
+    await setFeatureSetting.mutateAsync({
+      id: featureId,
+      data: { key: "worktree_reuse_branch", value: choice.reuseBranch },
+    });
     await setFeatureSetting.mutateAsync({
       id: featureId,
       data: { key: "worktree_mode", value: choice.backendMode },
     });
   } catch (err) {
-    const message = apiErrorMessage(err, "Unknown error");
-    toast.error(`Could not save worktree settings: ${message}`);
+    const message = apiErrorMessage(
+      err,
+      translateUi("conversation.worktreeSendHelpers.unknownError", "Unknown error"),
+    );
+    toast.error(
+      translateUi(
+        "conversation.worktree-send-helpers.couldNotSaveWorktreeSettings",
+        "Could not save worktree settings: {{message}}",
+        { message },
+      ),
+    );
     throw err;
   }
 }

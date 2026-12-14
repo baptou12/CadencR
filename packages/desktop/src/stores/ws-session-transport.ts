@@ -3,7 +3,7 @@ import type { WsEnvelope } from "@/lib/ws-envelope";
 import type { SessionCommandSpec } from "./ws-session-commands";
 import {
   createPromptDeliveryTracker,
-  SESSION_CLOSED_BEFORE_DELIVERY,
+  sessionClosedBeforeDelivery,
 } from "./ws-session-prompt-delivery";
 
 /** How long a correlated reply may take before a request gives up on it. */
@@ -13,21 +13,24 @@ export const WS_REPLY_TIMEOUT_MS = 10_000;
 export interface PendingSessionCommand {
   envelope: WsEnvelope;
   spec: SessionCommandSpec;
-  /** Still in the outbound queue, droppable after this instant; null once sent. */
-  queuedUntil: number | null;
+  /** Still in the outbound queue, waiting for the socket to reopen. */
+  queued: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 interface FlushHooks {
   onSent: (envelopeId: string) => void;
-  onExpired: (command: PendingSessionCommand) => void;
 }
 
 interface SessionTransport {
   conn: WsConnection | null;
+  /** A scheduled frame owns just this burst. Removing the transport discards it. */
+  pendingDeltas?: { payloads: unknown[]; flush: () => void };
   pendingWsRequests: Map<string, (payload: unknown) => void>;
   pendingCommands: Map<string, PendingSessionCommand>;
   outboundQueue: WsEnvelope[];
+  /** Reconnect registry key of this session's socket (`lib/ws-reconnect`). */
+  reconnectKey: string | null;
   delivery: ReturnType<typeof createPromptDeliveryTracker>;
 }
 
@@ -47,11 +50,42 @@ export class SessionTransportRegistry {
         pendingWsRequests: new Map(),
         pendingCommands: new Map(),
         outboundQueue: [],
+        reconnectKey: null,
         delivery: createPromptDeliveryTracker(),
       };
       this.sessions.set(sessionId, transport);
     }
     return transport;
+  }
+
+  /** A request can wait for reconnect, but must never execute after its timeout. */
+  request(
+    sessionId: string,
+    envelope: WsEnvelope,
+    timeoutMs = WS_REPLY_TIMEOUT_MS,
+  ): Promise<unknown> {
+    const transport = this.ensure(sessionId);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        transport.pendingWsRequests.delete(envelope.id);
+        this.unqueue(sessionId, envelope.id);
+        resolve(null);
+      }, timeoutMs);
+      transport.pendingWsRequests.set(envelope.id, (payload) => {
+        clearTimeout(timer);
+        resolve(payload);
+      });
+      this.send(sessionId, envelope);
+    });
+  }
+
+  resolveRequest(sessionId: string, ref: string, payload: unknown): boolean {
+    const requests = this.get(sessionId)?.pendingWsRequests;
+    const callback = requests?.get(ref);
+    if (!requests || !callback) return false;
+    requests.delete(ref);
+    callback(payload);
+    return true;
   }
 
   /** Failed requests must never execute later as stale queued side effects. */
@@ -84,20 +118,10 @@ export class SessionTransportRegistry {
     return true;
   }
 
-  /**
-   * Replay the outbound queue. A command whose queue lifetime ran out is never
-   * replayed: `onExpired` reports it instead of letting it act late.
-   */
+  /** Replay the outbound queue, in order, as far as the socket takes it. */
   flush(sessionId: string, hooks?: FlushHooks): void {
     const transport = this.get(sessionId);
     if (!transport?.conn) return;
-    const now = Date.now();
-    transport.outboundQueue = transport.outboundQueue.filter((envelope) => {
-      const command = transport.pendingCommands.get(envelope.id);
-      if (command?.queuedUntil == null || command.queuedUntil > now) return true;
-      hooks?.onExpired(command);
-      return false;
-    });
     const queue = transport.outboundQueue;
     let sent = 0;
     while (sent < queue.length && transport.conn.sendJson(queue[sent])) sent += 1;
@@ -113,7 +137,7 @@ export class SessionTransportRegistry {
     transport.outboundQueue.splice(0);
     for (const command of transport.pendingCommands.values()) clearTimeout(command.timer);
     transport.pendingCommands.clear();
-    transport.delivery.fail(SESSION_CLOSED_BEFORE_DELIVERY);
+    transport.delivery.fail(sessionClosedBeforeDelivery());
     // Remove ownership before closing: synchronous or late callbacks are stale.
     this.sessions.delete(sessionId);
     transport.conn?.close();
