@@ -90,7 +90,7 @@ class Guards(unittest.TestCase):
     def test_http_failure_has_only_bounded_status_and_closed_operation_trace(self):
         network = qa.GitHub()
         error = qa.urllib.error.HTTPError("https://secret.example/private", 403,
-                                         "private-token", {"secret": "token"}, None)
+                                         "private-token", {"secret": "token"}, io.BytesIO())
         with patch.object(network.opener, "open", side_effect=error):
             with self.assertRaises(qa.Rejected) as caught:
                 network.identity(candidate(), "private-token")
